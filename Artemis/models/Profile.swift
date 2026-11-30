@@ -2,7 +2,28 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import Network
+import SwiftUI
 import WebKit
+
+/// 8 preset colors for profile distinction, matching container palettes
+enum ProfileColor: String, CaseIterable, Identifiable, Codable {
+    case blue, teal, green, yellow, orange, red, pink, purple
+
+    var id: String { rawValue }
+
+    var color: Color {
+        switch self {
+        case .blue: Color(red: 0.22, green: 0.68, blue: 1.0)
+        case .teal: Color(red: 0.0, green: 0.78, blue: 0.60)
+        case .green: Color(red: 0.32, green: 0.72, blue: 0.28)
+        case .yellow: Color(red: 1.0, green: 0.74, blue: 0.31)
+        case .orange: Color(red: 1.0, green: 0.44, blue: 0.22)
+        case .red: Color(red: 1.0, green: 0.29, blue: 0.33)
+        case .pink: Color(red: 0.89, green: 0.36, blue: 0.73)
+        case .purple: Color(red: 0.56, green: 0.35, blue: 1.0)
+        }
+    }
+}
 
 /// a browsing identity: its own cookies and site data, favourites, history,
 /// archive, page index and saved passwords. every space belongs to exactly one
@@ -16,8 +37,19 @@ final class Profile: Identifiable {
     var name: String
     /// SF Symbol name or emoji glyph, like a space's
     var icon: String
+    /// color theme for tabs overriding their space's profile
+    var color: String?
     /// the favourites grid shown above every space in this profile
     var essentials: [BrowserTab] = []
+
+    var displayColor: Color {
+        if let color, let preset = ProfileColor(rawValue: color) {
+            return preset.color
+        }
+        let colors = ProfileColor.allCases
+        let index = abs(id.hashValue) % colors.count
+        return colors[index].color
+    }
 
     // the default profile also writes its choices to the app-wide keys, which
     // backups and older builds read
@@ -86,13 +118,14 @@ final class Profile: Identifiable {
 
     /// unset settings start from the app-wide ones, which are the default profile's
     init(
-        id: UUID = UUID(), name: String, icon: String, searchEngine: SearchEngine? = nil,
+        id: UUID = UUID(), name: String, icon: String, color: String? = nil, searchEngine: SearchEngine? = nil,
         suggestsSearches: Bool? = nil, archiveAfterHours: Double? = nil
     ) {
         let defaults = UserDefaults.standard
         self.id = id
         self.name = name
         self.icon = icon
+        self.color = color
         self.searchEngine = searchEngine ?? SearchEngine.stored
         self.suggestsSearches = suggestsSearches ?? defaults.bool(forKey: SearchSuggest.enabledKey)
         self.archiveAfterHours = archiveAfterHours

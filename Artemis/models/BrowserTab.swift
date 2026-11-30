@@ -268,6 +268,8 @@ final class BrowserTab: NSObject, Identifiable {
     /// the cookie jar this tab's web view is bound to. `ProfileStore` caches one
     /// store per profile, so `===` tells a real profile move from a no-op
     @ObservationIgnored private(set) var dataStore: WKWebsiteDataStore
+    /// non-nil when the tab explicitly overrides its space's profile
+    var customProfileID: Profile.ID?
     /// bumps each time `webView` is rebuilt; the SwiftUI host's `.id`, so must stay observed
     private(set) var webViewGeneration = 0 {
         didSet { stillFrame = nil }
@@ -818,8 +820,15 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     /// the host, less a leading "www.": the title a page stands under until it gives one
-    private static func hostTitle(of url: URL) -> String? {
+    static func hostTitle(of url: URL) -> String? {
         url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
+    }
+
+    /// stage `url` to load when the tab is first selected (lazy)
+    func deferLoad(_ url: URL) {
+        pendingURL = url
+        addressText = url.absoluteString
+        if let host = Self.hostTitle(of: url) { title = host }
     }
 
     /// restore a tab without loading it yet; the host name stands in as the
@@ -1488,6 +1497,7 @@ final class BrowserTab: NSObject, Identifiable {
         let clean = URLInput.withoutTrackingParameters(url).absoluteString
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(asMarkdown ? "[\(displayTitle)](\(clean))" : clean, forType: .string)
+        manager?.showCopyToast(asMarkdown: asMarkdown)
     }
 
     func goBack() { webView.goBack() }

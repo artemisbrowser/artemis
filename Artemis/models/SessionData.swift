@@ -97,10 +97,12 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
     var keepsLoaded = false
     /// the name you gave the tab
     var name: String?
+    /// non-nil when the tab overrides its space's profile
+    var profileID: UUID?
 
     init(
         id: UUID = UUID(), url: String, pinnedURL: String? = nil, landing: String? = nil, isPinned: Bool = false,
-        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil
+        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil, profileID: UUID? = nil
     ) {
         self.id = id
         self.url = url
@@ -110,6 +112,7 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         self.lastAccessed = lastAccessed
         self.keepsLoaded = keepsLoaded
         self.name = name
+        self.profileID = profileID
     }
 
     init(from decoder: Decoder) throws {
@@ -122,10 +125,11 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         lastAccessed = try c.decodeIfPresent(Date.self, forKey: .lastAccessed) ?? Date()
         keepsLoaded = try c.decodeIfPresent(Bool.self, forKey: .keepsLoaded) ?? false
         name = try? c.decodeIfPresent(String.self, forKey: .name)
+        profileID = try? c.decodeIfPresent(UUID.self, forKey: .profileID)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name
+        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name, profileID
     }
 }
 
@@ -348,6 +352,7 @@ nonisolated struct ProfileData: Codable {
     var id: UUID
     var name: String
     var icon: String
+    var color: String? = nil
     /// the favourites grid in order, each `pinnedURL` its home. `essentialURLs` (the homes)
     /// and `essentialNames` are written from it for older builds, and read when it is absent
     var favourites: [TabRecord] = []
@@ -357,11 +362,11 @@ nonisolated struct ProfileData: Codable {
     var archiveAfterHours: Double?
 
     static func makeDefault(favourites: [TabRecord] = []) -> ProfileData {
-        ProfileData(id: Profile.defaultID, name: "Default", icon: "person.crop.circle.fill", favourites: favourites)
+        ProfileData(id: Profile.defaultID, name: "Default", icon: "person.crop.circle.fill", color: "blue", favourites: favourites)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, icon, favourites, essentialURLs, essentialNames
+        case id, name, icon, color, favourites, essentialURLs, essentialNames
         case searchEngine, searchSuggestions, archiveAfterHours
     }
 }
@@ -374,6 +379,7 @@ nonisolated extension ProfileData {
         id = try c.decode(UUID.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? "Profile"
         icon = (try? c.decode(String.self, forKey: .icon)) ?? "person.crop.circle"
+        color = try? c.decodeIfPresent(String.self, forKey: .color)
         if let records = try? c.decode([Lossy<TabRecord>].self, forKey: .favourites) {
             favourites = records.compactMap(\.value)
         } else {

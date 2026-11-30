@@ -256,6 +256,36 @@ final class TabManager {
     @ObservationIgnored private var hoveredLinkPage: ObjectIdentifier?
     /// where the pointer hovered that link, in the window's top-left coordinates (SwiftUI's .global)
     var hoveredLinkPointer: CGPoint?
+    struct ToastInfo: Equatable, Identifiable {
+        let id = UUID()
+        let icon: String
+        let message: String
+        let detail: String?
+    }
+    /// floating toast in the top-right corner of the content
+    var currentToast: ToastInfo?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+
+    func showToast(icon: String, message: String, detail: String? = nil, duration: Double = 1.8) {
+        currentToast = ToastInfo(icon: icon, message: message, detail: detail)
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(duration * 1000)))
+            guard let self, !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                self.currentToast = nil
+            }
+        }
+    }
+
+    func showBackgroundTabToast(for url: URL) {
+        let host = url.host() ?? LinkHoverCapsule.trimmed(url)
+        showToast(icon: "arrow.up.right.square.fill", message: "Opened in background", detail: host)
+    }
+
+    func showCopyToast(asMarkdown: Bool = false) {
+        showToast(icon: "link", message: asMarkdown ? "Markdown link copied" : "Clean URL copied")
+    }
     /// the Library panel is open in place of the sidebar's tab list; the window
     /// layout widens the sidebar by its rail meanwhile
     var isLibraryOpen = false
@@ -362,6 +392,9 @@ final class TabManager {
     static var pinnedLinksPeek: Bool { UserDefaults.standard.object(forKey: pinnedLinksPeekKey) as? Bool ?? true }
     static let newTabOpensPageKey = "newTabOpensPage"
     static var newTabOpensPage: Bool { UserDefaults.standard.bool(forKey: newTabOpensPageKey) }
+    /// whether links opened in the background wait to load until clicked, off (loads immediately) by default
+    static let lazyBackgroundTabsKey = "lazyBackgroundTabs"
+    static var lazyBackgroundTabs: Bool { UserDefaults.standard.bool(forKey: lazyBackgroundTabsKey) }
 
     static let defaultIcons = [
         "circle.fill", "star.fill", "bolt.fill", "leaf.fill",
@@ -996,20 +1029,31 @@ final class TabManager {
         configuration: WKWebViewConfiguration? = nil,
         select: Bool = true,
         in space: Space? = nil,
-        opensBar: Bool = true
+        opensBar: Bool = true,
+        lazy: Bool = false,
+        profileID: Profile.ID? = nil
     ) -> BrowserTab {
         let space = space ?? currentSpace
+        let targetProfile = profileID ?? space.profileID
+        let targetStore = (targetProfile == space.profileID) ? dataStore(for: space) : ProfileStore.dataStore(for: targetProfile)
         // a passed-in configuration comes from window.open / target=_blank and
         // already inherits the opener's jar — keep it. otherwise bind the new tab
-        // to the space's
+        // to the space's (or requested profile's)
         let config = configuration
-            ?? BrowserTab.defaultConfiguration(dataStore: dataStore(for: space))
+            ?? BrowserTab.defaultConfiguration(dataStore: targetStore)
         let tab = BrowserTab(configuration: config)
+        if let profileID, profileID != space.profileID {
+            tab.customProfileID = profileID
+        }
         wire(tab)
         insert(tab, into: space, select: select)
         if let url {
-            // a page shown at once mounts first and loads after; a popup's load is WebKit's own
-            tab.load(url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow)
+            if lazy && !select {
+                tab.deferLoad(url)
+            } else {
+                // a page shown at once mounts first and loads after; a popup's load is WebKit's own
+                tab.load(url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow)
+            }
         } else if select, configuration == nil, opensBar {
             openNewTabBar()
         }
@@ -1777,9 +1821,12 @@ final class TabManager {
         case .split:
             openBeside(newTab(url: url, select: false))
         case .backgroundTab where kind == .scout:
-            BrowserWindows.shared.browserScope?.newTab(url: url, select: false)
+            let browser = BrowserWindows.shared.browserScope
+            browser?.newTab(url: url, select: false, lazy: Self.lazyBackgroundTabs)
+            browser?.showBackgroundTabToast(for: url)
         case .backgroundTab:
-            newTab(url: url, select: false)
+            newTab(url: url, select: false, lazy: Self.lazyBackgroundTabs)
+            showBackgroundTabToast(for: url)
         }
     }
 
@@ -2245,7 +2292,9 @@ final class TabManager {
             }
             // beside its opener, whose jar it carries; shown only where that space is
             let home = owner.space(of: tab) ?? owner.currentSpace
-            return owner.newTab(configuration: configuration, select: home === owner.currentSpace, in: home).webView
+            let child = owner.newTab(configuration: configuration, select: home === owner.currentSpace, in: home)
+            if let openerProfile = tab.customProfileID { child.customProfileID = openerProfile }
+            return child.webView
         }
         tab.onRequestClose = { [weak tab] in
             guard let tab, let owner = tab.manager else { return }
@@ -2953,11 +3002,21 @@ final class TabManager {
         scheduleSave()
     }
 
+    /// move a tab to another profile, rebuilding its web view in that profile's jar
+    func setProfile(_ profileID: Profile.ID, for tab: BrowserTab) {
+        guard tab.profileID != profileID else { return }
+        let space = space(of: tab) ?? currentSpace
+        tab.customProfileID = (profileID == space.profileID ? nil : profileID)
+        let store = ProfileStore.dataStore(for: profileID)
+        tab.rebuildWebView(with: store)
+        scheduleSave()
+    }
+
     // MARK: - Profiles
 
     @discardableResult
-    func createProfile(name: String, icon: String) -> Profile {
-        let profile = Profile(name: name, icon: icon)
+    func createProfile(name: String, icon: String, color: String? = nil) -> Profile {
+        let profile = Profile(name: name, icon: icon, color: color)
         profiles.append(profile)
         scheduleSave()
         return profile
@@ -2973,9 +3032,10 @@ final class TabManager {
         scheduleSave()
     }
 
-    func updateProfile(_ profile: Profile, name: String? = nil, icon: String? = nil) {
+    func updateProfile(_ profile: Profile, name: String? = nil, icon: String? = nil, color: String? = nil) {
         if let name { profile.name = name }
         if let icon { profile.icon = icon }
+        if let color { profile.color = color }
         scheduleSave()
     }
 
@@ -2991,6 +3051,11 @@ final class TabManager {
         }
         for space in spaces where space.profileID == profile.id {
             setProfile(Profile.defaultID, for: space)
+        }
+        for space in spaces {
+            for tab in space.tabs where tab.customProfileID == profile.id {
+                setProfile(space.profileID, for: tab)
+            }
         }
         forgetEssentials(profile.essentials)
         for tab in profile.essentials {
@@ -3202,6 +3267,15 @@ final class TabManager {
     func setMutedForSelection(_ muted: Bool) {
         for tab in selectedTabs where tab.isMuted != muted { tab.toggleMuted() }
         clearSelection()
+    }
+
+    func canHibernate(_ tab: BrowserTab) -> Bool {
+        !visibleTabIDs.contains(tab.id) && tab.canHibernate
+    }
+
+    func hibernate(_ tab: BrowserTab) {
+        guard canHibernate(tab) else { return }
+        tab.hibernate()
     }
 
     /// put the selection to sleep now, sparing whatever is on screen
@@ -4116,7 +4190,9 @@ final class TabManager {
                 tab, at: tab.isPinned ? destination.pinnedTabs.count : destination.tabs.count)
             destination.normalizeTree()
             destination.selectedTabID = tab.id
-            tab.rebuildWebView(with: dataStore(for: destination))
+            if tab.customProfileID == nil {
+                tab.rebuildWebView(with: dataStore(for: destination))
+            }
             tab.touch()
             if selectedSpaceID == source.id { prepareCurrentSpace() }
             scheduleSave()
@@ -4137,7 +4213,8 @@ final class TabManager {
                 pinnedURL: tab.isPinned ? (tab.pinnedURL?.absoluteString ?? url) : nil,
                 landing: tab.isPinned ? tab.homeLanding?.absoluteString : nil,
                 isPinned: tab.isPinned, lastAccessed: tab.lastAccessed,
-                keepsLoaded: tab.keepsLoaded, name: tab.customName)
+                keepsLoaded: tab.keepsLoaded, name: tab.customName,
+                profileID: tab.customProfileID)
         }
         // splits store their tiling tree, with each pane as an index into the
         // same list; the flat fields are kept too for downgrade safety
@@ -4192,7 +4269,7 @@ final class TabManager {
         return BrowsingSession(
             profiles: profiles.map { profile in
                 ProfileData(
-                    id: profile.id, name: profile.name, icon: profile.icon,
+                    id: profile.id, name: profile.name, icon: profile.icon, color: profile.color,
                     favourites: profile.essentials.compactMap { tab in
                         tabURL(tab).map { url in
                             TabRecord(
@@ -4241,7 +4318,7 @@ final class TabManager {
         // the default profile's settings are the app-wide keys, which it reads itself
         let own = data.id != Profile.defaultID
         let profile = Profile(
-            id: data.id, name: data.name, icon: data.icon,
+            id: data.id, name: data.name, icon: data.icon, color: data.color,
             searchEngine: own ? data.searchEngine.flatMap(SearchEngine.init) : nil,
             suggestsSearches: own ? data.searchSuggestions : nil,
             archiveAfterHours: own ? data.archiveAfterHours : nil)
@@ -4268,13 +4345,18 @@ final class TabManager {
         let ordered = data.tabs.filter(\.isPinned) + data.tabs.filter { !$0.isPinned }
         let tabs = ordered.compactMap { record -> BrowserTab? in
             guard let url = URL(string: record.url) else { return nil }
+            let tabProfileID = record.profileID ?? profileID
+            let tabStore = (tabProfileID == profileID) ? store : ProfileStore.dataStore(for: tabProfileID)
             let tab = BrowserTab(
                 id: record.id, restoring: url, pinned: record.isPinned,
                 pinnedURL: record.pinnedURL.flatMap(URL.init(string:)),
-                lastAccessed: record.lastAccessed, dataStore: store)
+                lastAccessed: record.lastAccessed, dataStore: tabStore)
             if record.isPinned { tab.homeLanding = record.landing.flatMap(URL.init(string:)) }
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
+            if let customID = record.profileID, customID != profileID {
+                tab.customProfileID = customID
+            }
             return tab
         }
         for tab in tabs { tab.adopt(interactionState: TabStateStore.load(tab.id)) }

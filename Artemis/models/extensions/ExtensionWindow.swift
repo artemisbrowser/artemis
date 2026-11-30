@@ -43,11 +43,13 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
         }
         let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
             ?? Profile.defaultID
-        let space = scope.currentSpace.profileID == profile
+        let space = scope.currentSpace.tabs.contains { $0.profileID == profile } || scope.currentSpace.profileID == profile
             ? scope.currentSpace : scope.spaces.first { $0.profileID == profile }
         let essentials = scope.core.profile(profile)?.essentials ?? []
-        let selected = space?.selectedTab ?? essentials.first
-        return (((space?.tabs ?? []) + essentials).filter { !$0.isPrivate }, lock.unlocked(selected, in: space))
+        let tabs = (space?.tabs ?? []).filter { $0.profileID == profile }
+        let candidateSelected = space?.selectedTab
+        let selected = (candidateSelected?.profileID == profile ? candidateSelected : nil) ?? essentials.first
+        return ((tabs + essentials).filter { !$0.isPrivate }, lock.unlocked(selected, in: space))
     }
 
     /// favourites are open tabs too, and WebKit throws the whole list away when
