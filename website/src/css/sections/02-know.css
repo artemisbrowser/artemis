@@ -144,12 +144,12 @@
 }
 
 /* 36px circles with a 44px hit area; the steps stay at the middle of the viewer */
-.steps,
+.pager,
 .shut {
   position: absolute;
   visibility: hidden;
 }
-.steps {
+.pager {
   z-index: 1;
   top: 50%;
   left: calc(var(--pv-pad) / 2 - 18px);
@@ -165,11 +165,11 @@
     scale 150ms var(--ease-in-flat),
     visibility 0s 150ms;
 }
-.active .steps,
+.active .pager,
 .active .shut {
   visibility: visible;
 }
-.active .steps {
+.active .pager {
   transition: none;
 }
 .step,
@@ -377,7 +377,7 @@
   }
   /* the steps are bare chevrons centred on the 30px of neighbouring pill at each edge;
      each 44 by 88px hit box reaches 14px past that pill, away from the screen edge */
-  .steps {
+  .pager {
     top: auto;
     right: 0;
     transition: visibility 0s 100ms;

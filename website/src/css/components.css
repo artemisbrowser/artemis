@@ -482,13 +482,15 @@ button.ctl:active {
   line-height: var(--lh-xl);
   letter-spacing: var(--tr-xl);
 }
-.solo-body {
+.solo-body,
+.dl .why {
   margin-top: 16px;
   font-size: var(--t-intro);
   line-height: var(--lh-intro);
   color: var(--ink-2);
 }
-.solo .btn {
+.solo .btn,
+.solo > .pill {
   margin-top: 36px;
 }
 /* ---------- invite: the ticket as paper, mark and words, each image with 60px of clear margin ---------- */
@@ -580,9 +582,13 @@ button.ctl:active {
   justify-content: flex-start;
   padding-top: 96px;
 }
-.dl .solo-body {
+.dl .solo-body,
+.dl .why {
   max-width: 560px;
   text-wrap: balance;
+}
+.dl .why {
+  max-width: 640px;
 }
 .dl .solo-body a {
   color: inherit;
@@ -594,7 +600,8 @@ button.ctl:active {
   line-height: var(--lh-section);
   letter-spacing: var(--tr-section);
 }
-.dl > h2 + .solo-body {
+.dl > h2 + .solo-body,
+.dl .why {
   margin-top: 12px;
 }
 
@@ -645,6 +652,22 @@ button.ctl:active {
 /* stacked rather than removed, so each step keeps its counter and the box keeps its height */
 .peek-content .steps li {
   grid-area: 1 / 1;
+  display: flex;
+  flex-direction: column;
+}
+.peek-content .steps video {
+  order: 1;
+  margin-top: 20px;
+}
+.peek-content .steps h3 {
+  margin-top: 0;
+}
+.peek-content :is(.why, .step-tabs, .steps) {
+  max-width: 760px;
+}
+.peek-content .why {
+  margin-top: 16px;
+  color: var(--ink-2);
 }
 .peek-content .steps li:not(.on) {
   visibility: hidden;
