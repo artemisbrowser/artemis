@@ -293,7 +293,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         for permission in ext.webExtension.requestedPermissions {
             context.setPermissionStatus(status, for: permission)
         }
-        for pattern in ext.webExtension.requestedPermissionMatchPatterns {
+        let patterns = ext.webExtension.allRequestedMatchPatterns.union(ext.webExtension.requestedPermissionMatchPatterns)
+        for pattern in patterns {
             context.setPermissionStatus(status, for: pattern)
         }
     }
@@ -1006,6 +1007,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard !extra.isEmpty else { return (permissions, nil) }
         let allowed = await askToEscalate(
             ext, items: extra.map(\.rawValue).sorted(), kind: "capabilities")
+        for ctx in ext.contexts.values {
+            for perm in extra {
+                ctx.setPermissionStatus(allowed ? .grantedExplicitly : .deniedExplicitly, for: perm)
+            }
+        }
         return (allowed ? permissions : permissions.intersection(declared), nil)
     }
 
@@ -1019,11 +1025,16 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.webExtension.requestedPermissionMatchPatterns
+        let declared = ext.webExtension.allRequestedMatchPatterns.union(ext.webExtension.requestedPermissionMatchPatterns)
         let extra = urls.filter { url in !declared.contains { $0.matches(url) } }
         guard !extra.isEmpty else { return (urls, nil) }
         let allowed = await askToEscalate(
             ext, items: extra.map(\.absoluteString).sorted(), kind: "sites")
+        for ctx in ext.contexts.values {
+            for url in extra {
+                ctx.setPermissionStatus(allowed ? .grantedExplicitly : .deniedExplicitly, for: url)
+            }
+        }
         return (allowed ? urls : urls.subtracting(extra), nil)
     }
 
@@ -1036,30 +1047,47 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.webExtension.requestedPermissionMatchPatterns
+        let declared = ext.webExtension.allRequestedMatchPatterns.union(ext.webExtension.requestedPermissionMatchPatterns)
         let extra = matchPatterns.subtracting(declared)
         guard !extra.isEmpty else { return (matchPatterns, nil) }
         let allowed = await askToEscalate(
             ext, items: extra.map(\.string).sorted(), kind: "sites")
+        for ctx in ext.contexts.values {
+            for pattern in extra {
+                ctx.setPermissionStatus(allowed ? .grantedExplicitly : .deniedExplicitly, for: pattern)
+            }
+        }
         return (allowed ? matchPatterns : matchPatterns.subtracting(extra), nil)
     }
+
+    @ObservationIgnored private var inFlightEscalations: [String: Task<Bool, Never>] = [:]
 
     /// the escalation alert; Deny is the default button
     @MainActor
     private func askToEscalate(_ ext: InstalledExtension, items: [String], kind: String) async -> Bool {
         // the lab answers from launch: extensions it left installed ask before its run starts
         if let stubbed = escalationAnswerForTesting ?? (ExtensionLab.isRequested ? true : nil) { return stubbed }
-        let listed = items.prefix(12).joined(separator: "\n")
-        let more = items.count > 12 ? "\n… and \(items.count - 12) more" : ""
-        let alert = NSAlert()
-        alert.messageText = "“\(ext.name)” wants more access."
-        alert.informativeText =
-            "It is asking for \(kind) you didn't agree to when you installed it:\n\n"
-            + listed + more
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Deny")
-        alert.addButton(withTitle: "Allow")
-        return alert.runModal() == .alertSecondButtonReturn
+        let key = "\(ext.id):\(kind):\(items.joined(separator: ","))"
+        if let existing = inFlightEscalations[key] {
+            return await existing.value
+        }
+        let task = Task<Bool, Never> { @MainActor in
+            let listed = items.prefix(12).joined(separator: "\n")
+            let more = items.count > 12 ? "\n… and \(items.count - 12) more" : ""
+            let alert = NSAlert()
+            alert.messageText = "“\(ext.name)” wants more access."
+            alert.informativeText =
+                "It is asking for \(kind) you didn't agree to when you installed it:\n\n"
+                + listed + more
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "Deny")
+            alert.addButton(withTitle: "Allow")
+            return alert.runModal() == .alertSecondButtonReturn
+        }
+        inFlightEscalations[key] = task
+        let result = await task.value
+        inFlightEscalations.removeValue(forKey: key)
+        return result
     }
 
     /// answers the escalation alert in place of the modal, for the self-test

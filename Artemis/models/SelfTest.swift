@@ -21544,6 +21544,30 @@ enum SelfTest {
             record("escalation: an undeclared match pattern is refused", patterns.0.isEmpty)
         }
 
+        // content script match patterns (e.g. <all_urls>) are declared access, granted silently without escalation
+        let contentURL = URL(string: "https://content-script.example/page")!
+        let contentManifest: [String: Any] = [
+            "manifest_version": 3, "name": "Artemis Content Script Probe", "version": "1.0",
+            "content_scripts": [
+                ["matches": ["<all_urls>"], "js": ["content.js"]]
+            ]
+        ]
+        let contentRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-cs-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: contentRoot) }
+        try? FileManager.default.createDirectory(at: contentRoot, withIntermediateDirectories: true)
+        try? JSONSerialization.data(withJSONObject: contentManifest)
+            .write(to: contentRoot.appendingPathComponent("manifest.json"))
+        try? "".write(to: contentRoot.appendingPathComponent("content.js"), atomically: true, encoding: .utf8)
+        if let csExt = try? await manager.installFromDisk(contentRoot) {
+            defer { manager.remove(csExt) }
+            manager.setEnabled(csExt, true)
+            manager.escalationAnswerForTesting = false
+            let grantedCS = await manager.webExtensionController(
+                manager.controller, promptForPermissionToAccess: [contentURL], in: nil, for: csExt.context)
+            record("escalation: content_script match patterns are treated as declared and granted", grantedCS.0 == [contentURL])
+        }
+
         // an extension the manager doesn't know gets nothing, rather than
         // everything it asked for
         let orphan = WKWebExtensionContext(for: ext.webExtension)
