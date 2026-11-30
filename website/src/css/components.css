@@ -596,7 +596,7 @@ button.ctl:active {
 }
 .dl > h2 {
   margin-top: 72px;
-  font-size: var(--t-section);
+  font-size: min(var(--t-section), 7.4vw);
   line-height: var(--lh-section);
   letter-spacing: var(--tr-section);
 }
