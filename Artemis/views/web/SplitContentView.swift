@@ -201,8 +201,13 @@ private struct SplitPane: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
+            let spaceProfile = tabManager.currentSpace.profileID
+            let isOverride = !tab.isPrivate && tab.profileID != nil && tab.profileID != spaceProfile
+            let overrideColor = isOverride ? tabManager.core.profile(tab.profileID)?.displayColor : nil
+            let borderColor = overrideColor ?? (isFocused ? accent.opacity(0.9) : .white.opacity(0.08))
+            let width = (overrideColor != nil || isFocused) ? 2.0 : 1.0
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isFocused ? accent.opacity(0.9) : .white.opacity(0.08), lineWidth: ringWidth)
+                .strokeBorder(borderColor, lineWidth: width)
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .topLeading) { linkBadge }

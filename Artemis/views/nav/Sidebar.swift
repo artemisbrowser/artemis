@@ -2093,6 +2093,7 @@ private struct NewTabRow: View {
 /// pill. the focused pane (the one the url bar drives) is brighter; the others
 /// carry a standing light-grey highlight. tapping a pane focuses it
 private struct SplitSegmentCell: View {
+    @Environment(TabManager.self) private var tabManager
     private let metrics = SidebarMetrics.standard
     @Environment(\.chromeInk) private var ink
     let tab: BrowserTab
@@ -2131,12 +2132,21 @@ private struct SplitSegmentCell: View {
                 .tooltip(shown.help, keys: shown.keys)
             }
         }
+        .opacity(tab.isHibernated && !lit && !isHovering ? 0.6 : 1)
         .padding(.leading, 8)
         .padding(.trailing, shown == nil ? 8 : 2)
         .frame(height: metrics.rowHeight)
         .background(RowHighlight(opacity: plain ? 0 : 0.12, isSelected: lit && !plain))
+        .animation(Motion.hover, value: tab.isHibernated)
         .onHover { isHovering = $0 }
         .animation(Motion.hover, value: shown == nil)
+        .modifier(MiddleClickCloseModifier {
+            if let control {
+                control.action()
+            } else {
+                tabManager.requestClose(tab)
+            }
+        })
     }
 
     @ViewBuilder
@@ -2230,6 +2240,11 @@ struct TabRow: View {
             if offPinned { splitRow } else { plainRow }
         }
         .contentShape(Rectangle())
+        .modifier(MiddleClickCloseModifier {
+            guard !dragInProgress else { return }
+            let keepsPin = tab.isPinned && tab.pendingURL == nil
+            tabManager.requestClose(tab, keepingPin: keepsPin)
+        })
         // one element to VoiceOver, not a favicon plus a label plus two hover
         // buttons: the row *is* the control, and its name is the tab's name
         .accessibilityElement(children: .combine)
@@ -2250,6 +2265,18 @@ struct TabRow: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(accent.opacity(0.85), lineWidth: 1.5)
                     .allowsHitTesting(false)
+            }
+        }
+        .overlay(alignment: .leading) {
+            let spaceProfile = tabManager.currentSpace.profileID
+            if !tab.isPrivate, let pid = tab.profileID, pid != spaceProfile,
+               let profile = tabManager.core.profile(pid) {
+                Capsule()
+                    .fill(profile.displayColor)
+                    .frame(width: 3, height: metrics.rowHeight - 12)
+                    .padding(.leading, 3)
+                    .allowsHitTesting(false)
+                    .help("Profile: \(profile.name)")
             }
         }
         .onTapGesture {
@@ -2337,13 +2364,25 @@ struct TabRow: View {
                 allMuted ? "Unmute \(count) Tabs" : "Mute \(count) Tabs",
                 allMuted ? "speaker.wave.2" : "speaker.slash"
             ) { tabManager.setMutedForSelection(!allMuted) },
-            .button("Put \(count) Tabs to Sleep", "moon.zzz") { tabManager.hibernateSelection() },
+            .button("Unload \(count) Tabs", "moon.zzz") { tabManager.hibernateSelection() },
         ]
         if tabManager.kind == .main, tabManager.spaces.count > 1 {
             entries.append(MenuEntry(
                 title: "Move \(count) Tabs to Space", systemImage: "arrow.right.square",
                 kind: .submenu(
                     otherSpaces { tabManager.moveSelection(to: $0) }, spokenPrefix: "Move \(count) Tabs to")))
+        }
+        if tabManager.kind != .incognito, tabManager.profiles.count > 1 {
+            entries.append(MenuEntry(
+                title: "Change Profile for \(count) Tabs", systemImage: "person.crop.circle",
+                kind: .submenu(
+                    tabManager.profiles.map { profile in
+                        MenuEntry.button(profile.name, profile.icon) {
+                            for tab in chosen {
+                                tabManager.setProfile(profile.id, for: tab)
+                            }
+                        }
+                    }, spokenPrefix: "Change Profile to")))
         }
         entries += [.divider] + splitMenuEntries + [.divider]
         entries.append(.button("Close \(count) Tabs", "xmark") { tabManager.closeSelection() })
@@ -2378,6 +2417,9 @@ struct TabRow: View {
         if tab.pendingURL == nil {
             entries.append(.button("Reload Tab", "arrow.clockwise") { tab.reload() })
         }
+        if tabManager.canHibernate(tab) {
+            entries.append(.button("Unload Tab", "moon.zzz") { tabManager.hibernate(tab) })
+        }
         entries.append(
             .button(
                 tab.keepsLoaded ? "Stop Keeping Loaded" : "Keep Loaded", tab.keepsLoaded ? "lock.open" : "lock"
@@ -2388,6 +2430,20 @@ struct TabRow: View {
             entries.append(MenuEntry(
                 title: "Move to Space", systemImage: "arrow.right.square",
                 kind: .submenu(otherSpaces { tabManager.moveTab(tab, toSpace: $0) }, spokenPrefix: "Move to")))
+        }
+        if !isIncognito, tabManager.profiles.count > 1 {
+            let currentTabProfile = tab.profileID ?? tabManager.currentSpace.profileID
+            entries.append(MenuEntry(
+                title: "Change Profile", systemImage: "person.crop.circle",
+                kind: .submenu(
+                    tabManager.profiles.map { profile in
+                        let isCurrent = (currentTabProfile == profile.id)
+                        let isSpaceDefault = (profile.id == tabManager.currentSpace.profileID)
+                        let suffix = isCurrent ? " (Current)" : (isSpaceDefault ? " (Space Default)" : "")
+                        return MenuEntry.button(profile.name + suffix, profile.icon) {
+                            tabManager.setProfile(profile.id, for: tab)
+                        }
+                    }, spokenPrefix: "Change Profile to")))
         }
         entries.append(.divider)
         // a name is remembered on disk, so incognito tabs keep the page's own
@@ -2479,6 +2535,7 @@ struct TabRow: View {
 
             accessory(visible: showsHover)
         }
+        .opacity(tab.isHibernated && !isSelected && !showsHover ? 0.6 : 1)
         .padding(.leading, metrics.rowLeadingPadding)
         .padding(.trailing, metrics.rowTrailingPadding)  // frames the ✕ box
         // a fixed height rather than padding around the content: the hint makes
@@ -2489,6 +2546,7 @@ struct TabRow: View {
         // hover, selection and multi-select all land in one number, so one
         // animation covers them; the split row already eases its own
         .animation(Motion.hover, value: highlightOpacity)
+        .animation(Motion.hover, value: tab.isHibernated)
     }
 
     /// an off-pinned row: separate hover highlights for the favicon square and the
@@ -2548,10 +2606,12 @@ struct TabRow: View {
             .contentShape(Rectangle())
             .onHover { textHovering = $0 }
         }
+        .opacity(tab.isHibernated && !isSelected && !showsHover ? 0.6 : 1)
         // focused: a single continuous highlight across the whole row, like a
         // normal tab — sits behind the (now transparent) per-zone highlights
         .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected))
         .animation(Motion.hover, value: isSelected)
+        .animation(Motion.hover, value: tab.isHibernated)
         // slash centred near the seam (favicon square is rowHeight wide). hovering
         // the favicon always hides it (the hint takes over); a focused tab keeps it
         // even while the text is hovered
@@ -2905,6 +2965,37 @@ private struct RowAnchor: NSViewRepresentable {
     }
 
     func updateNSView(_: NSView, context: Context) {}
+}
+
+/// closes a tab when clicked with the middle mouse button (button 2)
+private struct MiddleClickCloseModifier: ViewModifier {
+    let onClose: () -> Void
+    @State private var anchor = RowAnchor.Box()
+    @State private var monitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .background(RowAnchor(box: anchor))
+            .onAppear { startMonitor() }
+            .onDisappear { stopMonitor() }
+    }
+
+    private func startMonitor() {
+        stopMonitor()
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .otherMouseDown) { event in
+            guard event.buttonNumber == 2 else { return event }
+            guard let view = anchor.view, let window = event.window, view.window === window else { return event }
+            let point = view.convert(event.locationInWindow, from: nil)
+            guard view.visibleRect.contains(point) else { return event }
+            onClose()
+            return nil
+        }
+    }
+
+    private func stopMonitor() {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        monitor = nil
+    }
 }
 
 private final class SidebarGeometry {

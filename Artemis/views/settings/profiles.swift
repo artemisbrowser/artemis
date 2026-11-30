@@ -186,6 +186,9 @@ private struct ProfileListRow: View {
     var body: some View {
         Button(action: select) {
             HStack(spacing: 8) {
+                Circle()
+                    .fill(profile.displayColor)
+                    .frame(width: 7, height: 7)
                 SpaceGlyph(icon: profile.icon, size: 13)
                     .frame(width: 18)
                 Text(profile.name)
@@ -270,6 +273,26 @@ private struct ProfileDetail: View {
                     }
                 }
                 .settingsAnchor(.profileName)
+
+                HStack(spacing: 8) {
+                    ForEach(ProfileColor.allCases) { pc in
+                        Button {
+                            tabManager.updateProfile(profile, color: pc.rawValue)
+                        } label: {
+                            Circle()
+                                .fill(pc.color)
+                                .frame(width: 20, height: 20)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(Color.white, lineWidth: (profile.color ?? ProfileColor.allCases[abs(profile.id.hashValue) % ProfileColor.allCases.count].rawValue) == pc.rawValue ? 2.5 : 0)
+                                )
+                                .shadow(color: .black.opacity(0.2), radius: 1, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .help(pc.rawValue.capitalized)
+                    }
+                }
+                .padding(.top, 4)
             }
 
             Section {

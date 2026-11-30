@@ -113,7 +113,7 @@ final class InstalledExtension: Identifiable {
 
     /// host match patterns the extension wants to read/modify
     var requestedHostLabels: [String] {
-        webExtension.requestedPermissionMatchPatterns.map(\.string).sorted()
+        webExtension.allRequestedMatchPatterns.union(webExtension.requestedPermissionMatchPatterns).map(\.string).sorted()
     }
 
     /// what it will be able to do, in plain words, for the install consent
