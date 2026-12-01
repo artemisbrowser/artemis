@@ -2955,7 +2955,10 @@ private final class LastPoint {
 /// covers the row, so a window point is tested in whichever host the row lives in
 private struct RowAnchor: NSViewRepresentable {
     final class Box { weak var view: NSView? }
-    final class Passive: NSView { override func hitTest(_: NSPoint) -> NSView? { nil } }
+    final class Passive: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_: NSPoint) -> NSView? { nil }
+    }
     let box: Box
 
     func makeNSView(context: Context) -> NSView {
@@ -2986,7 +2989,7 @@ private struct MiddleClickCloseModifier: ViewModifier {
             guard event.buttonNumber == 2 else { return event }
             guard let view = anchor.view, let window = event.window, view.window === window else { return event }
             let point = view.convert(event.locationInWindow, from: nil)
-            guard view.visibleRect.contains(point) else { return event }
+            guard view.bounds.contains(point), view.visibleRect.contains(point) else { return event }
             onClose()
             return nil
         }
