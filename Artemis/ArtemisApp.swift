@@ -734,6 +734,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             holder.performActionForItem(at: index)
             return nil
         }
+        _ = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { event in
+            guard event.buttonNumber == 3 || event.buttonNumber == 4 else { return event }
+            return MainActor.assumeIsolated {
+                guard let window = event.window ?? NSApp.keyWindow,
+                    let manager = BrowserWindows.shared.manager(for: window) ?? BrowserWindows.shared.manager(for: window.parent)
+                else { return event }
+                if event.type == .otherMouseDown {
+                    let tab = manager.peekTab ?? manager.unlockedContentTab
+                    if event.buttonNumber == 3 {
+                        if tab?.canGoBack == true { tab?.goBack() }
+                    } else {
+                        if tab?.canGoForward == true { tab?.goForward() }
+                    }
+                }
+                return nil
+            }
+        }
         Lobby.install()
         // ⌘⌥N from any app
         GlobalHotkey.shared.register(.commandOptionN) { QuickLaunch.toggle() }
