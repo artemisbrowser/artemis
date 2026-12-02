@@ -66,6 +66,7 @@ final class SidebarDragState {
     }
 
     func begin(_ tab: BrowserTab, fromEssentials: Bool, at p: CGPoint, grab: CGSize) {
+        DragCursor.hold()
         self.tab = tab
         group = nil
         folder = nil
@@ -76,6 +77,7 @@ final class SidebarDragState {
 
     /// begin dragging a whole split as a unit (move it, don't break it apart)
     func beginGroup(_ group: SplitGroup, representative: BrowserTab, at p: CGPoint, grab: CGSize) {
+        DragCursor.hold()
         self.group = group
         tab = representative
         folder = nil
@@ -86,6 +88,7 @@ final class SidebarDragState {
 
     /// begin dragging a folder — everything filed under it moves with it
     func beginFolder(_ folder: TabFolder, at p: CGPoint, grab: CGSize) {
+        DragCursor.hold()
         self.folder = folder
         tab = nil
         group = nil

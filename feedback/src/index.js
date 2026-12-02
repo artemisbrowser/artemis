@@ -246,21 +246,18 @@ function validate(r) {
 
 // PUBLIC_REPO gets a report's words only; everything else stays in PRIVATE_REPO
 async function github(env, method, path, body, repo = env.PRIVATE_REPO) {
-  const res = await fetch(
-    `https://api.github.com/repos/${repo}${path}`,
-    {
-      method,
-      headers: {
-        accept: "application/vnd.github+json",
-        // the public repo's token can file issues and nothing else
-        authorization: `Bearer ${repo === env.PUBLIC_REPO ? env.PUBLIC_TOKEN : env.GITHUB_TOKEN}`,
-        "content-type": "application/json",
-        "user-agent": "artemis-feedback",
-        "x-github-api-version": "2022-11-28",
-      },
-      body: body && JSON.stringify(body),
+  const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+    method,
+    headers: {
+      accept: "application/vnd.github+json",
+      // the public repo's token can file issues and nothing else
+      authorization: `Bearer ${repo === env.PUBLIC_REPO ? env.PUBLIC_TOKEN : env.GITHUB_TOKEN}`,
+      "content-type": "application/json",
+      "user-agent": "artemis-feedback",
+      "x-github-api-version": "2022-11-28",
     },
-  );
+    body: body && JSON.stringify(body),
+  });
   if (!res.ok) {
     const why = (await res.json().catch(() => ({}))).message ?? "";
     console.error("github", method, repo, path, res.status, why.slice(0, 200));
@@ -489,15 +486,30 @@ function context(r, events) {
   ];
 }
 
+// the crashed thread's chain, one frame per line, so the cut can't hide app frames
+function frames(payload) {
+  const stacks = payload.callStackTree?.callStacks ?? [];
+  const out = [];
+  let f = (stacks.find((s) => s.threadAttributed) ?? stacks[0])
+    ?.callStackRootFrames?.[0];
+  for (; f && out.length < 100; f = f.subFrames?.[0])
+    out.push(
+      `${f.binaryName ?? f.binaryUUID} +${f.offsetIntoBinaryTextSegment}`,
+    );
+  return out.join("\n");
+}
+
 function evidence(r, label, sig, items) {
   const first = items[0];
   if (label === "crash") {
     // the exception's name and reason lead: the call stack alone can spend the cut
     const { diagnosticMetaData, ...rest } = first.payload;
     const payload = diagnosticMetaData ? { diagnosticMetaData, ...rest } : rest;
+    const stack = frames(first.payload);
     return [
       quote(first.summary),
       facts(r, [["Signature", sig]]),
+      stack && details("Crashed thread", stack),
       details("Crash report", pretty(payload, 30000), "json"),
       ...context(r, r.events ?? []),
     ];

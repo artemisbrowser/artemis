@@ -31,9 +31,10 @@ nonisolated struct SavedAddress: Codable, Identifiable, Hashable {
     var streetLines: [String] {
         street.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
-    /// the first street line and the town, for a one-line list row
+    /// the first street line and the town, else the email or phone, for a one-line list row
     var summary: String {
-        [streetLines.first ?? "", city.isEmpty ? postalCode : city].filter { !$0.isEmpty }.joined(separator: ", ")
+        let place = [streetLines.first ?? "", city.isEmpty ? postalCode : city].filter { !$0.isEmpty }.joined(separator: ", ")
+        return place.isEmpty ? [email, phone].first { !$0.isEmpty } ?? "" : place
     }
 
     /// `other` names the same place: its first street line and postal code, ignoring case and spacing

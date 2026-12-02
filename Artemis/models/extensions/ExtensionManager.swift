@@ -71,7 +71,9 @@ enum WebExtensionRuntime {
             profile == Profile.defaultID ? .default() : .init(identifier: profile)
         configuration.defaultWebsiteDataStore = ProfileStore.dataStore(for: profile)
         let webViews = configuration.webViewConfiguration ?? WKWebViewConfiguration()
-        ExtensionLab.quiet(webViews.preferences)
+        #if ARTEMIS_LAB
+            ExtensionLab.quiet(webViews.preferences)
+        #endif
         FingerprintNoise.hideInstalledFonts(from: webViews.preferences)
         webViews.setURLSchemeHandler(SandboxPages.shared, forURLScheme: SandboxPages.scheme)
         configuration.webViewConfiguration = webViews
@@ -201,6 +203,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         focusedWindow = window
         installCommandKeyMonitor()
         SharedWebContent.everywhere { StorePageCleaner.install(into: $0) }
+        BoostInjection.start()
         // before any tab loads: a VPN extension restores "connected" from its own storage and
         // may never set its proxy again
         ExtensionProxyBridge.shared.restorePersisted()
@@ -273,6 +276,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
             let installedExt = InstalledExtension(
                 id: id, source: source, webExtension: ext, profiles: [], isPinned: false)
+            // the install sheet lists its content scripts' sites
+            installedExt.scriptSitesAllowed = true
             installed.append(installedExt)
             persist()
             return installedExt
@@ -285,7 +290,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         }
     }
 
-    /// grants exactly what the manifest requested, nothing broader
+    /// grants exactly what the user agreed to, nothing broader
     @MainActor
     private func grantRequestedAccess(for ext: InstalledExtension, in profile: UUID) {
         let context = ext.context(in: profile)
@@ -293,8 +298,28 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         for permission in ext.webExtension.requestedPermissions {
             context.setPermissionStatus(status, for: permission)
         }
-        for pattern in ext.webExtension.requestedPermissionMatchPatterns {
+        for pattern in ext.consentedMatchPatterns {
             context.setPermissionStatus(status, for: pattern)
+        }
+        askAboutScriptSites(ext)
+    }
+
+    @ObservationIgnored private var askingAboutScriptSites: Set<String> = []
+
+    /// an extension installed before the install sheet listed its content scripts' sites is asked
+    /// about them once, for every profile; until then their pages are refused without a prompt
+    @MainActor
+    func askAboutScriptSites(_ ext: InstalledExtension) {
+        let unlisted = ext.scriptMatchPatterns.subtracting(ext.webExtension.requestedPermissionMatchPatterns)
+        guard ext.scriptSitesAllowed == nil, !unlisted.isEmpty, askingAboutScriptSites.insert(ext.id).inserted
+        else { return }
+        Task {
+            let allowed = await askToEscalate(ext, items: unlisted.map(\.string).sorted(), kind: "sites")
+            askingAboutScriptSites.remove(ext.id)
+            guard let current = installed.first(where: { $0.id == ext.id }) else { return }
+            current.scriptSitesAllowed = allowed
+            persist()
+            for profile in current.contexts.keys { grantRequestedAccess(for: current, in: profile) }
         }
     }
 
@@ -703,7 +728,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         let records = installed.map {
             ExtensionRecord(
                 id: $0.id, source: $0.source, isEnabled: $0.isEnabled, isPinned: $0.isPinned,
-                profiles: Array($0.profiles), allowsIncognito: $0.allowsIncognito)
+                profiles: Array($0.profiles), allowsIncognito: $0.allowsIncognito,
+                scriptSitesAllowed: $0.scriptSitesAllowed)
         } + unrestored
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: Self.recordsKey)
@@ -745,6 +771,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
                     profiles: profiles, isPinned: record.isPinned)
                 installedExt.seedsFromDefault = record.profiles == nil
                 installedExt.allowsIncognito = record.allowsIncognito ?? false
+                installedExt.scriptSitesAllowed = record.scriptSitesAllowed
                 installed.append(installedExt)
                 unrestored.removeAll { $0.id == record.id }
             } catch {
@@ -807,7 +834,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// held back while in use is retried hourly
     @MainActor
     private func startStoreWork() {
-        guard !(SelfTest.isRequested || ExtensionLab.isRequested || Bench.isRequested) else { return }
+        #if ARTEMIS_LAB
+            guard !(SelfTest.isRequested || ExtensionLab.isRequested || Bench.isRequested) else { return }
+        #endif
         Task(priority: .background) { @MainActor in
             await preinstallBlocker()
             var checked = Date.distantPast
@@ -864,6 +893,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             id: ext.id, source: ext.source, webExtension: webExtension, profiles: ext.profiles, isPinned: ext.isPinned)
         next.allowsIncognito = ext.allowsIncognito
         next.seedsFromDefault = ext.seedsFromDefault
+        next.scriptSitesAllowed = ext.scriptSitesAllowed
         installed[index] = next
         for profile in next.profiles { load(next, in: profile) }
         return .updated
@@ -913,7 +943,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         switch applicationIdentifier {
         case ExtensionCompat.nativeAppID:
             Task { @MainActor in
-                ExtensionLab.record(dict, from: extensionContext)
+                #if ARTEMIS_LAB
+                    ExtensionLab.record(dict, from: extensionContext)
+                #endif
                 if let reply = await ExtensionAPIBridge.shared.handle(dict, for: extensionContext) {
                     return replyHandler(reply, nil)
                 }
@@ -1019,12 +1051,14 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.webExtension.requestedPermissionMatchPatterns
+        let declared = ext.consentedMatchPatterns
         let extra = urls.filter { url in !declared.contains { $0.matches(url) } }
-        guard !extra.isEmpty else { return (urls, nil) }
+        // its content scripts' sites are asked about once, never page by page
+        let unasked = extra.filter { url in !ext.scriptMatchPatterns.contains { $0.matches(url) } }
+        guard !unasked.isEmpty else { return (urls.subtracting(extra), nil) }
         let allowed = await askToEscalate(
-            ext, items: extra.map(\.absoluteString).sorted(), kind: "sites")
-        return (allowed ? urls : urls.subtracting(extra), nil)
+            ext, items: unasked.map(\.absoluteString).sorted(), kind: "sites")
+        return (urls.subtracting(extra).union(allowed ? unasked : []), nil)
     }
 
     func webExtensionController(
@@ -1036,19 +1070,22 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.webExtension.requestedPermissionMatchPatterns
-        let extra = matchPatterns.subtracting(declared)
-        guard !extra.isEmpty else { return (matchPatterns, nil) }
+        let extra = matchPatterns.subtracting(ext.consentedMatchPatterns)
+        let unasked = extra.subtracting(ext.scriptMatchPatterns)
+        guard !unasked.isEmpty else { return (matchPatterns.subtracting(extra), nil) }
         let allowed = await askToEscalate(
-            ext, items: extra.map(\.string).sorted(), kind: "sites")
-        return (allowed ? matchPatterns : matchPatterns.subtracting(extra), nil)
+            ext, items: unasked.map(\.string).sorted(), kind: "sites")
+        return (matchPatterns.subtracting(extra).union(allowed ? unasked : []), nil)
     }
 
     /// the escalation alert; Deny is the default button
     @MainActor
     private func askToEscalate(_ ext: InstalledExtension, items: [String], kind: String) async -> Bool {
-        // the lab answers from launch: extensions it left installed ask before its run starts
-        if let stubbed = escalationAnswerForTesting ?? (ExtensionLab.isRequested ? true : nil) { return stubbed }
+        #if ARTEMIS_LAB
+            // the lab answers from launch: extensions it left installed ask before its run starts
+            escalationsAskedForTesting += 1
+            if let stubbed = escalationAnswerForTesting ?? (ExtensionLab.isRequested ? true : nil) { return stubbed }
+        #endif
         let listed = items.prefix(12).joined(separator: "\n")
         let more = items.count > 12 ? "\n… and \(items.count - 12) more" : ""
         let alert = NSAlert()
@@ -1062,8 +1099,12 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    /// answers the escalation alert in place of the modal, for the self-test
-    @ObservationIgnored var escalationAnswerForTesting: Bool?
+    #if ARTEMIS_LAB
+        /// answers the escalation alert in place of the modal
+        @ObservationIgnored var escalationAnswerForTesting: Bool?
+        /// how many times the escalation alert would have shown
+        @ObservationIgnored var escalationsAskedForTesting = 0
+    #endif
 
     /// a badge, icon or title changed: the extension's buttons redraw
     func webExtensionController(

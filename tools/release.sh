@@ -127,19 +127,52 @@ PY
   tools/public-sync.sh "$PUB" "$OUT/message"
   SOURCE=$(git -C "$PUB" rev-parse HEAD) PRIVATE=$(git rev-parse --short=8 HEAD)
 
-  echo "→ Release build of the public tree"
+  echo "→ Release build"
+  # a nightly builds this commit's own app sources, with the parts the public tree leaves out
+  SRC=$PUB CONDITIONS='$(inherited)'
+  if [[ $CHANNEL == nightly ]]; then
+    SRC=$OUT/source
+    mkdir "$SRC"
+    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools AppIcon.icon Vendor |
+      tar -x -C "$SRC"
+    CONDITIONS=$(printf '%s ' "$CONDITIONS" \
+    )
+  fi
   # every prepare builds into $R/build, and a nightly and a beta can hold the two heavy slots at once
   lock "$R/build.lock" wait
   APP="$R/build/Build/Products/Release/Artemis.app"
   rm -rf "$APP" "$APP.dSYM"
   # no get-task-allow (CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO); Xcode signs Sparkle's helpers inside-out
-  xcodebuild -project "$PUB/Artemis.xcodeproj" -scheme Artemis -configuration Release -derivedDataPath "$R/build" \
+  xcodebuild -project "$SRC/Artemis.xcodeproj" -scheme Artemis -configuration Release -derivedDataPath "$R/build" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM=$TEAM CODE_SIGN_STYLE=Automatic CODE_SIGN_IDENTITY="Apple Development" \
     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO ARTEMIS_BUNDLE_ID=app.artemisbrowser.Artemis ARTEMIS_FEED_URL=$FEED \
-    ARTEMIS_CHANNEL=$CHANNEL ARTEMIS_GIT_SHA="$PRIVATE" \
+    ARTEMIS_CHANNEL=$CHANNEL ARTEMIS_GIT_SHA="$PRIVATE" SWIFT_ACTIVE_COMPILATION_CONDITIONS="$CONDITIONS" \
     MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION=$BUILD ARCHS=arm64 build >"$OUT/build.log" 2>&1 || true
   grep -E "error:|BUILD (SUCCEEDED|FAILED)" "$OUT/build.log" || true
   grep -q "BUILD SUCCEEDED" "$OUT/build.log" || die "build failed, see $OUT/build.log"
+  if [[ $SRC != "$PUB" ]]; then
+    rm -rf "$SRC"
+    "$R/private-gate" binary "$APP/Contents/MacOS/Artemis" || die "the binary names something private"
+  fi
+  echo "→ add-ons"
+  # pinning them changes the app's resources: it, the kit and the plug-ins are signed again, the rest nested keeps Xcode's
+  codesign -d --extract-certificates="$OUT/cert" "$APP" 2>/dev/null
+  SIGNER=$(openssl x509 -inform DER -in "$OUT/cert0" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+  rm -f "$OUT"/cert[0-9]*
+  codesign --force --timestamp --options runtime --sign "$SIGNER" "$APP/Contents/Frameworks/ArtemisKit.framework"
+  ADDON_PREVIOUS="$PUB/website/src/static/addons" ADDON_CHANNEL=$CHANNEL ADDON_TEAM=$TEAM tools/addons/pack.sh "$APP" "$R/build/Build/Products/Release" "$OUT/addons" "$SIGNER"
+  codesign --force --timestamp --sign "$SIGNER" --preserve-metadata=identifier,entitlements,requirements,flags "$APP"
+  for code in "$APP" "$APP/Contents/Frameworks/ArtemisKit.framework"; do
+    SIGNED=$(codesign -dvv "$code" 2>&1)
+    [[ $SIGNED == *"TeamIdentifier=$TEAM"* && $SIGNED == *"(runtime)"* ]] ||
+      die "$(basename "$code") isn't signed by team $TEAM with the hardened runtime"
+    [[ $SIGNED == *"Timestamp="* ]] || die "$(basename "$code") carries no secure timestamp"
+  done
+  # this channel's catalogue, signed like the DMG; publish puts it and the zips on the site
+  mv "$OUT/addons/addons.json" "$OUT/addons/catalogue-$CHANNEL.json"
+  "$R/sparkle/bin/sign_update" --ed-key-file "$R/sparkle_ed25519" "$OUT/addons/catalogue-$CHANNEL.json" |
+    sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' >"$OUT/addons/catalogue-$CHANNEL.json.sig"
+  [[ -s $OUT/addons/catalogue-$CHANNEL.json.sig ]] || die "the add-on catalogue isn't signed"
   codesign --verify --deep --strict "$APP"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]] ||
     die "the app's build isn't $BUILD"
@@ -153,6 +186,8 @@ PY
   for uuid in $(xcrun dwarfdump --uuid "$APP/Contents/MacOS/Artemis" | awk '{print $2}'); do
     mkdir -p "$HOME/Library/Developer/Artemis/dSYMs/$uuid" && cp -R "$APP.dSYM" "$HOME/Library/Developer/Artemis/dSYMs/$uuid/"
   done
+  # the app ships stripped; this stays local, publish uploads only $ASSET
+  ditto -c -k --keepParent "$APP.dSYM" "$OUT/${ASSET%.dmg}.dSYM.zip"
 
   echo "→ DMG"
   swift tools/dmg/background.swift "$OUT" && tiffutil -cathidpicheck "$OUT/bg.png" "$OUT/bg@2x.png" -out "$OUT/bg.tiff" >/dev/null
@@ -215,8 +250,10 @@ publish() {
     rm -f "$OUT/pushed"
     git -C "$PUB" reset -q --hard "$SOURCE"
     git -C "$PUB" "${FIN[@]}" rebase -q origin/main || { git -C "$PUB" rebase --abort; die "the source commit doesn't rebase onto public main"; }
-    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile AppIcon.icon ||
+    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools AppIcon.icon ||
       die "the public app sources changed since prepare"
+    # content-addressed, so every app's pinned zips stay; the catalogue is replaced
+    mkdir -p "$PUB/website/src/static/addons" && cp -R "$OUT/addons/" "$PUB/website/src/static/addons/"
     ! grep -q "<sparkle:version>$BUILD</sparkle:version>" "$APPCAST" || die "build $BUILD is already in the appcast"
     # newest first under the marker; nightlies keep the newest 3 above every beta and release
     python3 - "$APPCAST" "$OUT/item.xml" <<'PY' || die "a newer beta or release supersedes $BUILD"
@@ -241,7 +278,7 @@ PY
   SOURCE=$(git -C "$PUB" rev-parse HEAD)
   (cd "$PUB/website" && node build.mjs --check | grep -E "^fail|check:" && node build.mjs >/dev/null)
   if [[ -z $PUSHED ]]; then
-    git -C "$PUB" add website/src/static/appcast.xml website/src/site.config.mjs
+    git -C "$PUB" add website/src/static/appcast.xml website/src/site.config.mjs website/src/static/addons
     git -C "$PUB" "${FIN[@]}" commit -q -m "release: Artemis $VERSION ($BUILD), $CHANNEL"
   fi
   # the Discord announcement, only from a checkout that carries the private bot and its token

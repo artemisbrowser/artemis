@@ -137,14 +137,11 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     /// `code` behind the script's match patterns and the extension's host access, neither of which
     /// WebKit checks for a script added to the page natively
     private static func matching(_ script: [String: Any], granted: [String], _ code: String) -> String {
-        let test = { (patterns: [String]) -> String in
-            let sources = (try? JSONSerialization.data(withJSONObject: patterns.compactMap(PageNamespaceGate.regexSource)))
-                .map { String(decoding: $0, as: UTF8.self) } ?? "[]"
-            return sources + ".some((p) => new RegExp(p).test(location.href.split('#')[0]))"
+        var conditions = [PageNamespaceGate.anyMatch(granted)]
+        if let matches = script["matches"] as? [String], !matches.isEmpty { conditions.append(PageNamespaceGate.anyMatch(matches)) }
+        if let excluded = script["excludeMatches"] as? [String], !excluded.isEmpty {
+            conditions.append("!" + PageNamespaceGate.anyMatch(excluded))
         }
-        var conditions = [test(granted)]
-        if let matches = script["matches"] as? [String], !matches.isEmpty { conditions.append(test(matches)) }
-        if let excluded = script["excludeMatches"] as? [String], !excluded.isEmpty { conditions.append("!" + test(excluded)) }
         return "if (\(conditions.joined(separator: " && "))) {\n\(code)\n}"
     }
 

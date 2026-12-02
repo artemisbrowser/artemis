@@ -17,16 +17,22 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
     case search = "Search"
     case media = "Media"
     case extensions = "Extensions"
+    case addons = "Add-ons"
     case intelligence = "Intelligence"
 
     fileprivate static let groups: [[SettingsPane]] = {
         var groups: [[SettingsPane]] = [
             [.general, .about, .appearance, .profiles, .privacy],
             [.sidebar, .tabs, .links, .search, .media],
-            [.extensions, .intelligence],
+            [.extensions, .addons, .intelligence],
         ]
         return groups
     }()
+
+    /// Intelligence holds the Intelligence and Agent add-ons, and is listed while either is added
+    @MainActor var isListed: Bool {
+        self != .intelligence || !Addons.shared.installed.isDisjoint(with: [.intelligence, .agent])
+    }
 
     var symbol: String {
         switch self {
@@ -41,6 +47,7 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
         case .search: "magnifyingglass"
         case .media: "play.rectangle.fill"
         case .extensions: "puzzlepiece.extension.fill"
+        case .addons: "shippingbox.fill"
         case .intelligence: "sparkles"
         }
     }
@@ -56,6 +63,7 @@ struct SettingsView: View {
     @State private var query = ""
     @State private var profiles = ProfilesNavigator.shared
     @State private var spotlight = SettingsSpotlight.shared
+    @State private var tabsSection = TabsSection.tabs
     @State private var hits: [SettingID] = []
     /// the on-device model is reading the query
     @State private var asking = false
@@ -80,7 +88,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationSplitView {
             SettingsSidebar(
-                selection: selectedPane, query: query, hits: hits, asking: asking,
+                selection: shownPane, query: query, hits: hits, asking: asking,
                 select: go, open: openProfilePage, reveal: { spotlight.reveal($0) })
                 .searchable(text: $query, placement: .sidebar, prompt: "Search settings")
                 .onSubmit(of: .search) { if let first = hits.first { spotlight.reveal(first) } }
@@ -88,13 +96,13 @@ struct SettingsView: View {
                 .navigationSplitViewColumnWidth(240)
         } detail: {
             ScrollViewReader { proxy in
-                page(selectedPane)
+                page(shownPane)
                     .coordinateSpace(.named(SettingsSpotlight.space))
                     .onChange(of: spotlight.pending, initial: true) { _, id in
                         if let id { Task { await reveal(id, proxy) } }
                     }
             }
-            .navigationTitle(subpage?.title ?? selectedPane.rawValue)
+            .navigationTitle(subpage?.title ?? shownPane.rawValue)
             // a profile's page says whose it is
             .navigationSubtitle(subpage == nil ? "" : profiles.profile.name)
             .toolbar {
@@ -106,6 +114,31 @@ struct SettingsView: View {
                     Button(action: goForward) { Image(systemName: "chevron.right") }
                         .disabled(forward.isEmpty)
                         .accessibilityLabel("Forward")
+                }
+                if selectedPane == .tabs {
+                    ToolbarItem(placement: .principal) {
+                        Picker("Section", selection: $tabsSection) {
+                            Text("Tabs").tag(TabsSection.tabs)
+                            Text("Split View").tag(TabsSection.split)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                }
+                if selectedPane == .extensions {
+                    ToolbarItem(placement: .primaryAction) {
+                        Toggle(
+                            "Enable extensions",
+                            isOn: Bindable(ExtensionManager.shared).isMasterEnabled.undoable("Extensions"))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .tint(.accentColor)
+                            .tooltip("Turn extensions on or off")
+                            .accessibilityLabel("Enable extensions")
+                            .settingsAnchor(.extensionsEnabled)
+                            .padding(.horizontal, 8)
+                    }
                 }
                 if Updates.shared.isEnabled {
                     // an offer is the circle alone, except on About, where the pill replaces it
@@ -141,6 +174,8 @@ struct SettingsView: View {
         }
     }
 
+    /// a pane whose add-ons were removed shows Add-ons instead
+    private var shownPane: SettingsPane { selectedPane.isListed ? selectedPane : .addons }
     /// the profile page open under Profiles, if one is
     private var subpage: ProfilesNavigator.Page? { selectedPane == .profiles ? profiles.page : nil }
 
@@ -182,6 +217,7 @@ struct SettingsView: View {
     private func reveal(_ id: SettingID, _ proxy: ScrollViewProxy) async {
         spotlight.pending = nil
         let entry = id.entry
+        if entry.pane == .tabs { tabsSection = entry.section == "Split View" ? .split : .tabs }
         if let page = entry.page {
             openProfilePage(page)
         } else {
@@ -225,10 +261,11 @@ struct SettingsView: View {
         case .profiles: ProfilesSettings()
         case .privacy: PrivacySettings()
         case .extensions: ExtensionsSettings()
+        case .addons: AddonsSettings()
         case .search: SearchSettings()
         case .media: MediaSettings()
         case .sidebar: SidebarSettings()
-        case .tabs: TabsSettings()
+        case .tabs: TabsSettings(section: tabsSection)
         case .links: LinksSettings()
         case .intelligence: IntelligenceSettings()
         }
@@ -278,10 +315,10 @@ private struct SettingsSidebar: View {
                 if query.isEmpty {
                     AppCard(icon: icon)
                     ForEach(SettingsPane.groups, id: \.self) { group in
-                        rows(group)
+                        rows(group.filter(\.isListed))
                     }
                 } else {
-                    let found = SettingsPane.allCases.filter { $0.rawValue.localizedCaseInsensitiveContains(query) }
+                    let found = SettingsPane.allCases.filter { $0.isListed && $0.rawValue.localizedCaseInsensitiveContains(query) }
                     let pages = [ProfilesNavigator.Page.passwords, .autofill, .clearData].filter {
                         $0.title.localizedCaseInsensitiveContains(query)
                     }

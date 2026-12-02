@@ -83,6 +83,7 @@ struct MeshEditor: View {
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .named(space))
                     .onChanged { value in
+                        if value.translation != .zero { DragCursor.hold() }
                         if dragOrigin == nil {
                             dragOrigin = CGPoint(x: point.x * size.width, y: point.y * size.height)
                             didDrag = false

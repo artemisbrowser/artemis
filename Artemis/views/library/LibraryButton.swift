@@ -13,34 +13,9 @@ struct LibraryButton: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
-                // the star's bottom is cut level with the triangle's base by an oversized mask
-                // applied after rotation; every shape rises by the same 1pt on hover so the cut
-                // stays put. the box is drawn last, over their bases
-                Star(cornerRadius: 0.32)
-                    .frame(width: 11, height: 11)
-                    .rotationEffect(.degrees(isHovering ? -208 : -8))
-                    .mask(
-                        Rectangle()
-                            .frame(width: 40, height: 40)
-                            .offset(y: -19)
-                    )
-                    .offset(x: -2.5, y: isHovering ? -3.5 : -2.5)
-
-                Image(systemName: "triangle.fill")
-                    .font(.system(size: 3.3))
-                    .rotationEffect(.degrees(isHovering ? -5 : -20))
-                    .offset(x: 4.5, y: isHovering ? -5 : -4)
-
-                Circle()
-                    .frame(width: 2, height: 2)
-                    .offset(x: isHovering ? 3.5 : 2, y: isHovering ? -8 : -7)
-
-                StorageBox()
-                    .offset(y: 4)
-            }
-            .modifier(ChromeButtonFace(isHovering: isHovering, standalone: true))
-            .overlay { DownloadRing() }
+            LibraryGlyph(lifted: isHovering)
+                .modifier(ChromeButtonFace(isHovering: isHovering, standalone: true))
+                .overlay { DownloadRing() }
         }
         .buttonStyle(.plain)
         .background(DownloadLanding())
@@ -51,6 +26,40 @@ struct LibraryButton: View {
             onHoverChanged?(hovering)
         }
         .tooltip("Library")
+    }
+}
+
+/// the storage tray with its shapes; `lifted` raises them and twirls the star
+struct LibraryGlyph: View {
+    var lifted = false
+
+    var body: some View {
+        ZStack {
+            // the star's bottom is cut level with the triangle's base by an oversized mask
+            // applied after rotation; every shape rises by the same 1pt on hover so the cut
+            // stays put. the box is drawn last, over their bases
+            Star(cornerRadius: 0.32)
+                .frame(width: 11, height: 11)
+                .rotationEffect(.degrees(lifted ? -208 : -8))
+                .mask(
+                    Rectangle()
+                        .frame(width: 40, height: 40)
+                        .offset(y: -19)
+                )
+                .offset(x: -2.5, y: lifted ? -3.5 : -2.5)
+
+            Image(systemName: "triangle.fill")
+                .font(.system(size: 3.3))
+                .rotationEffect(.degrees(lifted ? -5 : -20))
+                .offset(x: 4.5, y: lifted ? -5 : -4)
+
+            Circle()
+                .frame(width: 2, height: 2)
+                .offset(x: lifted ? 3.5 : 2, y: lifted ? -8 : -7)
+
+            StorageBox()
+                .offset(y: 4)
+        }
     }
 }
 

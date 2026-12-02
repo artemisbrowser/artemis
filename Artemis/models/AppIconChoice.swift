@@ -68,6 +68,20 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         case .home: (rgb(0xf5a524), rgb(0xf0583a))
         }
     }
+
+    /// the space preset a fresh install's first space wears under this icon
+    var spacePreset: SpacePreset {
+        let index = switch self {
+        case .rigel, .neptune: 0
+        case .aurora, .oxygenIII: 1
+        case .io, .cosmicLatte: 2
+        case .mars, .betelgeuse, .home: 3
+        case .hydrogenAlpha: 4
+        case .nebula: 5
+        case .moon: 6
+        }
+        return SpacePreset.all[index]
+    }
 }
 
 private func rgb(_ hex: Int) -> Color {

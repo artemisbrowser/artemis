@@ -128,26 +128,34 @@ extension ExtensionAPIBridge {
         "microphone": .microphone, "notifications": .notifications,
     ]
 
-    /// the origins each extension set, by "id|profile|permission": its `clear` and its uninstall undo only its own
+    /// the origins each extension set in the `regular` scope, by "id|profile|permission": its `clear` and its
+    /// uninstall undo only its own
     private static var contentSet: [String: Set<String>] {
         get { (UserDefaults.standard.dictionary(forKey: "extensionContentSettings") as? [String: [String]] ?? [:]).mapValues { Set($0) } }
         set { UserDefaults.standard.set(newValue.mapValues { Array($0) }, forKey: "extensionContentSettings") }
     }
+    /// the same for `incognito_session_only`: never written, and gone with the incognito answers it names
+    private static var incognitoContentSet: [String: Set<String>] = [:]
+
+    /// the last incognito window closed
+    static func forgetIncognitoContentSettings() {
+        incognitoContentSet = [:]
+    }
 
     /// an uninstalled extension's site settings go with it, in every profile and incognito
     func forgetContentSettings(of id: String) {
-        for (key, origins) in Self.contentSet where key.hasPrefix(id + "|") {
-            let parts = key.split(separator: "|").map(String.init)
-            guard parts.count == 3, let profile = UUID(uuidString: parts[1]),
-                let permission = SitePermission(rawValue: parts[2]),
-                let store = BrowserCore.shared.profile(profile)?.sitePermissions
-            else { continue }
-            for origin in origins {
-                store.forget(origin, permission)
-                store.forget(origin, permission, ephemeral: true)
+        for (entries, ephemeral) in [(Self.contentSet, false), (Self.incognitoContentSet, true)] {
+            for (key, origins) in entries where key.hasPrefix(id + "|") {
+                let parts = key.split(separator: "|").map(String.init)
+                guard parts.count == 3, let profile = UUID(uuidString: parts[1]),
+                    let permission = SitePermission(rawValue: parts[2]),
+                    let store = BrowserCore.shared.profile(profile)?.sitePermissions
+                else { continue }
+                for origin in origins { store.forget(origin, permission, ephemeral: ephemeral) }
             }
         }
         Self.contentSet = Self.contentSet.filter { !$0.key.hasPrefix(id + "|") }
+        Self.incognitoContentSet = Self.incognitoContentSet.filter { !$0.key.hasPrefix(id + "|") }
     }
 
     /// a pattern names one site: scheme http, https or `*`, a host without wildcards, any path
@@ -176,9 +184,8 @@ extension ExtensionAPIBridge {
             }
             return ["setting": setting]
         case "contentSettings.clear":
-            for origin in Self.contentSet.removeValue(forKey: key) ?? [] {
-                store.forget(origin, permission, ephemeral: incognito)
-            }
+            let own = incognito ? Self.incognitoContentSet.removeValue(forKey: key) : Self.contentSet.removeValue(forKey: key)
+            for origin in own ?? [] { store.forget(origin, permission, ephemeral: incognito) }
             return ["ok": true]
         default:
             let pattern = message["primaryPattern"] as? String ?? ""
@@ -194,7 +201,11 @@ extension ExtensionAPIBridge {
                 default: store.forget(origin, permission, ephemeral: incognito)
                 }
             }
-            Self.contentSet[key, default: []].formUnion(origins)
+            if incognito {
+                Self.incognitoContentSet[key, default: []].formUnion(origins)
+            } else {
+                Self.contentSet[key, default: []].formUnion(origins)
+            }
             return ["ok": true]
         }
     }

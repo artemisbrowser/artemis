@@ -46,6 +46,12 @@ struct WebApp: Codable, Identifiable, Equatable {
         return site == home
     }
 
+    /// `tab` shows, or is asked to sign in to, anything but the app's own origin; a page with no address yet is home
+    func isAway(_ tab: BrowserTab?) -> Bool {
+        guard let shown = UrlField.shownURL(for: tab) else { return false }
+        return SitePermissionStore.originString(shown) != SitePermissionStore.originString(url)
+    }
+
     /// the count in a title like "Inbox (3)" or "(12) Chat"
     static func badge(in title: String) -> String? {
         title.firstMatch(of: /\((\d{1,4}\+?)\)/).map { String($0.1) }
@@ -110,7 +116,7 @@ final class WebApps {
     func app(_ id: UUID?) -> WebApp? { apps.first { $0.id == id } }
 
     static func canInstall(_ tab: BrowserTab) -> Bool {
-        !tab.isPrivate && tab.manager?.webAppID == nil && ["https", "http"].contains(tab.url?.scheme)
+        Addons.shared.installed.contains(.webApps) && !tab.isPrivate && tab.manager?.webAppID == nil && ["https", "http"].contains(tab.url?.scheme)
     }
 
     func launcher(of app: WebApp) -> URL {
@@ -276,7 +282,12 @@ final class WebApps {
                 .flatMap(UUID.init),
             let app = apps.first(where: { $0.id == id })
         else { return false }
-        open(app)
+        if Addons.shared.installed.contains(.webApps) {
+            open(app)
+        } else if let manager = BrowserWindows.shared.mainManagers.first {
+            manager.card = .addon(.webApps)
+            BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
+        }
         return true
     }
 
@@ -291,6 +302,10 @@ final class WebApps {
 
     /// once at launch: listens for launchers quitting, and rewrites any an older Artemis wrote
     func start() {
+        Addons.shared.onChange(.webApps) {
+            guard !Addons.shared.installed.contains(.webApps) else { return }
+            for app in self.apps { self.window(of: app)?.performClose(nil) }
+        }
         DistributedNotificationCenter.default().addObserver(
             forName: Self.event("quit"), object: nil, queue: .main
         ) { note in
@@ -410,8 +425,9 @@ final class WebApps {
         switch app.icon {
         case .favicon:
             guard let image = favicon ?? FaviconStore.shared.icon(for: app.url.host()) else { return nil }
-            let light = FaviconStore.isLight(image)
-            return Self.plate(light ? NSColor(white: 0.12, alpha: 1) : .white) { image.draw(in: $0.insetBy(dx: 192, dy: 192)) }
+            // a favicon's own square background carries on across the plate, or it sits framed in white
+            let fill = FaviconStore.edgeColour(image) ?? (FaviconStore.isLight(image) ? NSColor(white: 0.12, alpha: 1) : .white)
+            return Self.plate(fill) { image.draw(in: $0.insetBy(dx: 192, dy: 192)) }
         case .image:
             guard let image = NSImage(contentsOf: Self.pickedImage(of: app)) else { return nil }
             return Self.plate(.white) { plate in
@@ -462,14 +478,15 @@ final class WebApps {
         }
     }
 
-    /// 824 of 1024 points, corner radius 185, clipped to the plate
-    private static func plate(_ fill: NSColor, _ draw: @escaping (NSRect) -> Void) -> NSImage {
+    /// 824 of 1024 points with a continuous 215 pt corner, the macOS 27 app icon's shape to the pixel
+    static func plate(_ fill: NSColor, _ draw: @escaping (NSRect) -> Void) -> NSImage {
         NSImage(size: NSSize(width: 1024, height: 1024), flipped: false) { _ in
             let plate = NSRect(x: 100, y: 100, width: 824, height: 824)
-            let shape = NSBezierPath(roundedRect: plate, xRadius: 185, yRadius: 185)
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.addPath(Path(roundedRect: plate, cornerRadius: 215, style: .continuous).cgPath)
+            context.clip()
             fill.setFill()
-            shape.fill()
-            shape.addClip()
+            plate.fill()
             draw(plate)
             return true
         }
@@ -488,7 +505,7 @@ final class WebApps {
     }
 }
 
-private extension NSImage {
+extension NSImage {
     func rendered(pixels: Int) -> CGImage? {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8, samplesPerPixel: 4,
@@ -501,7 +518,7 @@ private extension NSImage {
         return rep.cgImage
     }
 
-    func png() -> Data? {
+    fileprivate func png() -> Data? {
         rendered(pixels: 1024).map { NSBitmapImageRep(cgImage: $0) }?.representation(using: .png, properties: [:])
     }
 }

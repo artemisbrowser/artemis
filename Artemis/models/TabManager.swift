@@ -24,12 +24,30 @@ final class TabManager {
     /// one per window: the bubble draws in this window's own panel
     @ObservationIgnored let tooltipState = TooltipState()
 
-    /// this window's sidebar is unlocked (peeks on hover). the last toggle in
-    /// any window is what the next window opens with
-    var isSidebarCollapsed = UserDefaults.standard.bool(forKey: TabManager.sidebarCollapsedKey) {
-        didSet { UserDefaults.standard.set(isSidebarCollapsed, forKey: Self.sidebarCollapsedKey) }
+    /// this window's sidebar is unlocked (peeks on hover), and always is with tabs on top.
+    /// the last toggle in any window is what the next opens with
+    var isSidebarCollapsed: Bool {
+        get { isSidebarUnpinned || tabsOnTop }
+        set { if !tabsOnTop { isSidebarUnpinned = newValue } }
+    }
+    private var isSidebarUnpinned = UserDefaults.standard.bool(forKey: TabManager.sidebarCollapsedKey) {
+        didSet { UserDefaults.standard.set(isSidebarUnpinned, forKey: Self.sidebarCollapsedKey) }
     }
     private static let sidebarCollapsedKey = "isSidebarCollapsed"
+    /// `WindowChrome.tabsOnTopKey`, mirrored by the window's view so the sidebar can observe it
+    var tabsOnTop = WindowChrome.allowsTop(UserDefaults.standard.bool(forKey: WindowChrome.tabsOnTopKey)) {
+        didSet { if !tabsOnTop { isTabBarHidden = false } }
+    }
+    /// tabs on top only: this window's bars are put away for the page alone
+    var isTabBarHidden = false
+    var sidebarToggleTitle: String {
+        tabsOnTop ? (isTabBarHidden ? "Show Tab Bar" : "Hide Tab Bar") : (isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar")
+    }
+
+    /// ⌘S: the sidebar, or with tabs on top the bars
+    func toggleSidebar() {
+        if tabsOnTop { isTabBarHidden.toggle() } else { isSidebarCollapsed.toggle() }
+    }
 
     var selectedSpaceID: Space.ID
 
@@ -155,11 +173,56 @@ final class TabManager {
     var isFindBarVisible = false
     var isAgentPanelVisible = false {
         didSet {
+            if isAgentPanelVisible { isBoostPanelVisible = false }
             guard oldValue, !isAgentPanelVisible, isAgentFieldFocused else { return }
             // the keyboard the panel's field held goes back to the page
             DispatchQueue.main.async { [weak self] in self?.selectedTab?.webHost?.focusHostedWebView() }
         }
     }
+    /// the Boost panel takes the agent panel's place: one shows at a time
+    var isBoostPanelVisible = false {
+        didSet { if isBoostPanelVisible { isAgentPanelVisible = false } }
+    }
+
+    var boostPane = BoostPane.style
+    private(set) var isZapping = false
+
+    /// Zap: picks elements in the open page to hide, or ends the picking under way. kept picks go
+    /// to the Boost for `host`, the page's own by default; `keep` false hides until reload
+    func zap(keep: Bool = true, host: String? = nil) {
+        if isZapping { return endZap() }
+        guard BoostInjection.isAvailable, !SpaceLock.shared.isLocked(currentSpace), let tab = selectedTab,
+            let site = BoostStore.site(of: tab.url)
+        else { return }
+        (boostPane, isBoostPanelVisible) = (.zap, true)
+        guard BoostInjection.isEnabled else { return }
+        isZapping = true
+        tab.webHost?.focusHostedWebView()
+        Task {
+            await BoostZap.pick(in: tab, keep: keep) { selector in
+                let store = BoostStore.shared
+                store.edit(store.covering(host ?? site) ?? Boost(host: host ?? site), unsaved: tab.isPrivate) { boost in
+                    if boost.zaps?.contains(selector) != true { boost.zaps = (boost.zaps ?? []) + [selector] }
+                    boost.isEnabled = true
+                }
+            }
+            if BoostZap.picking?.manager !== self { isZapping = false }
+        }
+    }
+
+    /// ends picking now, not when the page it ran in next answers. nothing when no Zap is under way
+    func endZap() {
+        guard isZapping else { return }
+        BoostZap.stop()
+        isZapping = false
+    }
+
+    /// View › Boost This Site, never over a locked space
+    func toggleBoostPanel() {
+        isBoostPanelVisible =
+            !isBoostPanelVisible && BoostInjection.isAvailable && !SpaceLock.shared.isLocked(currentSpace)
+    }
+
     /// the built-in agent conversation this window's panel shows
     private(set) var agentTask: AgentTask?
 
@@ -246,8 +309,7 @@ final class TabManager {
     var feedback: FeedbackDraft?
     /// the New Live Folder sheet, or nil when it isn't up
     var liveFolderDraft: LiveFolderDraft?
-    /// the gift card is up
-    var isGiftVisible = false
+    var card: WindowCard?
     /// the ⇧-click Peek preview, belonging to no space; nil when closed
     var peekTab: BrowserTab?
     /// the link under the pointer, for the status capsule
@@ -289,9 +351,9 @@ final class TabManager {
     /// ⌘G / ⌘⇧G: bumped by the menu, watched by the find bar, which owns the search
     var findNextRequest = 0
     var findPreviousRequest = 0
-    /// bumped to ask the top space header to open its editor (so the bottom
-    /// icons' "Edit Space…" reuses the one editor anchored at the top)
-    var editSpaceRequest = 0
+    /// a space whose editor the top header opens once that space's header is up;
+    /// the header clears it, so it survives a header mounted after it was set
+    var editSpacePending: Space.ID?
     /// bumped to peek a collapsed sidebar, as a dwell on the window edge does
     var sidebarPeekRequest = 0
     /// bumped to peek a collapsed sidebar for a moment, long enough to see a tab arrive
@@ -385,11 +447,15 @@ final class TabManager {
             return
         }
         core.isLoaded = true
-        Bench.mark("TabManager.init begin")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager.init begin")
+        #endif
         // build everything in locals first — stored properties must all be
         // initialized before `self` (and `self.spaces`) can be touched
         let session = SessionStore.load()
-        Bench.mark("TabManager: session decoded")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: session decoded")
+        #endif
         // while a session that won't decode is on disk or set aside, its profiles and tabs are
         // unknown, so sweep nothing they own
         let sessionUnreadable =
@@ -397,14 +463,16 @@ final class TabManager {
             || FileManager.default.fileExists(atPath: SessionStore.fileURL.appendingPathExtension("unreadable").path)
         let loadedProfiles = session.map { $0.profiles.map(Self.makeProfile(from:)) }
             ?? [Self.makeProfile(from: .makeDefault())]
-        Bench.mark("TabManager: profiles made")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: profiles made")
+        #endif
         let loadedSpaces: [Space]
         if let loaded = session?.spaces, !loaded.isEmpty {
             loadedSpaces = loaded.map(Self.makeSpace(from:))
         } else {
             let first = Space(
                 name: "Personal", icon: "circle.fill",
-                appearance: SpacePreset.all[0].appearance)
+                appearance: AppIconChoice.current.spacePreset.appearance)
             // migrate legacy global pinned tabs into the first space
             let legacy = (UserDefaults.standard.array(forKey: Self.legacyPinnedKey) as? [String]) ?? []
             first.tabs = legacy.compactMap(URL.init(string:)).map {
@@ -422,11 +490,13 @@ final class TabManager {
             selected = loadedSpaces[0].id
         }
 
-        Bench.mark("TabManager: session loaded")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: session loaded")
+        #endif
         selectedSpaceID = selected
         core.persistedSpaceID = selected
         profiles = loadedProfiles
-        CertificateTrust.seedStrictHosts(into: profiles)
+        CertificateTrust.seedStrictHosts(into: profiles, complete: !sessionUnreadable)
         spaces = loadedSpaces
         essentialBySpace = rememberedEssentials
 
@@ -441,11 +511,15 @@ final class TabManager {
             async let applied: Void = ContentBlocker.shared.apply()
             if PerfFlags.startsLaunchPageEarly { await makeLaunchPageOnceVisible() }
             await ContentBlocker.shared.untilRulesSettled()
-            Bench.mark("launch page: rules installed")
+            #if ARTEMIS_LAB
+                Bench.mark("launch page: rules installed")
+            #endif
             prepareCurrentSpace()
             await applied
         }
-        Bench.mark("TabManager: tabs wired")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: tabs wired")
+        #endif
         if !sessionUnreadable {
             // sweep on-disk jars no profile owns — left by a delete whose teardown
             // lost the "still in use" race
@@ -460,12 +534,16 @@ final class TabManager {
                 TabNameStore.shared.handOverCustomNames(to: restored, archives: profiles.map(\.archive))
             }
         }
-        Bench.mark("TabManager: profiles reconciled")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: profiles reconciled")
+        #endif
         startArchiveSweeps()
 
         // bring the WebExtensions runtime online and let it drive these tabs
         ExtensionManager.shared.attach(tabManager: self)
-        Bench.mark("TabManager: extensions attached")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager: extensions attached")
+        #endif
         AgentBridge.shared.start()
 
         // fingerprint defence, before anything else goes into the shared
@@ -508,7 +586,9 @@ final class TabManager {
 
         observeAppFocusForPiP()
         miniPlayer.onReturnToBrowser = { tab in tab.manager?.revealTab(tab) }
-        Bench.mark("TabManager.init end")
+        #if ARTEMIS_LAB
+            Bench.mark("TabManager.init end")
+        #endif
     }
 
     /// is this window the one showing `tab` right now — the page on screen, a
@@ -777,6 +857,7 @@ final class TabManager {
                 profile.sitePermissions.forgetEphemeral()
                 profile.certificateTrust.forgetEphemeral()
             }
+            ExtensionAPIBridge.forgetIncognitoContentSettings()
             ChromeDisguise.forgetEphemeral()
             ContentBlocker.shared.forgetEphemeral()
         }
@@ -868,7 +949,10 @@ final class TabManager {
         get { selectedTab?.id }
         set {
             let previous = selectedTab
-            if previous?.id != newValue { closeAddressEdit() }
+            if previous?.id != newValue {
+                closeAddressEdit()
+                endZap()
+            }
             // the tab being left was in use until now
             previous?.touch()
             let autoPiP = UserDefaults.standard.bool(forKey: Self.autoPictureInPictureKey)
@@ -1042,7 +1126,7 @@ final class TabManager {
         let space = self.space(of: tab) ?? currentSpace
         guard let index = space.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         let successor = space.successor(of: tab.id)
-        rememberClosed(tab, from: space, act: act ?? ClosedAct(name: tab.isPinned ? "Archive Pinned Tab" : "Close Tab"))
+        rememberClosed(tab, from: space, act: act ?? ClosedAct(name: tab.closeTitle))
         detachFromSplit(tab)
         // ✕ on a pinned tab archives it (incognito excepted: no disk)
         if tab.isPinned, !tab.isPrivate,
@@ -1409,12 +1493,13 @@ final class TabManager {
         }
     }
 
-    /// drop the newest entry without reopening it — only the suite needs this,
-    /// to get to the empty-stack case
-    @discardableResult
-    func removeFirstForTesting() -> ClosedTab? {
-        closedTabs.isEmpty ? nil : closedTabs.removeFirst()
-    }
+    #if ARTEMIS_LAB
+        /// drop the newest entry without reopening it, to reach the empty-stack case
+        @discardableResult
+        func removeFirstForTesting() -> ClosedTab? {
+            closedTabs.isEmpty ? nil : closedTabs.removeFirst()
+        }
+    #endif
 
     /// what ⇧⌘T brings back next: a folder deleted more recently than the newest
     /// closed tab, and not as part of the same act, comes back on its own
@@ -1964,7 +2049,7 @@ final class TabManager {
 
     /// fully remove a favourite from the grid (the ✕ on its tile)
     func removeEssential(_ tab: BrowserTab, act: ClosedAct? = nil) {
-        rememberClosed(tab, from: nil, act: act ?? ClosedAct(name: "Remove from Favourites"))
+        rememberClosed(tab, from: nil, act: act ?? ClosedAct(name: "Delete Favourite"))
         for profile in profiles { profile.essentials.removeAll { $0.id == tab.id } }
         SpotlightIndex.forget(.items([tab.id]))
         letGo(of: tab)
@@ -2266,17 +2351,18 @@ final class TabManager {
         }
         tab.onDidNavigate = { [weak tab] url, title in
             guard let tab, let owner = tab.manager else { return }
-            // neither incognito nor a diagnostic run, whose hundreds of pages aren't the user's, leaves
-            // history; a lab copy's self-test does, into data of its own
-            let diagnostic = !SelfTest.isRequested && ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] != nil
             owner.scheduleSave()
-            if !diagnostic, !ContentBlocker.shared.isAdult(url), let profile = owner.core.profile(tab.profileID) {
+            if tab.id == owner.selectedTabID { owner.offerHandoff() }
+            #if ARTEMIS_LAB
+                // a diagnostic run's pages stay out of history; a self-test's land in its lab copy's own data
+                if !SelfTest.isRequested, ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] != nil { return }
+            #endif
+            if !ContentBlocker.shared.isAdult(url), let profile = owner.core.profile(tab.profileID) {
                 // a Peek has no space of its own; it counts as the one it was opened over
                 let space = owner.space(of: tab) ?? (tab.isEssential ? nil : owner.currentSpace)
                 profile.history.record(url: url, title: title, space: space?.id)
                 owner.indexPageText(tab, into: profile.pageIndex, url: url, title: title)
             }
-            if tab.id == owner.selectedTabID { owner.offerHandoff() }
         }
     }
 
@@ -2526,6 +2612,7 @@ final class TabManager {
         // a staged split selection is per-space; leaving the space discards it
         clearSelection()
         closeAddressEdit()
+        endZap()
         // the real selection now matches any release-time content override; drop
         // it so the web card reads straight from selectedTab again
         endContentSwitch()
@@ -2692,7 +2779,7 @@ final class TabManager {
         adoptProfiles(haul.profiles)
         // a fresh install's lone Personal, never touched, gives way to spaces landing in its profile
         let untouched = spaces.count == 1 ? spaces.first.flatMap { only in
-            only.name == "Personal" && only.icon == "circle.fill" && only.appearance == SpacePreset.all[0].appearance
+            only.name == "Personal" && only.icon == "circle.fill" && SpacePreset.all.contains { $0.appearance == only.appearance }
                 && only.tabs.isEmpty && only.folders.isEmpty && !only.requiresUnlock ? only : nil
         } : nil
         let made = haul.spaces.filter { data in !spaces.contains { $0.id == data.id } }.map { data in
@@ -2859,6 +2946,12 @@ final class TabManager {
     /// every browser window's model, this one first whether or not its window registered
     private var mainWindows: [TabManager] {
         [self] + BrowserWindows.shared.mainManagers.filter { $0 !== self }
+    }
+
+    /// a fresh install's lone space, still in the previous icon's preset, takes on the new icon's
+    func followIcon(from old: AppIconChoice) {
+        guard spaces.count == 1, let only = spaces.first, only.appearance == old.spacePreset.appearance else { return }
+        updateSpace(only, appearance: AppIconChoice.current.spacePreset.appearance)
     }
 
     func updateSpace(
@@ -3075,7 +3168,9 @@ final class TabManager {
             ContinuousClock.now - start < .seconds(1) {
             try? await Task.sleep(for: .milliseconds(4))
         }
-        Bench.mark("launch page: window visible")
+        #if ARTEMIS_LAB
+            Bench.mark("launch page: window visible")
+        #endif
         guard let tab = selectedTab ?? currentSpace.firstOpenTab else { return }
         _ = tab.webView
     }
@@ -3184,7 +3279,7 @@ final class TabManager {
         let today = currentSpace.todayTabs
         guard let index = today.firstIndex(where: { $0.id == tab.id }) else { return }
         let doomed = onlyBelow ? Array(today[(index + 1)...]) : today.filter { $0.id != tab.id }
-        let act = ClosedAct(name: onlyBelow ? "Close Tabs Below" : "Close Other Tabs")
+        let act = ClosedAct(name: onlyBelow ? "Close Tabs Below" : "Close Other Unpinned Tabs")
         for other in doomed { close(other, act: act, wakesSuccessor: false) }
         prepareCurrentSpace()
     }

@@ -23,7 +23,7 @@ struct WindowDragStrip: NSViewRepresentable {
 
     /// `performDrag` hands the drag to the window server and returns at once, and
     /// the release may never be sent: the drag is over when the button is up
-    fileprivate static func drag(_ window: NSWindow, with event: NSEvent) {
+    static func drag(_ window: NSWindow, with event: NSEvent) {
         let manager = BrowserWindows.shared.manager(for: window)
         manager?.isDraggingWindow = true
         perform(window, event)

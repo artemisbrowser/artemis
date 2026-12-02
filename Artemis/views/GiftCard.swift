@@ -13,9 +13,8 @@ struct GiftCard: View {
     @State private var arrived = false
     /// spans the More button out to the card's edge; the share menu hangs from it
     @State private var moreSide = NSView()
-    @State private var escMonitor: Any?
 
-    private static let inset: CGFloat = 18
+    fileprivate static let inset: CGFloat = 18
     private static let sends: [(label: String, symbol: String, service: NSSharingService.Name?)] = [
         ("Messages", "message.fill", .composeMessage),
         ("Mail", "envelope.fill", .composeEmail),
@@ -35,10 +34,10 @@ struct GiftCard: View {
                 ForEach(Array(Self.sends.enumerated()), id: \.offset) { index, send in
                     GiftSend(label: send.label, symbol: send.symbol) {
                         guard let service = send.service else {
-                            return Gift.more(from: moreSide, face: GiftSend.face) { manager.isGiftVisible = false }
+                            return Gift.more(from: moreSide, face: GiftSend.face) { manager.card = nil }
                         }
                         Gift.send(service)
-                        manager.isGiftVisible = false
+                        manager.card = nil
                     }
                     .background {
                         if send.service == nil {
@@ -51,21 +50,8 @@ struct GiftCard: View {
                 }
             }
         }
-        .padding(Self.inset)
-        .frame(width: GiftTicket.size.width + 2 * Self.inset)
-        .glassEffect(.regular, in: .rect(cornerRadius: GiftTicket.radius + Self.inset))
-        .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
-        .onAppear {
-            DispatchQueue.main.async { arrived = true }
-            // a monitor, as SwiftUI's key handling never sees keys over a WKWebView; it sees every window's
-            escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [manager] event in
-                guard event.keyCode == 53, let window = event.window, BrowserWindows.shared.manager(for: window) === manager
-                else { return event }
-                manager.isGiftVisible = false
-                return nil
-            }
-        }
-        .onDisappear { if let escMonitor { NSEvent.removeMonitor(escMonitor) } }
+        .windowCard(manager)
+        .onAppear { DispatchQueue.main.async { arrived = true } }
     }
 
     /// the link, which copies itself when pressed and says so for a moment
@@ -97,6 +83,34 @@ struct GiftCard: View {
         .onHover { linkHovering = $0 }
         .animation(Motion.panel, value: copied)
         .animation(Motion.hover, value: linkHovering)
+    }
+}
+
+extension View {
+    /// a card over `manager`'s window, in the gift card's glass and width; Esc closes it
+    func windowCard(_ manager: TabManager) -> some View { modifier(WindowCardGlass(manager: manager)) }
+}
+
+private struct WindowCardGlass: ViewModifier {
+    let manager: TabManager
+    @State private var escMonitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .padding(GiftCard.inset)
+            .frame(width: GiftTicket.size.width + 2 * GiftCard.inset)
+            .glassEffect(.regular, in: .rect(cornerRadius: GiftTicket.radius + GiftCard.inset))
+            .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
+            .onAppear {
+                // a monitor, as SwiftUI's key handling never sees keys over a WKWebView; it sees every window's
+                escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [manager] event in
+                    guard event.keyCode == 53, let window = event.window, BrowserWindows.shared.manager(for: window) === manager
+                    else { return event }
+                    manager.card = nil
+                    return nil
+                }
+            }
+            .onDisappear { if let escMonitor { NSEvent.removeMonitor(escMonitor) } }
     }
 }
 

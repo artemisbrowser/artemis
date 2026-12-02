@@ -60,7 +60,7 @@ struct NavigationControls: View {
             HoverIconButton("ellipsis", standalone: true) {
                 NativeMenu.popUp([
                     (tab?.isLoading == true ? "Stop" : "Reload Page", tab?.url == nil ? nil : { reloadOrStop(tab) }),
-                    (tabManager.isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar", { onToggleSidebar?() }),
+                    (tabManager.sidebarToggleTitle, { onToggleSidebar?() }),
                 ])
             }
             .tooltip("More")

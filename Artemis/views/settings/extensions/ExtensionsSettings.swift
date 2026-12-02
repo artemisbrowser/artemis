@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 /// the extensions manager: install, toggle, pin to the url bar, inspect permissions, remove.
@@ -15,52 +16,46 @@ struct ExtensionsSettings: View {
 
     var body: some View {
         @Bindable var extensions = extensions
-        return Form {
-            Section {
-                Toggle(isOn: $extensions.isMasterEnabled.undoable("Extensions")) {
-                    InfoLabel(
-                        "Enable extensions",
-                        info: "Turning this off disables every extension and remembers which ones were on."
-                    )
-                }
-                .settingsAnchor(.extensionsEnabled)
-                // the built-in blocker isn't an extension, but this is where people look for it
-                LabeledContent("Ad and tracker blocking") {
+        return SettingsPage {
+            SettingsHero(
+                symbol: SettingsPane.extensions.symbol, title: "Extensions",
+                sentence: "From the Chrome Web Store and Firefox Add-ons.")
+            SettingsCard {
+                SettingsPlainRow(title: "Ad and tracker blocking") {
                     Button("Privacy & Security…") { SettingsView.open(.privacy) }
                 }
             }
 
-            Section("Installed") {
+            if BoostInjection.isAvailable { BoostsSection() }
+
+            SettingsCard(title: "Installed") {
                 if extensions.installed.isEmpty {
                     Text("No extensions installed yet.")
-                        .font(.callout)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.installedExtensions)
                 } else {
-                    ForEach(extensions.installed) { ext in
-                        ExtensionRow(ext: ext) { pendingRemoval = ext }
-                            .settingsAnchor(ext.id == extensions.installed.first?.id ? .installedExtensions : nil)
-                    }
+                    ExtensionRows(installed: extensions.installed) { pendingRemoval = $0 }
                 }
             }
 
-            Section {
+            SettingsCard(
+                title: "Add from a Store",
+                info: "Paste a Firefox Add-ons or Chrome Web Store link to install. Chrome Web Store installs may not always work."
+            ) {
                 HStack {
                     TextField(
                         "Paste a Chrome Web Store or Firefox Add-ons URL", text: $storeURL)
+                        .textFieldStyle(.roundedBorder)
                     Button("Install") { installFromStore() }
                         .disabled(isAdding || storeURL.trimmingCharacters(in: .whitespaces).isEmpty)
                         .tooltip("Install from this URL")
                 }
                 .settingsAnchor(.extensionStore)
-            } header: {
-                InfoLabel(
-                    "Add from a Store",
-                    info: "Paste a Firefox Add-ons or Chrome Web Store link to install. Chrome Web Store installs may not always work."
-                )
             }
 
-            Section("Suggested") {
+            SettingsCard(title: "Suggested") {
                 ForEach(CatalogEntry.curated) { entry in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 1) {
@@ -77,29 +72,28 @@ struct ExtensionsSettings: View {
                 }
             }
 
-            Section {
-                HStack(spacing: 6) {
-                    Button {
-                        pickAndInstall()
-                    } label: {
-                        Label(isAdding ? "Adding…" : "Add from Disk…", systemImage: "plus")
-                    }
-                    .disabled(isAdding)
-                    .tooltip("Sideload an unpacked extension")
-                    InfoButton(
-                        "Installs an extension folder, a .zip, .xpi or .crx archive, or a Safari extension's app. Some extensions may only partly work."
-                    )
+            SettingsCard(
+                title: "From Disk",
+                info: "Installs an extension folder, a .zip, .xpi or .crx archive, or a Safari extension's app. Some extensions may only partly work."
+            ) {
+                Button {
+                    pickAndInstall()
+                } label: {
+                    Label(isAdding ? "Adding…" : "Add from Disk…", systemImage: "plus")
                 }
+                .disabled(isAdding)
+                .tooltip("Sideload an unpacked extension")
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .settingsAnchor(.extensionFromDisk)
 
                 if let addError {
                     Text(addError)
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
-        .formStyle(.grouped)
         .alert(
             "Remove \(pendingRemoval?.name ?? "Extension")?",
             isPresented: Binding(
@@ -152,9 +146,297 @@ struct ExtensionsSettings: View {
     }
 }
 
+/// an .artemisboost file, from Settings' Import or opened in Finder
+enum BoostFile {
+    static let type = UTType("app.artemisbrowser.boost") ?? UTType(filenameExtension: "artemisboost", conformingTo: .json) ?? .json
+
+    /// Finder's file is ours to take while Boosts are offered; otherwise it opens as a page
+    static func claims(_ url: URL) -> Bool {
+        url.isFileURL && url.pathExtension.lowercased() == "artemisboost" && BoostInjection.isAvailable
+    }
+
+    /// the file and the Boost it holds, never reading more than Import takes
+    static func read(_ url: URL) -> (data: Data, boost: Boost)? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 1 << 20,
+            let data = try? Data(contentsOf: url), let boost = try? JSONDecoder().decode(Boost.self, from: data)
+        else { return nil }
+        return (data, boost)
+    }
+
+    /// asks first, then takes it in as Import does: switched off and unapproved, shown in Settings
+    static func open(_ url: URL) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        guard let file = read(url) else {
+            alert.messageText = "This file isn't a Boost Artemis can read."
+            alert.runModal()
+            return
+        }
+        alert.messageText = "Import a Boost for \(Boost(host: file.boost.host).title)?"
+        alert.informativeText = "It arrives switched off. Any CSS or script in it stays off until you review it in Settings."
+        alert.addButton(withTitle: "Import")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if BoostStore.shared.importFile(file.data) {
+            SettingsSpotlight.shared.reveal(.boosts)
+        } else {
+            let taken = NSAlert()
+            taken.messageText = "\(Boost(host: file.boost.host).title) already has a Boost, or this one can't be used."
+            taken.runModal()
+        }
+    }
+}
+
+/// off until the owner reads it here and approves it
+private struct BoostsSection: View {
+    @State private var store = BoostStore.shared
+    @AppStorage(BoostInjection.enabledKey) private var isEnabled = true
+    @AppStorage(BoostInjection.indicatorKey) private var indicator = BoostInjection.Indicator.tint
+    @State private var editing: Boost?
+    @State private var reviewing: Boost?
+    @State private var newHost = ""
+    @State private var importNote: String?
+
+    private func export(_ boost: Boost) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [BoostFile.type]
+        panel.nameFieldStringValue = boost.title
+        guard panel.runModal() == .OK, let url = panel.url, let data = BoostStore.file(of: boost) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func importBoost() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [BoostFile.type]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let taken = BoostFile.read(url).map { store.importFile($0.data) } == true
+        importNote =
+            taken
+            ? "Imported switched off. Review it, then turn it on."
+            : "That file isn't a Boost, or its site already has one."
+    }
+
+    var body: some View {
+        SettingsCard(
+            title: "Boosts",
+            info: "Your own style and script for a site and its subdomains. Add * to style every site."
+        ) {
+            SettingsToggle(title: "Enable Boosts", isOn: $isEnabled.undoable("Boosts"))
+                .settingsAnchor(.boostsEnabled)
+                .onChange(of: isEnabled) { BoostInjection.refresh() }
+            SettingsPopUp(
+                title: "Indicator", info: "How the address bar shows a Boost is on for the page.",
+                selection: $indicator, options: [(.dot, "Dot"), (.bolt, "Bolt"), (.tint, "Tint")])
+                .settingsAnchor(.boostIndicator)
+                .disabled(!isEnabled)
+            ForEach(store.boosts) { boost in
+                HStack(spacing: 8) {
+                    Toggle(
+                        boost.title,
+                        isOn: Binding(
+                            get: { store.boosts.first { $0.id == boost.id }?.isEnabled ?? false },
+                            set: { store.setEnabled(boost, $0) }
+                        ).undoable("Boost")
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(boost.title).font(.system(size: 13, weight: .medium))
+                        Text(summary(for: boost)).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if BoostInjection.isTrusted(boost) {
+                        Button("Edit") { editing = boost }
+                            .accessibilityLabel("Edit \(boost.title)")
+                    } else {
+                        Button("Review…") { reviewing = boost }
+                            .accessibilityLabel("Review \(boost.title)")
+                    }
+                    Button("Export…") { export(boost) }
+                        .accessibilityLabel("Export \(boost.title)")
+                    Button("Remove", role: .destructive) { store.remove(boost) }
+                        .accessibilityLabel("Remove \(boost.title)")
+                }
+                .controlSize(.small)
+                .disabled(!isEnabled)
+            }
+            HStack {
+                TextField("Add a site (e.g. example.com)", text: $newHost)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(createBoost)
+                Button("Add Boost", action: createBoost)
+                    .disabled(newHost.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button("Import…", action: importBoost)
+            }
+            .settingsAnchor(.boosts)
+            if let importNote {
+                Text(importNote).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .sheet(item: $editing) { boost in
+            BoostEditor(boost: boost) { edited in
+                store.save(edited)
+                if let saved = store.boosts.first(where: { $0.id == edited.id }) { BoostInjection.trust(saved) }
+                editing = nil
+            } onCancel: {
+                editing = nil
+            }
+        }
+        .sheet(item: $reviewing) { boost in
+            BoostReview(boost: boost) { reviewing = nil }
+        }
+    }
+
+    private func summary(for boost: Boost) -> String {
+        let everySite = boost.host == Boost.everySite
+        let trusted = BoostInjection.isTrusted(boost)
+        var parts: [String] = []
+        if boost.style?.css.isEmpty == false { parts.append("Style") }
+        if let zaps = boost.zaps, !zaps.isEmpty { parts.append("\(zaps.count) hidden") }
+        if !boost.css.isEmpty { parts.append(trusted ? "CSS" : "CSS not applied") }
+        if !boost.js.isEmpty, !everySite { parts.append(trusted ? "Script" : "Script not run") }
+        return parts.isEmpty ? "Empty" : parts.joined(separator: " · ")
+    }
+
+    private func createBoost() {
+        guard let created = store.create(host: newHost) else {
+            importNote = "Add a site such as example.com that has no Boost yet."
+            return
+        }
+        (newHost, importNote) = ("", nil)
+        editing = created
+    }
+}
+
+/// the CSS and script editor for one Boost
+private struct BoostEditor: View {
+    @State var boost: Boost
+    let onSave: (Boost) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Boost").font(.headline)
+            TextField("Site", text: $boost.host)
+                .textFieldStyle(.roundedBorder)
+            Text("CSS").font(.caption).foregroundStyle(.secondary)
+            code($boost.css, height: 140)
+            if boost.host != Boost.everySite {
+                InfoLabel("Script", info: "Runs once the page has loaded.")
+                    .font(.caption).foregroundStyle(.secondary)
+                code($boost.js, height: 100)
+                Toggle(isOn: Binding { boost.pageAccess == true } set: { boost.pageAccess = $0 ? true : nil }) {
+                    InfoLabel("Page access", info: "Lets the script call the site's own code. The site can then see the script.")
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { onSave(boost) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(BoostStore.shared.free(boost.host, for: boost.id) == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    private func code(_ text: Binding<String>, height: CGFloat) -> some View {
+        TextEditor(text: text)
+            .font(.system(.caption, design: .monospaced))
+            .frame(height: height)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+    }
+}
+
+/// a script, or CSS for every site, that came from a backup, sync or another Mac, shown in full before it may apply
+struct BoostReview: View {
+    let boost: Boost
+    let onDone: () -> Void
+
+    private var everySite: Bool { boost.host == Boost.everySite }
+    /// only CSS waits for approval: every site's Boost never runs a script
+    private var cssOnly: Bool { everySite || boost.js.isEmpty }
+
+    private var reach: String? {
+        let profile = boost.profile.map { "Only in the profile \(BrowserCore.shared.profile($0)?.name ?? "that no longer exists")." }
+        let incognito = boost.inPrivate == true && !everySite ? "Also runs in incognito windows." : nil
+        let parts = [profile, incognito].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(everySite ? "Apply this CSS on every site?" : cssOnly ? "Apply this CSS on \(boost.host)?" : "Run this script on \(boost.host)?")
+                .font(.headline)
+            Text(
+                everySite
+                    ? "It can restyle every page you open, and CSS can send parts of a page to another site."
+                    : cssOnly ? "It can restyle that site, and CSS can send parts of its pages to another site."
+                    : boost.pageAccess == true
+                        ? "It can read and change everything on that site, including what you type there, and call the site's own code."
+                        : "It can read and change everything on that site, including what you type there."
+            )
+            .font(.callout).foregroundStyle(.secondary)
+            if let reach {
+                Text(reach).font(.callout)
+            }
+            ScrollView {
+                Text(everySite ? boost.css : [boost.css, boost.js].filter { !$0.isEmpty }.joined(separator: "\n\n"))
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .frame(height: 180)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            HStack {
+                Button(cssOnly ? "Delete CSS" : "Delete Code", role: .destructive) {
+                    if var cleared = BoostStore.shared.boosts.first(where: { $0.id == boost.id }) {
+                        (cleared.css, cleared.js) = ("", "")
+                        BoostStore.shared.put(cleared)
+                    }
+                    onDone()
+                }
+                Spacer()
+                Button("Not Now", action: onDone)
+                    .keyboardShortcut(.cancelAction)
+                Button(cssOnly ? "Apply CSS" : "Run Script") {
+                    Task {
+                        guard await OwnerUnlock.check(cssOnly ? "approve a Boost's CSS" : "approve a Boost's script") else { return }
+                        BoostInjection.trust(boost)
+                        onDone()
+                    }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+}
+
+/// one card row of every installed extension, built only as it scrolls into view
+struct ExtensionRows: View {
+    let installed: [InstalledExtension]
+    let onRemove: (InstalledExtension) -> Void
+
+    var body: some View {
+        LazyVStack(spacing: 0) {
+            ForEach(installed) { ext in
+                if ext.id != installed.first?.id { Divider().padding(.vertical, 10) }
+                ExtensionRow(ext: ext) { onRemove(ext) }
+                    .settingsAnchor(ext.id == installed.first?.id ? .installedExtensions : nil)
+            }
+        }
+    }
+}
+
 /// one row in the installed list: icon + identity, enable/pin controls, and a
 /// disclosure of the permissions the extension was granted
-private struct ExtensionRow: View {
+struct ExtensionRow: View {
     @Environment(ExtensionManager.self) private var extensions
     let ext: InstalledExtension
     let onRemove: () -> Void
@@ -177,13 +459,10 @@ private struct ExtensionRow: View {
             HStack(spacing: 10) {
                 icon
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(ext.name).font(.system(size: 13, weight: .semibold))
-                        if let version = ext.version {
-                            Text("v\(version)").font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(ext.source.label).font(.caption2).foregroundStyle(.secondary)
+                    Text(ext.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text([ext.version.map { "v\($0)" }, ext.source.label].compactMap(\.self).joined(separator: " · "))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 if !otherProfiles.isEmpty {
@@ -196,9 +475,10 @@ private struct ExtensionRow: View {
                     .fixedSize()
                     .tooltip("Use \(ext.name) in other profiles too")
                 }
-                Toggle("", isOn: enabled(in: extensions.currentProfile))
+                Toggle("Use \(ext.name) in this profile", isOn: enabled(in: extensions.currentProfile))
                     .labelsHidden()
                     .toggleStyle(.switch)
+                    .controlSize(.mini)
                     .tooltip("Use \(ext.name) in this profile")
             }
 
@@ -209,20 +489,24 @@ private struct ExtensionRow: View {
                     .lineLimit(2)
             }
 
-            HStack(spacing: 4) {
-                Toggle("Allow in incognito", isOn: Binding(
-                    get: { ext.allowsIncognito }, set: { extensions.setAllowsIncognito(ext, $0) }
-                ).undoable("\(ext.name) in Incognito"))
-                    .toggleStyle(.checkbox)
-                    .disabled(ext.refusesIncognito)
-                    .accessibilityLabel("Allow \(ext.name) in incognito")
+            HStack(spacing: 6) {
+                Text("Allow in incognito")
                 InfoButton(ext.refusesIncognito
                     ? "This extension doesn't run in incognito windows."
                     : "It can see and change pages in incognito windows.")
+                Spacer()
+                Toggle("Allow \(ext.name) in incognito", isOn: Binding(
+                    get: { ext.allowsIncognito }, set: { extensions.setAllowsIncognito(ext, $0) }
+                ).undoable("\(ext.name) in Incognito"))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(ext.refusesIncognito)
             }
-            .font(.caption)
+            .font(.system(size: 12))
 
-            if ext.isEnabled, !ext.context.isLoaded {
+            // the master switch unloads every context, and another profile's isn't this one's
+            if extensions.isMasterEnabled, ext.profiles.contains(extensions.currentProfile), !ext.context.isLoaded {
                 Text("This extension couldn't start.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -293,7 +577,6 @@ private struct ExtensionRow: View {
                     .accessibilityLabel("Remove \(ext.name)")
             }
         }
-        .padding(.vertical, 4)
         .onAppear { coverage = ExtensionManager.permissionCoverage(of: ext.webExtension.manifest) }
     }
 

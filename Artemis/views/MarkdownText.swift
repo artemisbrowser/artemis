@@ -258,8 +258,19 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     func height(width: CGFloat) -> CGFloat {
         guard let layoutManager, let textContainer else { return 0 }
         textContainer.size = NSSize(width: width, height: .greatestFiniteMagnitude)
+        layoutManager.ensureLayout(for: textContainer)
+        let height = ceil(layoutManager.usedRect(for: textContainer).height)
+        // a probe at another width must not leave the drawn text wrapped to it
+        if bounds.width > 0, bounds.width != width { textContainer.size.width = bounds.width }
         place()
-        return ceil(layoutManager.usedRect(for: textContainer).height)
+        return height
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        guard let textContainer, textContainer.size.width != newSize.width else { return }
+        textContainer.size.width = newSize.width
+        place()
     }
 
     /// each copy button in the top right corner of its code block

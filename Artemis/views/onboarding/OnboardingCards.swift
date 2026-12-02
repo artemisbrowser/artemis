@@ -3,7 +3,7 @@
 
 import SwiftUI
 
-/// the setup cards after the intro, over the same sky: import, search, the sidebar, the look, habits, a few keys
+/// the setup cards after the intro, over the same sky: import, search, the sidebar, the look, habits, add-ons, a few keys
 struct OnboardingCards: View {
     /// played again from Settings: the search engine stays as chosen until a tap
     let isReplay: Bool
@@ -18,25 +18,30 @@ struct OnboardingCards: View {
     @State private var browsers: [ImportedBrowser]?
     @State private var usedEngine: (engine: SearchEngine, browser: String)?
     @State private var hasPickedEngine = false
+    @State private var hasPickedIcon = false
     @State private var showsMoreEngines = false
     @State private var sites: [Site] = []
     @State private var visitedCount = 0
     @State private var picked: Set<String> = []
     @State private var starters: Set<String> = []
     @State private var isDefault = DefaultBrowser.isArtemis
-    @State private var canTidy = Intelligence.isReady
+    @State private var canTidy = Intelligence.isReady && Addons.shared.installed.contains(.intelligence)
+    @State private var wanted = Addons.added
     /// the profile the cards set up, held from the start, as an import may switch to another
     @State private var profile: Profile
     private var blocker = ContentBlocker.shared
 
     init(profile: Profile, isReplay: Bool, finish: @escaping () -> Void) {
         _profile = State(initialValue: profile)
+        #if ARTEMIS_LAB
+            if let step = Onboarding.labStep.flatMap(Step.init) { _step = State(initialValue: step) }
+        #endif
         self.isReplay = isReplay
         self.finish = finish
     }
 
     private enum Step: Int, CaseIterable {
-        case bringAlong, search, sidebar, yours, habits, ready
+        case bringAlong, search, sidebar, yours, habits, addons, ready
     }
 
     private static let engines: [SearchEngine] = [.duckduckgo, .google, .brave, .kagi, .ecosia, .startpage, .perplexity]
@@ -114,6 +119,7 @@ struct OnboardingCards: View {
         case .sidebar: "Set up your sidebar"
         case .yours: "Make it yours"
         case .habits: "How you browse"
+        case .addons: "Add what you want"
         case .ready: "You're all set"
         }
     }
@@ -125,6 +131,7 @@ struct OnboardingCards: View {
         case .sidebar: "Favourites stay one click away in every space."
         case .yours: "Pick a colour for the icon. It shows in the Dock, the app switcher and Finder."
         case .habits: "You can change any of these later in Settings."
+        case .addons: "Artemis starts with the basics. Pick a starting point, or mix and match your own."
         case .ready: "A few keys worth knowing."
         }
     }
@@ -152,8 +159,14 @@ struct OnboardingCards: View {
             VStack(alignment: .leading, spacing: 12) {
                 Rows(items: AppIconChoice.allCases.filter { !$0.isLocked }, columns: 6, spacing: 10) { choice in
                     Button {
+                        // takes effect at once; the Dock shows the bundled icon until the render lands.
+                        // only the first pick dresses the first space
+                        let old = icon
                         icon = choice
                         AppIconChoice.apply()
+                        if !hasPickedIcon { tabManager.followIcon(from: old) }
+                        hasPickedIcon = true
+                        AppIconAddons.shared.pick(choice) {}
                     } label: {
                         Circle()
                             .fill(LinearGradient(colors: [choice.glyph.light, choice.glyph.base], startPoint: .top, endPoint: .bottom))
@@ -166,12 +179,19 @@ struct OnboardingCards: View {
                     .accessibilityAddTraits(icon == choice ? .isSelected : [])
                     .tooltip(choice.label)
                 }
-                Text(icon.label)
-                    .foregroundStyle(.secondary)
+                if let failed = AppIconAddons.shared.failed {
+                    Text("Couldn't download \(failed.label). Check your connection and try again.")
+                        .foregroundStyle(.red)
+                } else {
+                    Text(icon.label)
+                        .foregroundStyle(.secondary)
+                }
             }
             .animation(Motion.pop, value: icon)
         case .habits:
             habitControls
+        case .addons:
+            addonControls
         case .ready:
             Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 12) {
                 keys("⌘T", "Search, or open a site or tab")
@@ -335,6 +355,25 @@ struct OnboardingCards: View {
         }
     }
 
+    private var addonControls: some View {
+        let offered = Addons.ID.offered
+        return VStack(alignment: .leading, spacing: 14) {
+            Rows(items: Addons.Persona.allCases.filter { $0.picks.isSubset(of: offered) }, columns: 4) { persona in
+                Button { wanted = persona.picks } label: {
+                    Tile(name: persona.title, isPicked: wanted == persona.picks) {
+                        Image(systemName: persona.symbol).font(.system(size: 16, weight: .semibold)).frame(width: 22, height: 22)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(wanted == persona.picks ? .isSelected : [])
+            }
+            ForEach(offered, id: \.self) { id in
+                switchRow(id.title, id.detail, isOn: Binding(get: { wanted.contains(id) }, set: { _ in wanted.formSymmetricDifference([id]) }))
+            }
+        }
+        .animation(Motion.pop, value: wanted)
+    }
+
     @ViewBuilder
     private var visual: some View {
         switch step {
@@ -346,7 +385,9 @@ struct OnboardingCards: View {
             WindowSketch(
                 showsToolbar: showsToolbar, blocks: step == .habits && blocker.isEnabled, favourites: sketchedFavourites,
                 spaces: sketchedSpaces)
-        case .yours, .ready:
+        case .addons where !wanted.isEmpty:
+            AddonFan(ids: Addons.ID.offered.filter(wanted.contains))
+        case .yours, .addons, .ready:
             HeldMark(side: 180)
         }
     }
@@ -460,6 +501,10 @@ struct OnboardingCards: View {
             tabManager.spaces.append(Space(name: name, icon: symbol, appearance: preset.appearance, profileID: profile.id))
         }
         tabManager.scheduleSave()
+        let addons = Addons.shared, wanted = wanted
+        for id in Addons.added.subtracting(wanted) { addons.uninstall(id) }
+        Addons.added.formUnion(wanted)
+        Task { await addons.update() }
     }
 
     private func found(_ browsers: [ImportedBrowser]) -> String {
@@ -738,5 +783,23 @@ private struct Rows<Item: Hashable, Cell: View>: View {
                 }
             }
         }
+    }
+}
+
+/// the picked add-ons' screenshots, fanned, the first on top
+private struct AddonFan: View {
+    let ids: [Addons.ID]
+
+    var body: some View {
+        ZStack {
+            ForEach(Array(ids.prefix(3).enumerated().reversed()), id: \.element) { index, id in
+                AddonScreenshot(id: id, radius: 12)
+                    .frame(width: 300)
+                    .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
+                    .rotationEffect(.degrees(Double(index) * 4))
+                    .offset(x: CGFloat(index) * 18, y: CGFloat(index) * -14)
+            }
+        }
+        .animation(Motion.pop, value: ids)
     }
 }

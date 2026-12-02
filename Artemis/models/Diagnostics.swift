@@ -36,7 +36,10 @@ nonisolated enum Diagnostics {
     ) {
         let entry = event(area: area, message: message, level: level, inPrivate: inPrivate)
         ring.withLock { append(entry, to: &$0) }
-        if !SelfTest.isRequested { disk.async { write(entry) } }
+        #if ARTEMIS_LAB
+            if SelfTest.isRequested { return }
+        #endif
+        disk.async { write(entry) }
     }
 
     static func event(
@@ -99,7 +102,9 @@ nonisolated enum Diagnostics {
             t: .now, level: .warning, area: exceptionArea, message: text,
             sig: signature(area: exceptionArea, message: text))
         ring.withLock { append(entry, to: &$0) }
-        if SelfTest.isRequested { return }
+        #if ARTEMIS_LAB
+            if SelfTest.isRequested { return }
+        #endif
         // an exception raised inside `write` is already on the queue a `sync` would wait for
         if DispatchQueue.getSpecific(key: onDisk) == true { write(entry) } else { disk.sync { write(entry) } }
     }

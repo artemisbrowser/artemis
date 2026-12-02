@@ -102,9 +102,16 @@ struct FolderRow: View {
         Task { await tabManager.refreshLive(folder, in: space) }
     }
 
-    /// the context menu, which VoiceOver also offers as actions
     private var menuEntries: [MenuEntry] {
-        var entries: [MenuEntry] = [.button("Rename Folder…", "pencil") { beginRename() }]
+        Self.menuEntries(for: folder, in: space, tabManager: tabManager) { beginRename() }
+    }
+
+    /// the context menu, which VoiceOver also offers as actions
+    static func menuEntries(
+        for folder: TabFolder, in space: Space, tabManager: TabManager, rename: @escaping () -> Void
+    ) -> [MenuEntry] {
+        let tabCount = space.tabIDs(under: .folder(folder.id)).count
+        var entries: [MenuEntry] = [.button("Rename Folder…", "pencil", action: rename)]
         if space.canNestFolder(in: .folder(folder.id)) {
             entries.append(.button("New Folder Inside", "folder.badge.plus") {
                 tabManager.newFolder(in: .folder(folder.id), at: 0)
@@ -112,7 +119,10 @@ struct FolderRow: View {
             })
         }
         if let live = folder.live {
-            entries += [.divider, .button("Refresh", "arrow.clockwise") { refresh() }]
+            entries += [
+                .divider,
+                .button("Refresh", "arrow.clockwise") { Task { await tabManager.refreshLive(folder, in: space) } },
+            ]
             if live.problem == .needsSignIn {
                 entries.append(.button("Sign In to GitHub", "person.crop.circle") {
                     tabManager.newTab(url: URL(string: "https://github.com/login")!, in: space)
@@ -249,7 +259,7 @@ struct FolderDragGhost: View {
 /// the folder mark: a back panel carrying the tab, and a front panel over it.
 /// opening swings the two apart about the crease they share while the camera
 /// turns to the pose the mark was modelled in
-private struct FolderMark: View {
+struct FolderMark: View {
     var open: Double
     var color: Color
     /// the folded folder holds the tab you are on

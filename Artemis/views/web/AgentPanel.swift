@@ -439,10 +439,10 @@ private struct AgentConversation: View {
                 engineButton
                 Spacer(minLength: 0)
                 if task.isWorking {
-                    Button { task.stop() } label: { capsule("Stop", tint: nil) }
+                    Button { task.stop() } label: { AgentCapsule(title: "Stop") }
                 } else {
                     let empty = draft.allSatisfy(\.isWhitespace)
-                    Button(action: send) { capsule("Send", shortcut: "⌘↩", tint: empty ? nil : .accentColor) }
+                    Button(action: send) { AgentCapsule(title: "Send", shortcut: "⌘↩", tint: empty ? nil : .accentColor) }
                         .keyboardShortcut(.return, modifiers: .command)
                         .disabled(empty)
                 }
@@ -456,24 +456,6 @@ private struct AgentConversation: View {
 
     /// the composer's controls stand as tall as the sidebar's update pill
     static let slim: CGFloat = 28
-
-    /// the accent tint makes a glass capsule the one to press, its words white
-    private func capsule(_ title: String, shortcut: String = "", tint: Color?) -> some View {
-        HStack(spacing: 6) {
-            Text(title)
-            if !shortcut.isEmpty {
-                Text(shortcut)
-                    .opacity(0.7)
-            }
-        }
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(tint == nil ? ink.opacity(0.8) : .white)
-        .padding(.horizontal, 12)
-        .frame(height: Self.slim)
-        .glassEffect(.regular.tint(tint).interactive(), in: .capsule)
-        .modifier(ChromeGlassScheme())
-        .contentShape(.capsule)
-    }
 
     private func send() {
         let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -786,27 +768,30 @@ private struct AgentQuestionCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
             if !question.choices.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
-                        Button(choice) { task.answer(question, .pick(index)) }
-                            .disabled(!armed)
+                ForEach(Array(question.choices.enumerated()), id: \.offset) { index, choice in
+                    Button { task.answer(question, .pick(index)) } label: { AgentCapsule(title: choice, fills: true) }
+                        .disabled(!armed)
+                }
+            }
+            if question.permission || question.choices.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        decline(fills: false)
+                        Spacer(minLength: 0)
+                        always(fills: false)
+                        allow(fills: false)
+                    }
+                    VStack(spacing: 6) {
+                        allow(fills: true)
+                        always(fills: true)
+                        decline(fills: true)
                     }
                 }
-                .controlSize(.small)
+            } else {
+                decline(fills: true)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    decline
-                    Spacer(minLength: 0)
-                    allows
-                }
-                VStack(alignment: .trailing, spacing: 6) {
-                    allows
-                    decline
-                }
-            }
-            .controlSize(.small)
         }
+        .buttonStyle(.plain)
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.primary.opacity(0.08), in: .rect(cornerRadius: 10))
@@ -819,21 +804,56 @@ private struct AgentQuestionCard: View {
         .id(question.id)
     }
 
-    private var decline: some View {
-        Button(question.permission ? "Don't Allow" : "Decline") { task.answer(question, .refuse) }
+    private func decline(fills: Bool) -> some View {
+        Button { task.answer(question, .refuse) } label: {
+            AgentCapsule(title: question.permission ? "Don't Allow" : "Decline", fills: fills)
+        }
     }
 
-    @ViewBuilder private var allows: some View {
-        if question.permission {
-            Button("Allow") { task.answer(question, .once) }
-                .disabled(!armed)
-        } else if question.choices.isEmpty {
-            if question.always {
-                Button("Always allow actions on this site") { task.answer(question, .always) }
-                    .disabled(!armed)
-            }
-            Button("Allow this action") { task.answer(question, .once) }
-                .disabled(!armed)
+    /// short titles so the row fits the panel's usual width; VoiceOver and the tooltip keep the full ones
+    private func allow(fills: Bool) -> some View {
+        Button { task.answer(question, .once) } label: {
+            AgentCapsule(title: "Allow", tint: armed ? .accentColor : nil, fills: fills)
         }
+        .disabled(!armed)
+        .accessibilityLabel(question.permission ? "Allow" : "Allow this action")
+    }
+
+    @ViewBuilder private func always(fills: Bool) -> some View {
+        if question.always, !question.permission {
+            Button { task.answer(question, .always) } label: { AgentCapsule(title: "Always on this site", fills: fills) }
+                .disabled(!armed)
+                .tooltip("Always allow actions on this site")
+                .accessibilityLabel("Always allow actions on this site")
+        }
+    }
+}
+
+/// a glass capsule as tall as the composer's controls; a tint makes it the one to press, its words white
+private struct AgentCapsule: View {
+    @Environment(\.chromeInk) private var ink
+    let title: String
+    var shortcut = ""
+    var tint: Color?
+    /// as wide as its container, for a column of equals
+    var fills = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .lineLimit(1)
+            if !shortcut.isEmpty {
+                Text(shortcut)
+                    .opacity(0.7)
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(tint == nil ? ink.opacity(0.8) : .white)
+        .padding(.horizontal, 12)
+        .frame(maxWidth: fills ? .infinity : nil)
+        .frame(height: AgentConversation.slim)
+        .glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+        .modifier(ChromeGlassScheme())
+        .contentShape(.capsule)
     }
 }

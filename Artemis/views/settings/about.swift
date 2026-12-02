@@ -14,8 +14,10 @@ struct AboutSettings: View {
         "Version \(Updates.running) (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"))"
     }
 
-    private func link(_ title: String, _ detail: String, _ address: String, id: SettingID) -> some View {
-        LabeledContent {
+    /// `detail` shows beside the arrow; `info` sits behind the ⓘ
+    private func link(_ title: String, info: String? = nil, detail: String? = nil, _ address: String, id: SettingID) -> some View {
+        SettingsPlainRow(title: title, info: info) {
+            if let detail { Text(detail).foregroundStyle(.secondary) }
             Button {
                 guard let url = URL(string: address) else { return }
                 tabManager.revealTab(tabManager.newTab(url: url))
@@ -23,82 +25,74 @@ struct AboutSettings: View {
                 Image(systemName: "arrow.up.right")
             }
             .accessibilityLabel("Open \(title)")
-        } label: {
-            Text(title)
-            Text(detail)
         }
         .settingsAnchor(id)
     }
 
     var body: some View {
-        Form {
-            Section {
-                VStack(spacing: 4) {
-                    let icon = AppIconChoice(rawValue: iconRaw) ?? .bundled
-                    Image(nsImage: icon.image(dark: AppIconChoice.iconsAreDark) ?? NSApp.applicationIconImage)
-                        .resizable()
-                        .frame(width: 84, height: 84)
-                    Text("Artemis").font(.title2.weight(.semibold))
-                    Text(Self.version).font(.callout).foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
+        SettingsPage {
+            VStack(spacing: 4) {
+                let icon = AppIconChoice(rawValue: iconRaw) ?? .bundled
+                Image(nsImage: icon.image(dark: AppIconChoice.iconsAreDark) ?? NSApp.applicationIconImage)
+                    .resizable()
+                    .frame(width: 84, height: 84)
+                Text("Artemis").font(.title2.weight(.semibold))
+                Text(Self.version).font(.callout).foregroundStyle(.secondary)
             }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
 
             if Updates.shared.isEnabled {
-                Section("Updates") {
-                    Picker(selection: Binding(
-                        get: { updateChannel },
-                        set: { updateChannel = $0; Updates.shared.channelChanged() }
-                    ).undoable("Update Channel")) {
-                        Text("Release").tag("release")
-                        Text("Beta").tag("beta")
-                        Text("Nightly").tag("nightly")
-                    } label: {
-                        InfoLabel(
-                            "Channel",
-                            info: "Beta gets new features first and Nightly gets every change as it lands. Both may have bugs, and leaving takes effect at the next update.")
-                    }
+                SettingsCard(title: "Updates") {
+                    SettingsPopUp(
+                        title: "Channel",
+                        info: "Beta gets new features first and Nightly gets every change as it lands. Both may have bugs, and leaving takes effect at the next update.",
+                        selection: Binding(
+                            get: { updateChannel },
+                            set: { updateChannel = $0; Updates.shared.channelChanged() }
+                        ).undoable("Update Channel"),
+                        options: [(value: "release", label: "Release"), (value: "beta", label: "Beta"), (value: "nightly", label: "Nightly")])
                     .settingsAnchor(.updateChannel)
-                    Toggle("Check for updates automatically", isOn: Binding(
-                        get: { Updates.shared.checksAutomatically },
-                        set: { Updates.shared.checksAutomatically = $0 }
-                    ).undoable("Automatic Updates"))
+                    SettingsToggle(
+                        title: "Check for updates automatically",
+                        isOn: Binding(
+                            get: { Updates.shared.checksAutomatically },
+                            set: { Updates.shared.checksAutomatically = $0 }
+                        ).undoable("Automatic Updates"))
                     .settingsAnchor(.autoUpdate)
-                    Toggle(isOn: Binding(
-                        get: { Updates.shared.installsAutomatically },
-                        set: { Updates.shared.installsAutomatically = $0 }
-                    ).undoable("Automatic Installs")) {
-                        InfoLabel(
-                            "Install updates automatically",
-                            info: "Downloads an update in the background and installs it when you quit. When off, Artemis tells you and waits for you to press Download.")
-                    }
+                    SettingsToggle(
+                        title: "Install updates automatically",
+                        info: "Downloads an update in the background and installs it when you quit. When off, Artemis tells you and waits for you to press Download.",
+                        isOn: Binding(
+                            get: { Updates.shared.installsAutomatically },
+                            set: { Updates.shared.installsAutomatically = $0 }
+                        ).undoable("Automatic Installs"))
                     .disabled(!Updates.shared.checksAutomatically)
                     .settingsAnchor(.autoInstall)
                     let flow = Updates.shared.flow
-                    LabeledContent {
+                    SettingsPlainRow(title: "Artemis \(Updates.running)") {
+                        Group {
+                            if case .failed(let why) = flow { Text(why) } else if let title = flow.title { Text(title) }
+                        }
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
                         Button(flow.offer?.title ?? "Check Now") { Updates.shared.act() }
                             .disabled(flow.isBusy)
-                    } label: {
-                        Text("Artemis \(Updates.running)")
-                        if case .failed(let why) = flow { Text(why) } else if let title = flow.title { Text(title) }
                     }
                     .settingsAnchor(.checkForUpdates)
                 }
             }
 
-            Section {
-                LabeledContent {
+            SettingsCard(title: "Tours") {
+                SettingsPlainRow(title: "Show onboarding", info: "Plays the intro and the setup cards again.") {
                     Button("Show") {
                         Onboarding.replay.target = tabManager
                         BrowserWindows.shared.window(of: tabManager)?.makeKeyAndOrderFront(nil)
                     }
-                } label: {
-                    InfoLabel("Show onboarding", info: "Plays the intro and the setup cards again.")
                 }
                 .settingsAnchor(.showOnboarding)
                 if WhatsNew.note != nil {
-                    LabeledContent("What's new in Artemis \(Updates.running)") {
+                    SettingsPlainRow(title: "What's new in Artemis \(Updates.running)") {
                         Button("Show") {
                             WhatsNew.replay.target = tabManager
                             BrowserWindows.shared.window(of: tabManager)?.makeKeyAndOrderFront(nil)
@@ -106,99 +100,88 @@ struct AboutSettings: View {
                     }
                     .settingsAnchor(.whatsNew)
                 }
-                Toggle(isOn: $showsWhatsNew.undoable("What's New")) {
-                    InfoLabel(
-                        "Show what's new after an update",
-                        info: "Plays a short look at what changed the first time an update opens.")
-                }
+                SettingsToggle(
+                    title: "Show what's new after an update",
+                    info: "Plays a short look at what changed the first time an update opens.",
+                    isOn: $showsWhatsNew.undoable("What's New"))
                 .settingsAnchor(.showWhatsNew)
-                link("Changelog", "Every release and what changed in it.", WhatsNew.changelog, id: .changelog)
+                link("Changelog", info: "Every release and what changed in it.", WhatsNew.changelog, id: .changelog)
             }
 
-            Section("Feedback & Community") {
-                LabeledContent {
+            SettingsCard(title: "Feedback & Community") {
+                SettingsPlainRow(title: "Feedback", info: "Report a bug or ask for a feature.") {
                     Button("Send Feedback…") { FeedbackDraft.open(in: tabManager) }
-                } label: {
-                    Text("Feedback")
-                    Text("Report a bug or ask for a feature.")
                 }
                 .settingsAnchor(.sendFeedback)
-                LabeledContent {
+                SettingsPlainRow(title: "Logs", info: "Recent errors and crash reports in one file. Nothing is sent.") {
                     Button("Export Logs…") { Reports.exportLogs(from: tabManager) }
-                } label: {
-                    Text("Logs")
-                    Text("Recent errors and crash reports in one file. Nothing is sent.")
                 }
                 .settingsAnchor(.exportLogs)
-                link("Discord", "Help, ideas and news.", "https://discord.gg/Tn8CcPdt2x", id: .discord)
-                link("X", "@artemisbrowser", "https://x.com/artemisbrowser", id: .socialX)
-                link("Bluesky", "@artemisbrowser.app", "https://bsky.app/profile/artemisbrowser.app", id: .bluesky)
-                link("Reddit", "u/artemisbrowser", "https://www.reddit.com/user/artemisbrowser", id: .reddit)
-                link("Source code", "Artemis is open source.", "https://github.com/artemisbrowser/artemis", id: .sourceCode)
+                link("Discord", info: "Help, ideas and news.", "https://discord.gg/Tn8CcPdt2x", id: .discord)
+                link("X", detail: "@artemisbrowser", "https://x.com/artemisbrowser", id: .socialX)
+                link("Bluesky", detail: "@artemisbrowser.app", "https://bsky.app/profile/artemisbrowser.app", id: .bluesky)
+                link("Reddit", detail: "u/artemisbrowser", "https://www.reddit.com/user/artemisbrowser", id: .reddit)
+                link("Source code", info: "Artemis is open source.", "https://github.com/artemisbrowser/artemis", id: .sourceCode)
             }
 
-            Section("Privacy") {
-                LabeledContent {
-                    Text("Stored on this Mac")
+            SettingsCard(title: "Privacy") {
+                SettingsPlainRow(
+                    title: "Browsing data", info: "Your browsing data is stored as plain JSON files in one folder on this Mac."
+                ) {
+                    Text("Stored on this Mac").foregroundStyle(.secondary)
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([AppStorageLocation.directory])
                     }
-                } label: {
-                    InfoLabel("Browsing data", info: "Your browsing data is stored as plain JSON files in one folder on this Mac.")
                 }
                 .settingsAnchor(.dataFolder)
-                LabeledContent("Usage analytics", value: "None")
-                    .settingsAnchor(.usageAnalytics)
-                LabeledContent {
-                    Text(sendsErrorReports ? "On" : "Off")
+                SettingsPlainRow(title: "Usage analytics") {
+                    Text("None").foregroundStyle(.secondary)
+                }
+                .settingsAnchor(.usageAnalytics)
+                SettingsPlainRow(title: "Error reports", info: Reports.disclosure) {
+                    Text(sendsErrorReports ? "On" : "Off").foregroundStyle(.secondary)
                     Button("Change…") { SettingsSpotlight.shared.reveal(.errorReports) }
-                } label: {
-                    InfoLabel("Error reports", info: Reports.disclosure)
                 }
                 .settingsAnchor(.errorReportsState)
             }
 
-            Section("Backup") {
-                LabeledContent {
+            SettingsCard(title: "Backup") {
+                SettingsPlainRow(
+                    title: "Export",
+                    info: "Spaces, tabs, favourites\(BoostInjection.offered ? ", Boosts" : "") and settings in one file."
+                ) {
                     Button("Export Backup…") { BackupIO.export(from: tabManager) }
-                } label: {
-                    Text("Export")
-                    Text("Spaces, tabs, favourites and settings in one file.")
                 }
                 .settingsAnchor(.exportBackup)
-                LabeledContent {
+                SettingsPlainRow(title: "Restore", info: "Replaces your spaces and tabs with a backup's.") {
                     Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: tabManager) }
-                } label: {
-                    Text("Restore")
-                    Text("Replaces your spaces and tabs with a backup's.")
                 }
                 .settingsAnchor(.restoreBackup)
             }
 
-            Section("Reset") {
-                LabeledContent {
+            SettingsCard(title: "Reset") {
+                SettingsPlainRow(
+                    title: "Hard reset", info: "Erases everything Artemis keeps on this Mac and reopens it as new."
+                ) {
                     Button("Hard Reset…", role: .destructive) { HardReset.ask() }
-                } label: {
-                    Text("Hard reset")
-                    Text("Erases everything Artemis keeps on this Mac and reopens it as new.")
                 }
                 .settingsAnchor(.hardReset)
             }
 
-            Section {
-                link("Licence", "GNU General Public License 3.0", "https://github.com/artemisbrowser/artemis/blob/main/LICENSE", id: .licence)
-                link(
-                    "Acknowledgements", "The open source work Artemis builds on.",
-                    "https://github.com/artemisbrowser/artemis/blob/main/THIRD-PARTY-NOTICES.md", id: .acknowledgements)
-                link("Website", "artemisbrowser.app", "https://artemisbrowser.app", id: .website)
-            } header: {
-                Text("Credits")
-            } footer: {
+            VStack(spacing: 12) {
+                SettingsCard(title: "Credits") {
+                    link(
+                        "Licence", detail: "GNU General Public License 3.0",
+                        "https://github.com/artemisbrowser/artemis/blob/main/LICENSE", id: .licence)
+                    link(
+                        "Acknowledgements", info: "The open source work Artemis builds on.",
+                        "https://github.com/artemisbrowser/artemis/blob/main/THIRD-PARTY-NOTICES.md", id: .acknowledgements)
+                    link("Website", detail: "artemisbrowser.app", "https://artemisbrowser.app", id: .website)
+                }
                 Text("Artemis is made by Fin.")
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 8)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
         }
-        .formStyle(.grouped)
     }
 }

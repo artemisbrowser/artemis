@@ -17,32 +17,38 @@ enum PageNamespaceGate {
         guard controller.responds(to: remove) else { return }
         if let old = scripts.object(forKey: controller) { controller.perform(remove, with: old) }
         scripts.removeObject(forKey: controller)
-        guard let sources = patterns?.compactMap(regexSource),
-            let list = try? JSONSerialization.data(withJSONObject: sources),
-            let json = String(data: list, encoding: .utf8)
-        else { return }
+        guard let patterns else { return }
         // an empty object, not a delete: WebKit puts its namespace back wherever `browser` isn't an object.
         // an extension's own page framed in a site (uBOL's zapper) keeps its full namespace
         let script = WKUserScript(
             source: """
-                if (!location.protocol.endsWith("-extension:") && !\(json).some((p) => new RegExp(p).test(location.href)))
-                  globalThis.browser = {};
+                if (!(\(ExtensionCompat.anyGlob))(["*-extension:"], location.protocol) && !\(anyMatch(patterns)))
+                  this.browser = {};
                 """,
             injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page)
         controller.addUserScript(script)
         scripts.setObject(script, forKey: controller)
     }
 
-    /// a match pattern as an anchored regular expression; nil for one that isn't `scheme://host/path`
-    static func regexSource(of pattern: String) -> String? {
-        if pattern == "<all_urls>" { return "^(https?|file|ftp)://" }
+    /// a JS expression for the page's world: whether the document's URL, less its fragment, matches any
+    /// of the match patterns. it reads `location`'s attributes alone, which a page cannot redefine
+    static func anyMatch(_ patterns: [String]) -> String {
+        let list = (try? JSONSerialization.data(withJSONObject: patterns.flatMap(globs)))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+        return "(\(ExtensionCompat.anyGlob))(\(list), "
+            + #"location.protocol + "//" + location.host + "\n" + location.pathname + location.search)"#
+    }
+
+    /// a match pattern as globs over `scheme://host[:port]`, a newline, `path?query`: the newline keeps
+    /// a host's `*` out of the path. none for one that isn't `scheme://host/path`
+    private static func globs(of pattern: String) -> [String] {
+        if pattern == "<all_urls>" { return ["http", "https", "file", "ftp"].map { $0 + "://*" } }
         let halves = pattern.components(separatedBy: "://")
-        guard halves.count == 2, let slash = halves[1].firstIndex(of: "/") else { return nil }
-        let escape = NSRegularExpression.escapedPattern(for:)
-        let host = String(halves[1][..<slash])
-        let hostSource =
-            host == "*" ? "[^/]*" : host.hasPrefix("*.") ? "([^/]+\\.)?" + escape(String(host.dropFirst(2))) : escape(host)
-        let path = escape(String(halves[1][slash...])).replacingOccurrences(of: "\\*", with: ".*")
-        return "^" + (halves[0] == "*" ? "https?" : escape(halves[0])) + "://" + hostSource + "(:\\d+)?" + path + "$"
+        guard halves.count == 2, let slash = halves[1].firstIndex(of: "/") else { return [] }
+        let host = String(halves[1][..<slash]), path = "\n" + String(halves[1][slash...])
+        let hosts = host.hasPrefix("*.") ? [String(host.dropFirst(2)), host] : [host]
+        return (halves[0] == "*" ? ["http", "https"] : [halves[0]]).flatMap { scheme in
+            hosts.flatMap { name in ["", ":*"].map { port in scheme + "://" + name + port + path } }
+        }
     }
 }

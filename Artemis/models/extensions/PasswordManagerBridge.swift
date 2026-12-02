@@ -49,7 +49,9 @@ enum PasswordManagerBridge {
             let type = (parsed["blobOptions"] as? [String: Any])?["type"] as? String
             let data = type == "text/plain"
                 ? Data(blob.utf8) : (Data(base64Encoded: blob) ?? Data(blob.utf8))
-            guard !ExtensionLab.isRequested else { return [:] }
+            #if ARTEMIS_LAB
+                if ExtensionLab.isRequested { return [:] }
+            #endif
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
             panel.nameFieldStringValue = fileName

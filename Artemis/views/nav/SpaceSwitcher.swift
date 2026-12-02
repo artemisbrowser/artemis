@@ -60,7 +60,9 @@ struct SpaceSwitcher: View {
     @State private var flagsMonitor: Any?
 
     var body: some View {
-        let _ = Bench.tick("SpaceSwitcher")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("SpaceSwitcher")
+        #endif
         // dots in a capsule that hugs them; a hovered dot grows into its icon
         // and the glass widens around it
         GeometryReader { geo in
@@ -116,6 +118,7 @@ struct SpaceSwitcher: View {
     private func reorderGesture(_ space: Space) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(SidebarDragState.contentSpace))
             .onChanged { value in
+                DragCursor.hold()
                 dragged = space.id
                 var order = dragOrder ?? tabManager.spaces.map(\.id)
                 let x = value.location.x
@@ -173,7 +176,9 @@ private struct SpaceIcon: View {
     }
 
     var body: some View {
-        let _ = Bench.tick("SpaceIcon")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("SpaceIcon")
+        #endif
         Button {
             tabManager.selectSpace(space)
         } label: {
@@ -235,11 +240,8 @@ private struct SpaceIcon: View {
         .accessibilityAddTraits(space.id == tabManager.selectedSpaceID ? .isSelected : [])
         .contextMenu {
             Button {
-                // select it, then ask the top header to open its editor. the
-                // bump is deferred so a space change (which re-creates the
-                // header) lands first and the new header sees the request
                 tabManager.selectSpace(space)
-                DispatchQueue.main.async { tabManager.editSpaceRequest += 1 }
+                tabManager.editSpacePending = space.id
             } label: {
                 Label("Edit Space…", systemImage: "pencil").labelStyle(.titleAndIcon)
             }

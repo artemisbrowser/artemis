@@ -103,3 +103,23 @@ enum Motion {
     /// the web card swapping pages, eased in and out by `PageStackView`
     static let contentSwapDuration: TimeInterval = 0.08
 }
+
+extension CALayer {
+    /// runs `keyPath` from `gap` off its model value back to it, in the render server. additive:
+    /// the caller has already set the model, and a retarget mid-flight sums with slides still running
+    func addSlide(_ keyPath: String, gap: CGFloat, curve: CABasicAnimation, key: String) {
+        curve.keyPath = keyPath
+        curve.isAdditive = true
+        curve.fromValue = gap
+        curve.toValue = 0
+        add(curve, forKey: key)
+    }
+}
+
+extension CASpringAnimation {
+    /// `spring`'s render-server twin, run to rest
+    convenience init(_ spring: Spring) {
+        self.init(perceptualDuration: spring.duration, bounce: spring.bounce)
+        duration = settlingDuration
+    }
+}

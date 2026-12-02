@@ -12,7 +12,7 @@ struct BrowserToolbar: View {
     static let top: CGFloat = 8
     static let height = SidebarMetrics.standard.rowHeight
 
-    static var isShown: Bool { UserDefaults.standard.bool(forKey: shownKey) }
+    static var isShown: Bool { UserDefaults.standard.bool(forKey: shownKey) || WindowChrome.tabLayout == .top }
 
     @Environment(TabManager.self) private var tabManager
     @State private var navigationWidth: CGFloat = 0
@@ -20,8 +20,12 @@ struct BrowserToolbar: View {
     var body: some View {
         ZStack {
             HStack(spacing: 6) {
-                // the lights and toggle ride the sidebar off-window
-                if tabManager.isSidebarCollapsed { SidebarToggleButton() }
+                // the lights and toggle ride the sidebar off-window; with tabs on top the Library opens it
+                if tabManager.tabsOnTop {
+                    LibraryButton { tabManager.isLibraryOpen = true }
+                } else if tabManager.isSidebarCollapsed {
+                    SidebarToggleButton()
+                }
                 NavigationControls()
                     .environment(\.layoutDirection, .leftToRight)
             }

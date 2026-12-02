@@ -194,8 +194,10 @@ enum SpotlightIndex {
 
     static var isEnabled: Bool { UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? enabledByDefault }
 
-    /// self-test and diagnostic runs never touch the user's Spotlight
-    private static let isLab = SelfTest.isRequested || ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] != nil
+    #if ARTEMIS_LAB
+        /// self-test and diagnostic runs never touch the user's Spotlight
+        private static let isLab = SelfTest.isRequested || ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] != nil
+    #endif
 
     enum Removal: Equatable {
         case items(Set<UUID>)
@@ -210,7 +212,9 @@ enum SpotlightIndex {
 
     /// where removals go; the self-test swaps it to read what was decided
     static var sink: (Removal) -> Void = { removal in
-        guard !isLab else { return }
+        #if ARTEMIS_LAB
+            guard !isLab else { return }
+        #endif
         Task { try? await apply(removal) }
     }
 
@@ -228,7 +232,9 @@ enum SpotlightIndex {
 
     /// also keeps Siri's phrases naming what SpaceQuery suggests
     static func scheduleRefresh() {
-        guard !isLab else { return }
+        #if ARTEMIS_LAB
+            guard !isLab else { return }
+        #endif
         pending?.cancel()
         pending = Task {
             try? await Task.sleep(for: .seconds(5))

@@ -85,13 +85,14 @@ final class CertificateTrust {
 
     static let strictSeededKey = "certificateTrust.strictSeeded"
 
-    /// once: every profile existing when learned hosts became per profile keeps the app-wide list
-    static func seedStrictHosts(into profiles: [Profile]) {
+    /// every profile existing when learned hosts became per profile keeps the app-wide list.
+    /// done once `profiles` is the `complete` list; until then each launch seeds the profiles it read
+    static func seedStrictHosts(into profiles: [Profile], complete: Bool) {
         guard !UserDefaults.standard.bool(forKey: strictSeededKey) else { return }
-        UserDefaults.standard.set(true, forKey: strictSeededKey)
         for profile in profiles where !profile.isDefault {
             profile.certificateTrust.learnStrictHosts(from: AppStorageLocation.file("strict-transport.json"))
         }
+        if complete { UserDefaults.standard.set(true, forKey: strictSeededKey) }
     }
 
     /// adds `url`'s unexpired learned hosts; a host this profile already holds keeps its own entry

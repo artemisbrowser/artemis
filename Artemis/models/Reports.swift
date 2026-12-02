@@ -124,6 +124,7 @@ nonisolated enum Reports {
             "extensions": ExtensionManager.shared.installed.map { ["name": $0.name, "version": $0.version ?? ""] },
             "extensionsOn": ExtensionManager.shared.isMasterEnabled,
             "blocker": ContentBlocker.shared.isEnabled,
+            "blockerCompiles": ContentBlocker.compilesToday,
             "sidebarCollapsed": manager?.isSidebarCollapsed ?? false,
             "toolbar": BrowserToolbar.isShown,
             "edgeInset": WindowChrome.edgeInset,

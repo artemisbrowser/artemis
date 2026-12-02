@@ -22,6 +22,12 @@ enum SharedWebContent {
 
     static var all: [WKUserContentController] { Array(profiles.values) + privates.values }
 
+    /// the profile `controller` serves, and whether it is that profile's incognito one
+    static func owner(of controller: WKUserContentController) -> (profile: UUID, isPrivate: Bool)? {
+        if let mine = profiles.first(where: { $0.value === controller }) { return (mine.key, false) }
+        return privates.first { $0.value === controller }.map { ($0.key, true) }
+    }
+
     static func remove(_ profile: UUID) {
         profiles[profile] = nil
         privates[profile] = nil

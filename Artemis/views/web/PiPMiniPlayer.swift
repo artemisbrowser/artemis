@@ -1063,6 +1063,80 @@ private struct MiniPlayerChrome: View {
     }
 }
 
+/// the mini-player as Settings shows it: its real controls, lit as on hover, over a still frame
+struct MiniPlayerPreview: View {
+    let radius: Double
+    let skip: Double
+
+    var body: some View {
+        ZStack {
+            still
+            LinearGradient(
+                colors: [.black.opacity(0.45), .black.opacity(0.2), .black.opacity(0.5)],
+                startPoint: .top, endPoint: .bottom)
+            HStack(spacing: 34) {
+                CenterButton(symbol: MiniPlayerChrome.skipSymbol(forward: false, seconds: skip), label: "", size: 20) {}
+                CenterButton(symbol: "pause.fill", label: "", size: 34) {}
+                CenterButton(symbol: MiniPlayerChrome.skipSymbol(forward: true, seconds: skip), label: "", size: 20) {}
+            }
+            VStack(spacing: 0) {
+                HStack {
+                    ChromeButton(symbol: "arrow.up.left", label: "", glass: true) {}
+                    Spacer()
+                    ChromeButton(symbol: "xmark", label: "", glass: true) {}
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 10) {
+                    time("4:12", opacity: 0.85)
+                    Slider(value: .constant(0.36)).controlSize(.mini).tint(.white)
+                    time("11:38", opacity: 0.6)
+                    ChromeButton(symbol: "speaker.wave.2.fill", label: "") {}
+                    ChromeButton(symbol: "captions.bubble", label: "") {}
+                }
+                .padding(.leading, 14)
+                .padding(.trailing, 4)
+                .padding(.vertical, 2)
+                .glassEffect(.regular, in: .capsule)
+            }
+            .padding(12)
+        }
+        .frame(width: 480, height: 270)
+        .clipShape(.rect(cornerRadius: radius, style: .continuous))
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func time(_ text: String, opacity: Double) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .foregroundStyle(.white.opacity(opacity))
+            .shadow(color: .black.opacity(0.5), radius: 1.5, y: 0.5)
+    }
+
+    /// dusk over two ridges
+    private var still: some View {
+        Canvas { ctx, size in
+            let w = size.width, h = size.height
+            ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .linearGradient(
+                Gradient(colors: [Color(red: 0.14, green: 0.17, blue: 0.38), Color(red: 0.95, green: 0.56, blue: 0.4)]),
+                startPoint: .zero, endPoint: CGPoint(x: 0, y: h * 0.72)))
+            ctx.fill(Path(ellipseIn: CGRect(x: w * 0.8, y: h * 0.26, width: 50, height: 50)),
+                     with: .color(Color(red: 1, green: 0.85, blue: 0.62)))
+            for (i, shade) in [Color(red: 0.3, green: 0.2, blue: 0.32), Color(red: 0.12, green: 0.09, blue: 0.16)].enumerated() {
+                var ridge = Path()
+                ridge.move(to: CGPoint(x: 0, y: h))
+                for x in stride(from: 0.0, through: w, by: 8) {
+                    let k = Double(i)
+                    let y = h * (0.6 + 0.14 * k) + sin(x / w * .pi * (3 + k) + k * 2) * h * 0.07 + sin(x / 23 + k) * 3
+                    ridge.addLine(to: CGPoint(x: x, y: y))
+                }
+                ridge.addLine(to: CGPoint(x: w, y: h))
+                ctx.fill(ridge, with: .color(shade))
+            }
+        }
+    }
+}
+
 /// our own caption picker: a Custom/Website style switch, then the track list, whose rows drive
 /// the site's native track API. it reports its height for its window, which scrolls what won't fit
 private struct CaptionMenu: View {

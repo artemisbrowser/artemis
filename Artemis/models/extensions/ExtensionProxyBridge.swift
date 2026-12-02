@@ -77,11 +77,12 @@ final class ExtensionProxyBridge {
         ) { [weak self] _ in Task { @MainActor in self?.screenIsLocked = false } }
     }
 
-    /// reports posted by the self-test's probe extension ("probe.report")
-    private(set) var probeReports: [[String: Any]] = []
-
-    /// recent extension-side console errors, newest last (see the "log" case)
-    private(set) var consoleLog: [String] = []
+    #if ARTEMIS_LAB
+        /// reports posted by the self-test's probe extension ("probe.report")
+        private(set) var probeReports: [[String: Any]] = []
+        /// recent extension-side console errors, newest last (see the "log" case)
+        private(set) var consoleLog: [String] = []
+    #endif
 
     // MARK: - Message handling
 
@@ -170,8 +171,10 @@ final class ExtensionProxyBridge {
             // by the shim because WebKit truncates what it reports natively
             let level = message["level"] as? String ?? "log"
             let text = message["text"] as? String ?? ""
-            consoleLog.append("[\(level)] \(sender): \(text)")
-            if consoleLog.count > 200 { consoleLog.removeFirst(consoleLog.count - 200) }
+            #if ARTEMIS_LAB
+                consoleLog.append("[\(level)] \(sender): \(text)")
+                if consoleLog.count > 200 { consoleLog.removeFirst(consoleLog.count - 200) }
+            #endif
             debugLog("ext console \(level): \(text)")
             return ["ok": true]
 
@@ -181,23 +184,25 @@ final class ExtensionProxyBridge {
             }
             return ["bridge": await Self.hasSameSiteRestrictedCookies(for: url, in: profile)]
 
-        case "probe.setLaxCookie":
-            // self-test only: plants a SameSite=Lax cookie, and only on the suite's echo host
-            guard let raw = message["url"] as? String, let url = URL(string: raw),
-                url.host() == "httpbin.org",
-                let cookie = HTTPCookie(properties: [
-                    .name: "artemislax", .value: "1", .domain: "httpbin.org",
-                    .path: "/", .secure: "TRUE", .sameSitePolicy: "lax",
-                ])
-            else { return [:] }
-            await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie)
-            return ["ok": true]
+        #if ARTEMIS_LAB
+            case "probe.setLaxCookie":
+                // self-test only: plants a SameSite=Lax cookie, and only on the suite's echo host
+                guard let raw = message["url"] as? String, let url = URL(string: raw),
+                    url.host() == "httpbin.org",
+                    let cookie = HTTPCookie(properties: [
+                        .name: "artemislax", .value: "1", .domain: "httpbin.org",
+                        .path: "/", .secure: "TRUE", .sameSitePolicy: "lax",
+                    ])
+                else { return [:] }
+                await WKWebsiteDataStore.default().httpCookieStore.setCookie(cookie)
+                return ["ok": true]
 
-        case "probe.report":
-            // the self-test's probe extension reports live runtime behaviour
-            // (tabs.query results etc.) through the same channel
-            probeReports.append(message)
-            return ["ok": true]
+            case "probe.report":
+                // the self-test's probe extension reports live runtime behaviour
+                // (tabs.query results etc.) through the same channel
+                probeReports.append(message)
+                return ["ok": true]
+        #endif
 
         case "proxy.credentials":
             // WebKit ignores onAuthRequired's return value, so the shim forwards what it returned
@@ -306,21 +311,23 @@ final class ExtensionProxyBridge {
         return (String(parts[0]), String(parts[1]))
     }
 
-    /// run a held clear now instead of after `clearGrace`, for the self-test
-    func finishPendingClearForTesting(in profile: UUID) {
-        guard slots[profile]?.pendingClear != nil else { return }
-        slots[profile]?.pendingClear?.cancel()
-        slots[profile]?.pendingClear = nil
-        slots[profile]?.value = nil
-        persist(profile)
-        clearProxy(in: profile)
-    }
+    #if ARTEMIS_LAB
+        /// run a held clear now instead of after `clearGrace`, for the self-test
+        func finishPendingClearForTesting(in profile: UUID) {
+            guard slots[profile]?.pendingClear != nil else { return }
+            slots[profile]?.pendingClear?.cancel()
+            slots[profile]?.pendingClear = nil
+            slots[profile]?.value = nil
+            persist(profile)
+            clearProxy(in: profile)
+        }
 
-    /// drop in-memory proxy state without touching what's on disk, for the self-test's restore
-    func forgetForTesting(in profile: UUID) {
-        slots[profile] = nil
-        ProfileStore.setProxyConfigurations([], for: profile)
-    }
+        /// drop in-memory proxy state without touching what's on disk, for the self-test's restore
+        func forgetForTesting(in profile: UUID) {
+            slots[profile] = nil
+            ProfileStore.setProxyConfigurations([], for: profile)
+        }
+    #endif
 
     /// the extension that set a profile's proxy is gone from it (removed, disabled,
     /// or not back after a relaunch): clear it and its credentials at once, since no switch can follow

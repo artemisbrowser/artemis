@@ -25,15 +25,17 @@ struct HeldMark: View {
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { drag in
+                    if drag.translation != .zero { DragCursor.hold() }
                     let point = CGPoint(x: drag.location.x - side / 2, y: drag.location.y - side / 2)
-                    let time = drag.time.timeIntervalSinceReferenceDate
+                    // the timeline's clock: a drag's own `time` counts from boot on macOS
+                    let time = Date.now.timeIntervalSinceReferenceDate
                     if !spin.isHeld {
                         spin.grab(point, side: side, at: time)
                         isMoving = true
                     }
                     spin.move(to: point, at: time)
                 }
-                .onEnded { spin.release(at: $0.time.timeIntervalSinceReferenceDate) }
+                .onEnded { _ in spin.release(at: Date.now.timeIntervalSinceReferenceDate) }
         )
         .onChange(of: reduceMotion, initial: true) { spin.reduceMotion = reduceMotion }
         .accessibilityElement()

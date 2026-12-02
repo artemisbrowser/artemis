@@ -32,10 +32,13 @@ actor Intelligence {
         return IntelligenceEngine.all.first { $0.id.uuidString == id }
     }
 
+    /// false while the Mac's Intelligence add-on is removed
+    @MainActor static var isAdded = true
+
     /// switched on with a model to run it. a private tab's words never leave the Mac
     @MainActor
     static func canRun(_ key: String, inPrivate: Bool = false) -> Bool {
-        guard isOn(key) else { return false }
+        guard isAdded, isOn(key) else { return false }
         guard let engine = engine(for: key) else { return isReady }
         return engine.isOnThisMac || !inPrivate
     }

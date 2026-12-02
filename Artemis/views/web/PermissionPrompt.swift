@@ -50,11 +50,14 @@ struct PermissionPrompt: View {
                     tabManager.answerPermission(.deny, remember: remember)
                 }
                 .keyboardShortcut(.cancelAction)
+                .buttonStyle(.glass)
                 Button("Allow") {
                     tabManager.answerPermission(.allow, remember: remember)
                 }
+                .buttonStyle(.glassProminent)
                 .disabled(!armed)
             }
+            .buttonBorderShape(.capsule)
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)

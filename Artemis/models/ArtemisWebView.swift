@@ -143,25 +143,119 @@ final class ArtemisWebView: WKWebView {
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         guard let tab = owningTab else { return }
+        trim(menu)
 
         // WebKit only offers Copy when there is a selection, so its presence is
         // the signal — the selection itself can only be read asynchronously, and
         // a menu is built synchronously
         if menu.items.contains(where: { $0.identifier?.rawValue.hasSuffix("Copy") == true }) {
-            let translate = NSMenuItem(
-                title: "Translate Selection…", action: #selector(translateSelection), keyEquivalent: "")
-            translate.target = self
             menu.addItem(.separator())
-            menu.addItem(translate)
+            menu.addItem(item("Translate Selection…", #selector(translateSelection)))
+        }
+
+        if let manager = tab.manager, manager.selectedTab === tab, manager.kind != .scout, BoostInjection.isAvailable,
+            BoostStore.site(of: tab.url) != nil, !SpaceLock.shared.isLocked(manager.currentSpace)
+        {
+            menu.addItem(.separator())
+            menu.addItem(item("Hide Elements…", #selector(hideElements)))
+        }
+
+        if let space = tab.manager?.space(of: tab), let group = space.splitGroup(containing: tab.id) {
+            menu.addItem(.separator())
+            let others = group.tabIDs.filter { $0 != tab.id }
+            if group.isLinked {
+                menu.addItem(item("Unlink Panes", #selector(unlinkPanes)))
+            } else if others.count == 1 {
+                menu.addItem(item("Open Links in Other Pane", #selector(linkPane(_:)), others[0]))
+            } else {
+                let links = NSMenuItem(title: "Open Links In", action: nil, keyEquivalent: "")
+                links.submenu = NSMenu()
+                for id in others {
+                    let title = space.tabs.first { $0.id == id }?.displayTitle ?? "Pane"
+                    links.submenu?.addItem(item(title, #selector(linkPane(_:)), id))
+                }
+                menu.addItem(links)
+            }
+            menu.addItem(item("Close Pane", #selector(closePane)))
         }
 
         let extensionItems = (tab.manager.map(ExtensionManager.shared.enabledExtensions(in:)) ?? [])
             .filter { $0.context.isLoaded }
             .flatMap { $0.context.menuItems(for: tab) }
-        guard !extensionItems.isEmpty else { return }
-        menu.addItem(.separator())
-        extensionItems.forEach { menu.addItem($0) }
+        if !extensionItems.isEmpty {
+            menu.addItem(.separator())
+            extensionItems.forEach { menu.addItem($0) }
+        }
+        var afterSeparator = true
+        for item in menu.items {
+            if item.isSeparatorItem, afterSeparator { menu.removeItem(item) }
+            afterSeparator = item.isSeparatorItem
+        }
+        if let last = menu.items.last, last.isSeparatorItem { menu.removeItem(last) }
     }
+
+    /// WebKit's niche items go, its "New Window" items open tabs here, and its search and PiP use Artemis's own
+    private func trim(_ menu: NSMenu) {
+        let dropped = Set(
+            ["OpenLink", "CopySubject", "RevealImage", "Translate", "SpellingMenu", "SubstitutionsMenu", "SpeechMenu",
+             "ShowHideMediaControls", "ToggleVideoViewer"].map { "WKMenuItemIdentifier" + $0 })
+        for item in menu.items {
+            guard let id = item.identifier?.rawValue else {
+                if item.hasSubmenu { menu.removeItem(item) }
+                continue
+            }
+            if dropped.contains(id) { menu.removeItem(item) }
+            item.title = item.title.replacingOccurrences(of: "in New Window", with: "in New Tab")
+            if id == "WKMenuItemIdentifierSearchWeb" {
+                item.title = "Search with \(SearchEngine.current.label)"
+                (item.target, item.action) = (self, #selector(searchSelection))
+            } else if id == "WKMenuItemIdentifierTogglePictureInPicture" {
+                (item.target, item.action) = (self, #selector(pictureInPicture))
+            }
+        }
+    }
+
+    private func item(_ title: String, _ action: Selector, _ represented: Any? = nil) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = represented
+        return item
+    }
+
+    @objc private func searchSelection() {
+        let js = "(e => e && 'selectionStart' in e && e.value ? e.value.slice(e.selectionStart, e.selectionEnd) : '')"
+            + "(document.activeElement) || getSelection().toString()"
+        evaluateJavaScript(js) { [weak self] result, _ in
+            guard let text = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+                let url = URLInput.searchURL(for: text)
+            else { return }
+            _ = self?.owningTab?.manager?.newTab(url: url, opensBar: false)
+        }
+    }
+
+    @objc private func pictureInPicture() {
+        guard let tab = owningTab else { return }
+        tab.manager?.miniPlayer.toggle(tab)
+    }
+
+    @objc private func linkPane(_ sender: NSMenuItem) {
+        guard let tab = owningTab, let target = sender.representedObject as? BrowserTab.ID,
+            let group = tab.manager?.space(of: tab)?.splitGroup(containing: tab.id)
+        else { return }
+        tab.manager?.setSplitLink(group, source: tab.id, target: target)
+    }
+
+    @objc private func unlinkPanes() {
+        guard let tab = owningTab, let group = tab.manager?.space(of: tab)?.splitGroup(containing: tab.id) else { return }
+        tab.manager?.clearSplitLink(group)
+    }
+
+    @objc private func closePane() {
+        guard let tab = owningTab else { return }
+        tab.manager?.removeFromSplit(tab)
+    }
+
+    @objc private func hideElements() { owningTab?.manager?.zap() }
 
     @objc private func translateSelection() {
         guard let tab = owningTab else { return }

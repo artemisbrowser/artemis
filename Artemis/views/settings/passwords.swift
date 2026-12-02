@@ -45,31 +45,45 @@ struct PasswordsSettings: View {
     }
 
     private var list: some View {
-        Form {
+        VStack(spacing: 0) {
+            PasswordSearchField(query: $query, count: query.isEmpty ? nil : sites.count)
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .settingsAnchor(.savedPasswords)
+            page
+        }
+        .sheet(item: $editingRecipe) { PasswordRecipeEditor(recipe: $0) }
+    }
+
+    private var page: some View {
+        SettingsPage {
             if store.isUnreadable {
-                Section {
-                    Label(
-                        "Artemis couldn't open its keychain items, so nothing new will be saved. Quit and reopen Artemis, and allow access if macOS asks.",
-                        systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                Label(
+                    "Artemis couldn't open its keychain items, so nothing new will be saved. Quit and reopen Artemis, and allow access if macOS asks.",
+                    systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
             }
 
-            Section {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("Search", text: $query, prompt: Text("Search websites and accounts"))
-                        .textFieldStyle(.plain)
-                }
-                .settingsAnchor(.savedPasswords)
+            SettingsCard(
+                title: sitesTitle,
+                info: "Only this profile's. Passkeys made in Artemis stay on this Mac and don't sync to other devices or browsers."
+            ) {
                 if sites.isEmpty {
-                    Text(logins.isEmpty && passkeys.isEmpty
-                        ? "No saved passwords yet. Artemis offers to save one after you sign in."
-                        : "Nothing matches that search.")
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
+                    let none = logins.isEmpty && passkeys.isEmpty
+                    VStack(spacing: 6) {
+                        Image(systemName: none ? "key.horizontal" : "magnifyingglass")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                        Text(none ? "No saved passwords yet" : "No results for \u{201C}\(query.trimmingCharacters(in: .whitespaces))\u{201D}")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text(none ? "Artemis offers to save one after you sign in." : "Try a website or a username.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
                 }
                 ForEach(sites) { site in
                     PasswordSiteRow(site: site) {
@@ -79,21 +93,21 @@ struct PasswordsSettings: View {
                         }
                     }
                 }
-            } header: {
-                HStack {
-                    InfoLabel(
-                        "Passwords",
-                        info: "Only this profile's. Passkeys made in Artemis stay on this Mac and don't sync to other devices or browsers.")
-                    Spacer()
-                    if !sites.isEmpty {
-                        Text(sites.count == 1 ? "1 website" : "\(sites.count) websites").foregroundStyle(.secondary)
-                    }
-                }
             }
 
-            Section {
+            SettingsCard(
+                title: "Suggested Passwords",
+                info: "A root you remember plus part of each site's name, offered when you sign up. Unless that part is scrambled, one leaked password makes the others easier to guess."
+            ) {
                 ForEach(store.recipes(in: profileID)) { recipe in
-                    LabeledContent {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(recipe.name)
+                            Text(recipe.masked(for: "instagram.com").map { "instagram.com: " + $0 } ?? "Its scramble key is missing")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 12)
                         Button("Edit") {
                             Task {
                                 guard await OwnerUnlock.authenticate(.passwords, "edit your suggested password") else { return }
@@ -101,83 +115,80 @@ struct PasswordsSettings: View {
                             }
                         }
                         .controlSize(.small)
-                    } label: {
-                        Text(recipe.name)
-                        Text(recipe.masked(for: "instagram.com").map { "instagram.com: " + $0 } ?? "Its scramble key is missing")
                     }
                 }
                 Button("Add Suggested Password…") {
                     editingRecipe = PasswordRecipe(profileID: PasswordStore.stored(profileID))
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .settingsAnchor(.suggestedPasswords)
-                Toggle(isOn: $checksLeaks.undoable("Leak Checks")) {
-                    InfoLabel(
-                        "Check roots against known leaks",
-                        info: "Asks Have I Been Pwned whether a root has leaked. Only the first 5 characters of its hash leave this Mac.")
-                }
-                .settingsAnchor(.leakCheck)
-            } header: {
-                InfoLabel(
-                    "Suggested Passwords",
-                    info: "A root you remember plus part of each site's name, offered when you sign up. Unless that part is scrambled, one leaked password makes the others easier to guess.")
+                SettingsToggle(
+                    title: "Check roots against known leaks",
+                    info: "Asks Have I Been Pwned whether a root has leaked. Only the first 5 characters of its hash leave this Mac.",
+                    isOn: $checksLeaks.undoable("Leak Checks"))
+                    .settingsAnchor(.leakCheck)
             }
 
-            Section {
-                Toggle(isOn: $offerToSave.undoable("Offer to Save Passwords")) {
-                    InfoLabel(
-                        "Offer to save passwords",
-                        info: "Asks to save a login to your keychain after you sign in. Incognito windows never save.")
-                }
-                .settingsAnchor(.offerToSavePasswords)
-                Toggle(isOn: $fillFromSuggestions.undoable("Fill from Suggestions")) {
-                    InfoLabel("Fill from suggestions", info: "Suggests saved logins when you click into a login field.")
-                }
-                .settingsAnchor(.fillPasswords)
-            } header: {
-                InfoLabel("Options", info: "These apply to every profile.")
+            SettingsCard(title: "Options", info: "These apply to every profile.") {
+                SettingsToggle(
+                    title: "Offer to save passwords",
+                    info: "Asks to save a login to your keychain after you sign in. Incognito windows never save.",
+                    isOn: $offerToSave.undoable("Offer to Save Passwords"))
+                    .settingsAnchor(.offerToSavePasswords)
+                SettingsToggle(
+                    title: "Fill from suggestions",
+                    info: "Suggests saved logins when you click into a login field.",
+                    isOn: $fillFromSuggestions.undoable("Fill from Suggestions"))
+                    .settingsAnchor(.fillPasswords)
             }
 
-            Section {
+            SettingsCard(
+                title: "Ask for \(OwnerUnlock.method)",
+                info: "Locking, sleeping or switching user always asks again. These apply to every profile."
+            ) {
                 UnlockPicker(
-                    .passwords, info: "Covers filling, viewing and copying passwords and codes, and signing in with passkeys.")
+                    .passwords,
+                    info: "Covers filling, viewing and copying passwords and codes, and signing in with passkeys."
+                )
                 .settingsAnchor(.unlockPasswords)
-            } header: {
-                UnlockHeader()
             }
 
             if !store.neverSave.isEmpty {
-                Section {
+                SettingsCard(title: "Never Saved", info: "Sites Artemis won't offer to save a password for, in any profile.") {
                     ForEach(store.neverSave, id: \.self) { host in
-                        HStack {
-                            Text(host)
-                            Spacer()
+                        SettingsPlainRow(title: host) {
                             Button("Remove") { store.setNeverSave(host, false) }.buttonStyle(.link)
                         }
                         .settingsAnchor(host == store.neverSave.first ? .neverSaved : nil)
                     }
-                } header: {
-                    InfoLabel("Never Saved", info: "Sites Artemis won't offer to save a password for, in any profile.")
                 }
             }
 
-            Section {
+            SettingsCard(
+                title: "Import & Export",
+                info: "Put a CSV from another browser or password manager in Downloads, then import it into this profile. Verification codes come too, and exports save there as plain text."
+            ) {
                 HStack {
                     Button("Import CSV…") { importCSV() }
                     Button("Export CSV…") { Task { await exportCSV() } }
                         .disabled(logins.isEmpty)
                 }
+                .frame(maxWidth: .infinity, alignment: .trailing)
                 .settingsAnchor(.importExportPasswords)
                 if let status {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } header: {
-                InfoLabel(
-                    "Import & Export",
-                    info: "Put a CSV from another browser or password manager in Downloads, then import it into this profile. Verification codes come too, and exports save there as plain text.")
             }
         }
-        .formStyle(.grouped)
-        .sheet(item: $editingRecipe) { PasswordRecipeEditor(recipe: $0) }
+    }
+
+    /// "Passwords", or how many websites there are once there are any
+    private var sitesTitle: String {
+        let all = PasswordSite.group(logins: logins, passkeys: passkeys).count
+        return all == 0 ? "Passwords" : all == 1 ? "1 Website" : "\(all) Websites"
     }
 
     private func importCSV() {
@@ -241,6 +252,48 @@ func confirmDelete(_ title: String, _ detail: String) -> Bool {
     alert.addButton(withTitle: "Delete").hasDestructiveAction = true
     alert.addButton(withTitle: "Cancel")
     return alert.runModal() == .alertFirstButtonReturn
+}
+
+/// the passwords page's search: a capsule pinned above the list, ringed while typing
+private struct PasswordSearchField: View {
+    @Binding var query: String
+    /// matches, shown while there's a query
+    let count: Int?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+            TextField("Search", text: $query, prompt: Text("Search websites and usernames"))
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .focused($focused)
+                .onExitCommand { query = "" }
+            if let count {
+                Text(count == 1 ? "1 match" : "\(count) matches")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .fixedSize()
+            }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear Search")
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 36)
+        .background(.primary.opacity(focused ? 0.08 : 0.06), in: .capsule)
+        .overlay(Capsule().strokeBorder(focused ? Color.accentColor.opacity(0.8) : .primary.opacity(0.08), lineWidth: focused ? 1.5 : 1))
+        .contentShape(.capsule)
+        .onTapGesture { focused = true }
+        .animation(Motion.hover, value: focused)
+    }
 }
 
 /// everything saved for one website (a registrable domain), one row in the list

@@ -37,6 +37,8 @@ fi
 
 if (( BUILD )); then
   echo "→ building ($CONFIG)"
+  # always relinked: a build that doesn't relink regenerates the dSYM from the stripped, re-signed binary, empty
+  rm -f "$BUILT/Contents/MacOS/Artemis"
   xcodebuild -scheme Artemis -configuration "$CONFIG" -derivedDataPath .build build \
     | { grep -E "error:|warning: .*(unused|never)|BUILD" || true; }
   plutil -replace ArtemisGitSHA -string "$(git rev-parse --short=8 HEAD)$(git diff --quiet HEAD || echo -dirty)" "$BUILT/Contents/Info.plist"
@@ -50,8 +52,12 @@ if (( BUILD )); then
     done
   fi
 
+  echo "→ add-ons (carried in the app: nothing is hosted for local builds)"
+  tools/addons/pack.sh "$BUILT" ".build/Build/Products/$CONFIG" .build/addons "$IDENTITY" --embed
+
   echo "→ signing (real cert — the extension runtime needs it)"
-  codesign --force --deep --sign "$IDENTITY" \
+  # hardened runtime as in public builds: plug-ins then load only when signed by this team
+  codesign --force --deep --options runtime --sign "$IDENTITY" \
     --entitlements "$ENTITLEMENTS" --generate-entitlement-der "$BUILT"
 fi
 (( INSTALL )) || { echo "built $BUILT ($(defaults read "$PWD/$BUILT/Contents/Info" ArtemisGitSHA))"; exit 0; }

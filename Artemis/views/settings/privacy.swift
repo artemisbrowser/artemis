@@ -18,34 +18,22 @@ struct PrivacySettings: View {
     @AppStorage(SpotlightIndex.enabledKey) private var showsInSpotlight = SpotlightIndex.enabledByDefault
 
     var body: some View {
-        Form {
-            Section {
-                Toggle(isOn: blockingBinding.undoable("Block Ads & Trackers")) {
-                    InfoLabel(
-                        "Block Ads & Trackers",
-                        info: "Stops ads, trackers and pop-up ad pages before they load. A blocked request never leaves your Mac.")
-                }
+        SettingsPage {
+            SettingsCard(title: "Content Blocking", info: "Each switch works on its own. Lists update themselves, as often as each list allows.") {
+                SettingsToggle(title: "Block ads & trackers", info: "Stops ads, trackers and pop-up ad pages before they load. A blocked request never leaves your Mac.", isOn: blockingBinding.undoable("Block Ads & Trackers"))
                 .disabled(blocker.isUpdating)
                 .settingsAnchor(.blockAds)
 
                 ForEach(ContentBlocker.catalog) { list in
-                    Toggle(
-                        isOn: Binding(
+                    SettingsToggle(title: list.name, info: list.detail, isOn: Binding(
                             get: { blocker.isOn(list) },
                             set: { blocker.setList(list, enabled: $0) }
-                        ).undoable(list.name)
-                    ) {
-                        InfoLabel(list.name, info: list.detail)
-                    }
+                        ).undoable(list.name))
                     .disabled(blocker.isUpdating)
                     .settingsAnchor(list.id == "cookies" ? .hideCookies : .hideAnnoyances)
                 }
 
-                HStack {
-                    Text(blocker.statusLine)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
+                SettingsPlainRow(title: blocker.statusLine) {
                     if blocker.isUpdating {
                         ProgressView().controlSize(.small)
                     } else {
@@ -60,63 +48,44 @@ struct PrivacySettings: View {
                         .tooltip("Update blocklists now")
                     }
                 }
+                .foregroundStyle(.secondary)
                 .settingsAnchor(.updateBlocklists)
                 Text(
                     "Lists by [EasyList](https://easylist.to) (GPL-3.0, CC BY-SA 3.0), [Fanboy](https://fanboy.co.nz) (CC BY 3.0) and [HaGeZi](https://github.com/hagezi/dns-blocklists) (GPL-3.0)."
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            } header: {
-                InfoLabel("Content Blocking", info: "Each switch works on its own. Lists update themselves, as often as each list allows.")
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Section {
-                Toggle(
-                    isOn: Binding(
+            SettingsCard(title: "Incognito and Your Data", info: "Nothing from an incognito window is saved. Each profile clears its own history and cookies.") {
+                SettingsToggle(title: "Touch ID for incognito windows", info: "Incognito windows lock whenever Artemis isn't the active app. Your password works too.", isOn: Binding(
                         get: { incognitoRequiresUnlock },
-                        set: { on in Task { await SpaceLock.shared.setIncognitoRequiresUnlock(on) } })
-                ) {
-                    InfoLabel(
-                        "Always require Touch ID for incognito windows",
-                        info: "Incognito windows lock whenever Artemis isn't the active app. Your password works too.")
-                }
+                        set: { on in Task { await SpaceLock.shared.setIncognitoRequiresUnlock(on) } }))
                 .settingsAnchor(.incognitoTouchID)
-                Toggle(
-                    isOn: Binding(
+                SettingsToggle(title: "Keep adult sites out of history", info: "Adult sites are left out of history and suggestions. The check happens on your Mac, and nothing is blocked.", isOn: Binding(
                         get: { blocker.keepsAdultSitesOutOfHistory },
                         set: { blocker.keepsAdultSitesOutOfHistory = $0 }
-                    ).undoable("Keep Adult Sites Out of History")
-                ) {
-                    InfoLabel(
-                        "Keep Adult Sites Out of History",
-                        info: "Adult sites are left out of history and suggestions. The check happens on your Mac, and nothing is blocked.")
-                }
+                    ).undoable("Keep Adult Sites Out of History"))
                 .settingsAnchor(.adultHistory)
-                Button("Clear Browsing Data…") {
-                    ProfilesNavigator.show(.clearData, for: tabManager.currentProfile.id)
+                SettingsPlainRow(title: "Browsing data") {
+                    Button("Clear…") { ProfilesNavigator.show(.clearData, for: tabManager.currentProfile.id) }
                 }
-            } header: {
-                InfoLabel(
-                    "Incognito and Your Data",
-                    info: "Nothing from an incognito window is saved. Each profile clears its own history and cookies.")
             }
 
-            Section("Fingerprint Defence") {
-                Toggle(isOn: $fingerprintDefence.undoable("Fingerprint Defence")) {
-                    InfoLabel(
-                        "Randomise fingerprintable readings",
-                        info: "Gives each site slightly different hardware readings and hides the fonts you installed, so trackers can't build a stable fingerprint. Takes effect on the next launch.")
-                }
+            SettingsCard(title: "Fingerprint Defence") {
+                SettingsToggle(title: "Randomise device readings", info: "Gives each site slightly different hardware readings and hides the fonts you installed, so trackers can't build a stable fingerprint. Takes effect on the next launch.", isOn: $fingerprintDefence.undoable("Fingerprint Defence"))
                 .settingsAnchor(.fingerprintDefence)
             }
 
-            Section {
+            SettingsCard(title: "Site Permissions", info: "A site only gets what you granted to its exact origin, in this profile. Answers given in incognito are never saved to disk.") {
                 if permissions.sorted.isEmpty {
                     Text(
                         "No site has been given the camera, the microphone, your location, notifications or downloads yet. Artemis asks the first time a site wants one, and remembers your answer here."
                     )
-                    .font(.caption)
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .settingsAnchor(.sitePermissions)
                 } else {
                     ForEach(permissions.sorted) { record in
@@ -145,19 +114,17 @@ struct PrivacySettings: View {
                         .settingsAnchor(record.id == permissions.sorted.first?.id ? .sitePermissions : nil)
                     }
                     Button("Forget All Sites", role: .destructive) { tabManager.currentProfile.forgetSites() }
-                    .settingsAnchor(.forgetAllSites)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .settingsAnchor(.forgetAllSites)
                 }
-            } header: {
-                InfoLabel(
-                    "Site Permissions",
-                    info: "A site only gets what you granted to its exact origin, in this profile. Answers given in incognito are never saved to disk.")
             }
 
-            Section {
+            SettingsCard(title: "Blocking by Site", info: "Sites where trackers, ads or cookie banners differ from the switches above. Forget a site to follow them again.") {
                 if blocker.siteChoices.isEmpty {
                     Text("No site has its own blocking yet. Change it from a page's site settings.")
-                        .font(.caption)
+                        .font(.system(size: 13))
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.siteBlocking)
                 } else {
                     ForEach(blocker.siteChoices.keys.sorted(), id: \.self) { site in
@@ -180,44 +147,25 @@ struct PrivacySettings: View {
                         .settingsAnchor(site == blocker.siteChoices.keys.min() ? .siteBlocking : nil)
                     }
                 }
-            } header: {
-                InfoLabel(
-                    "Blocking by Site",
-                    info: "Sites where trackers, ads or cookie banners differ from the switches above. Forget a site to follow them again.")
             }
 
-            Section("Automation") {
-                Toggle(isOn: $allowsScriptedJavaScript.undoable("JavaScript from Apple Events")) {
-                    InfoLabel(
-                        "Allow JavaScript from Apple Events",
-                        info: "Lets AppleScript and Shortcuts run code inside your pages. Only turn this on for scripts you trust.")
-                }
+            SettingsCard(title: "Automation") {
+                SettingsToggle(title: "JavaScript from Apple Events", info: "Lets AppleScript and Shortcuts run code inside your pages. Only turn this on for scripts you trust.", isOn: $allowsScriptedJavaScript.undoable("JavaScript from Apple Events"))
                 .settingsAnchor(.appleEventsJavaScript)
-                Toggle(isOn: $showsIncognitoToScripts.undoable("Incognito in AppleScript")) {
-                    InfoLabel(
-                        "Incognito tabs visible in AppleScript",
-                        info: "When off, scripts can't see or change incognito windows' tabs.")
-                }
+                SettingsToggle(title: "Incognito tabs in AppleScript", info: "When off, scripts can't see or change incognito windows' tabs.", isOn: $showsIncognitoToScripts.undoable("Incognito in AppleScript"))
                 .settingsAnchor(.incognitoAppleScript)
-                Toggle(isOn: Binding(
+                SettingsToggle(title: "Spaces and tabs in Spotlight", info: "Spotlight can find your spaces and open tabs, and Siri can go to a space by name. Incognito and locked spaces never appear.", isOn: Binding(
                     get: { showsInSpotlight },
                     set: { showsInSpotlight = $0; SpotlightIndex.enabledDidChange() }
-                ).undoable("Spotlight")) {
-                    InfoLabel(
-                        "Show spaces and tabs in Spotlight",
-                        info: "Spotlight can find your spaces and open tabs, and Siri can go to a space by name. Incognito and locked spaces never appear.")
-                }
+                ).undoable("Spotlight"))
                 .settingsAnchor(.spotlight)
             }
 
-            Section("Reports") {
-                Toggle(isOn: $sendsErrorReports.undoable("Error Reports")) {
-                    InfoLabel("Send error reports", info: Reports.disclosure)
-                }
+            SettingsCard(title: "Reports") {
+                SettingsToggle(title: "Send error reports", info: Reports.disclosure, isOn: $sendsErrorReports.undoable("Error Reports"))
                 .settingsAnchor(.errorReports)
             }
         }
-        .formStyle(.grouped)
     }
 
     private var blockingBinding: Binding<Bool> {

@@ -96,7 +96,8 @@ struct ScoutView: View {
 
     /// the installed app this window shows, whose settings win over Scout's
     private var app: WebApp? { tabManager.webApp }
-    private var collapsed: Bool { app?.collapsed == true }
+    /// off the app's origin the toolbar stays up, where its pill names the site
+    private var collapsed: Bool { app?.collapsed == true && app?.isAway(tab) != true }
     private var barStyle: ScoutBarStyle { app?.look ?? ScoutBarStyle(rawValue: barStyleRaw) ?? .fallback }
     private var rim: CGFloat { CGFloat(app?.edgeInset ?? edgeInset) }
     private var headerHeight: CGFloat { BrowserToolbar.top + BrowserToolbar.height + toolbarGap }
@@ -240,6 +241,7 @@ struct ScoutView: View {
                 PermissionPrompt(request: request)
             }
         }
+        .overlay { LinkHoverCapsule() }
         .environment(\.chromeInk, target.appearance.cardInk)
         .clipShape(RoundedRectangle(cornerRadius: WindowChrome.cardRadius(inset: rim), style: .continuous))
         // flush to the frame the toolbar needs a seam, raised the card casts one
@@ -578,6 +580,7 @@ private struct AppPill: View {
     @State private var showing = false
 
     var body: some View {
+        let away = app.isAway(tab)
         Button { showing.toggle() } label: {
             HStack(spacing: 8) {
                 if let icon = tab.favicon {
@@ -587,10 +590,12 @@ private struct AppPill: View {
                         .frame(width: 16, height: 16)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
-                Text(tab.displayTitle)
+                // a title is the page's to choose, so another origin is named by its host
+                Text(away ? UrlField.displayText(for: tab) : tab.displayTitle)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(ink.opacity(isHovering ? 1 : 0.9))
                     .lineLimit(1)
+                    .truncationMode(away ? .head : .tail)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(ink.opacity(isHovering || showing ? 0.7 : 0.35))

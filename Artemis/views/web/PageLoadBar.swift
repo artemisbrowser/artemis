@@ -9,6 +9,9 @@ import SwiftUI
 struct PageLoadBar: View {
     let tab: BrowserTab
     let accent: Color
+    /// the card's top corner radii; a rounded corner holds the bar's end inside its curve
+    var leadingCorner: CGFloat = 0
+    var trailingCorner: CGFloat = 0
 
     @State private var fill: Double = 0
     @State private var shown = false
@@ -33,28 +36,12 @@ struct PageLoadBar: View {
         Self.target(isLoading: tab.isLoading, progress: tab.progress, isFinishing: tab.isFinishingLoad)
     }
 
-    private let height: CGFloat = 7
-
     var body: some View {
-        GeometryReader { geo in
-            bar
-                // the leading cap sits past the edge, so the fill starts square
-                .frame(width: geo.size.width * fill + height, height: height)
-                .offset(x: -height)
-                .opacity(shown ? 1 : 0)
-        }
-        .frame(height: height)
-        // fills from the page's left edge whichever side the sidebar is on
-        .environment(\.layoutDirection, .leftToRight)
-        .allowsHitTesting(false)
-        .onChange(of: target, initial: true) { _, new in update(to: new) }
-        .onDisappear { reveal?.cancel() }
-    }
-
-    /// the accent is a plain fill inside the glass: glass alone loses its tint
-    /// in a window that isn't key
-    private var bar: some View {
-        Capsule().fill(accent).padding(2).glassEffect(.regular, in: .capsule)
+        LoadBarTrack(fill: fill, accent: accent, leadingCorner: leadingCorner, trailingCorner: trailingCorner)
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(false)
+            .onChange(of: target, initial: true) { _, new in update(to: new) }
+            .onDisappear { reveal?.cancel() }
     }
 
     private func update(to new: Double?) {
@@ -81,4 +68,30 @@ struct PageLoadBar: View {
             }
         }
     }
+}
+
+/// the bar at `fill` 0…1 along a page's top; a rounded corner holds its end inside the curve
+struct LoadBarTrack: View {
+    let fill: Double
+    let accent: Color
+    var leadingCorner: CGFloat = 0
+    var trailingCorner: CGFloat = 0
+    private let height: CGFloat = 7
+
+    var body: some View {
+        GeometryReader { geo in
+            // flush, the leading cap sits past the edge, so the fill starts square
+            let lead = leadingCorner > 0 ? nested(leadingCorner) : -height
+            let span = geo.size.width - max(lead, 0) - (trailingCorner > 0 ? nested(trailingCorner) : 0)
+            // the accent is a plain fill inside the glass: glass alone loses its tint in a window that isn't key
+            Capsule().fill(accent).padding(2).glassEffect(.regular, in: .capsule)
+                .frame(width: max(span * fill + (lead < 0 ? height : 0), 0), height: height)
+                .offset(x: lead)
+        }
+        .frame(height: height)
+        // fills from the page's left edge whichever side the sidebar is on
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private func nested(_ radius: CGFloat) -> CGFloat { max(radius - height / 2 + 1, 0) }
 }

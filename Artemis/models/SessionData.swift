@@ -628,46 +628,51 @@ nonisolated extension SpaceAppearance {
     }
 }
 
-/// the preset appearances shown as swatches in the editor. a legacy `themeIndex`
-/// indexes into `all`, so the order is persisted
+/// the preset appearances shown as swatches in the editor: seven cut from the app icons' colours, then
+/// clear glass. a legacy `themeIndex` indexes into `all`
 nonisolated struct SpacePreset: Identifiable {
     let id: Int
     let name: String
     let appearance: SpaceAppearance
 
     static let all: [SpacePreset] = [
-        .init(id: 0, name: "Nebula", appearance: .mesh(
-            sharpness: 4, grain: 0,
-            (0.25, 0.28, RGBA(0.12, 0.10, 0.32)),
-            (0.72, 0.35, RGBA(0.42, 0.20, 0.64)),
-            (0.50, 0.82, RGBA(0.50, 0.20, 0.52)))),
-        .init(id: 1, name: "Ember", appearance: .mesh(
+        .init(id: 0, name: "Rigel", appearance: .mesh(
+            sharpness: 3.5, grain: 0.15,
+            (0.24, 0.28, RGBA(0.06, 0.12, 0.32)),
+            (0.72, 0.30, RGBA(0.16, 0.31, 0.66)),
+            (0.50, 0.82, RGBA(0.26, 0.52, 0.80)))),
+        .init(id: 1, name: "Aurora", appearance: .mesh(
+            sharpness: 6, grain: 0.3,
+            (0.20, 0.30, RGBA(0.04, 0.16, 0.18)),
+            (0.62, 0.24, RGBA(0.10, 0.46, 0.48)),
+            (0.80, 0.70, RGBA(0.16, 0.50, 0.36)),
+            (0.30, 0.82, RGBA(0.06, 0.28, 0.26)))),
+        .init(id: 2, name: "Io", appearance: .mesh(
+            sharpness: 3, grain: 0.35,
+            (0.24, 0.30, RGBA(0.22, 0.17, 0.08)),
+            (0.70, 0.32, RGBA(0.62, 0.48, 0.14)),
+            (0.48, 0.82, RGBA(0.66, 0.55, 0.40)))),
+        .init(id: 3, name: "Ember", appearance: .mesh(
             sharpness: 5, grain: 0.5,
-            (0.22, 0.30, RGBA(0.22, 0.06, 0.07)),
-            (0.70, 0.24, RGBA(0.56, 0.16, 0.12)),
-            (0.52, 0.80, RGBA(0.80, 0.38, 0.15)),
-            (0.16, 0.78, RGBA(0.42, 0.16, 0.08)))),
-        .init(id: 2, name: "Tide", appearance: .mesh(
-            sharpness: 2.5, grain: 0,
-            (0.30, 0.30, RGBA(0.05, 0.13, 0.30)),
-            (0.72, 0.72, RGBA(0.12, 0.42, 0.50)))),
-        .init(id: 3, name: "Aurora", appearance: .mesh(
-            sharpness: 7, grain: 0.35,
-            (0.20, 0.30, RGBA(0.05, 0.18, 0.14)),
-            (0.58, 0.24, RGBA(0.10, 0.42, 0.34)),
-            (0.82, 0.62, RGBA(0.16, 0.50, 0.44)),
-            (0.34, 0.80, RGBA(0.30, 0.20, 0.52)))),
-        .init(id: 4, name: "Sunset", appearance: .mesh(
-            sharpness: 3, grain: 0.25,
-            (0.22, 0.28, RGBA(0.18, 0.12, 0.40)),
-            (0.70, 0.34, RGBA(0.66, 0.18, 0.46)),
-            (0.52, 0.80, RGBA(0.82, 0.42, 0.20)))),
-        .init(id: 5, name: "Bloom", appearance: .mesh(
+            (0.22, 0.30, RGBA(0.24, 0.08, 0.05)),
+            (0.70, 0.24, RGBA(0.62, 0.26, 0.12)),
+            (0.52, 0.80, RGBA(0.85, 0.46, 0.16)),
+            (0.16, 0.78, RGBA(0.44, 0.18, 0.08)))),
+        .init(id: 4, name: "Hydrogen", appearance: .mesh(
             sharpness: 3.5, grain: 0.2,
-            (0.30, 0.32, RGBA(0.30, 0.08, 0.28)),
-            (0.74, 0.70, RGBA(0.66, 0.22, 0.44)))),
-        .init(id: 6, name: "Ink", appearance: .solid(RGBA(0.07, 0.08, 0.16), grain: 0)),
-        .init(id: 7, name: "Charcoal", appearance: .solid(RGBA(0.13, 0.13, 0.15), grain: 0.7)),
+            (0.26, 0.30, RGBA(0.26, 0.05, 0.12)),
+            (0.72, 0.30, RGBA(0.64, 0.16, 0.30)),
+            (0.50, 0.82, RGBA(0.80, 0.36, 0.46)))),
+        .init(id: 5, name: "Nebula", appearance: .mesh(
+            sharpness: 4, grain: 0,
+            (0.25, 0.28, RGBA(0.12, 0.08, 0.30)),
+            (0.72, 0.35, RGBA(0.42, 0.20, 0.64)),
+            (0.50, 0.82, RGBA(0.58, 0.36, 0.78)))),
+        .init(id: 6, name: "Moon", appearance: .mesh(
+            sharpness: 2.5, grain: 0.6,
+            (0.28, 0.30, RGBA(0.10, 0.11, 0.13)),
+            (0.72, 0.70, RGBA(0.36, 0.38, 0.42)))),
+        .init(id: 7, name: "Glass", appearance: SpaceAppearance(fill: .glass)),
     ]
 
     static func appearance(forLegacyIndex index: Int) -> SpaceAppearance {
@@ -699,13 +704,148 @@ nonisolated extension SpaceAppearance {
         (0.46, 0.84, RGBA(0.09, 0.06, 0.16)))
 }
 
-/// one per-site Boost: custom CSS (and optionally JS) for a host. The Mac keeps and carries them but never applies them
+/// one Boost: quick controls, custom CSS, hidden elements and optionally a script for a host and its subdomains.
+/// fields added later are optional, so files written before them still decode
 nonisolated struct Boost: Codable, Identifiable {
     var id = UUID()
     var host: String
     var css: String = ""
     var js: String = ""
     var isEnabled: Bool = true
+    /// nil: what the list shows, the host
+    var name: String?
+    /// nil: every profile
+    var profile: UUID?
+    /// the script also runs in incognito; style always does
+    var inPrivate: Bool?
+    /// CSS selectors of the elements Zap hid
+    var zaps: [String]?
+    /// the script runs in the page's own world, where it can call the site's code
+    var pageAccess: Bool?
+    var style: BoostStyle?
+}
+
+extension Boost {
+    /// the host of the one Boost that applies on every site: style, zaps and approved CSS, never a script
+    static let everySite = "*"
+
+    var title: String { name ?? (host == Self.everySite ? "Every Site" : host) }
+
+    func reaches(_ profile: UUID) -> Bool { (self.profile ?? profile) == profile }
+
+    /// the quick controls and zaps as CSS. a zap that could reach past its own rule is left out
+    var quickCSS: String {
+        let hidden = (zaps ?? []).filter(Self.isContained).map { "\($0) { display: none !important; }" }
+        return ([style?.css ?? ""] + hidden).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// a selector that ends where it starts: no braces, at-rules, comments or line breaks, and every
+    /// bracket, parenthesis and quote closed, so the rule after it still parses
+    static func isContained(_ selector: String) -> Bool {
+        guard !selector.isEmpty, selector.utf8.count <= 2048, !selector.contains("/*"),
+            !selector.unicodeScalars.contains(where: "{}@;\n\r\u{0C}".unicodeScalars.contains)
+        else { return false }
+        var open: [Character] = []
+        var quote: Character?
+        var escaped = false
+        for c in selector {
+            if escaped {
+                escaped = false
+            } else if c == "\\" {
+                escaped = true
+            } else if let q = quote {
+                if c == q { quote = nil }
+            } else if c == "\"" || c == "'" {
+                quote = c
+            } else if c == "(" || c == "[" {
+                open.append(c)
+            } else if c == ")" || c == "]" {
+                let opener: Character = c == ")" ? "(" : "["
+                guard open.popLast() == opener else { return false }
+            }
+        }
+        return open.isEmpty && quote == nil && !escaped
+    }
+
+    /// what a file, backup or sync may bring: code within sync's caps, at most 500 zaps, a short name
+    var bounded: Boost? {
+        guard css.utf8.count <= 64 << 10, js.utf8.count <= 64 << 10, (zaps?.count ?? 0) <= 500 else { return nil }
+        var boost = self
+        boost.name = name.map { String($0.prefix(100)) }
+        return boost
+    }
+}
+
+/// the quick controls, each nil until touched. `css` writes only clamped numbers, fixed keywords and a
+/// filtered font name, so a style from a backup or sync carries no CSS of its own
+nonisolated struct BoostStyle: Codable, Equatable {
+    /// the hue the whole page is tinted towards, degrees
+    var tint: Double?
+    /// 0...1, nil a half
+    var tintAmount: Double?
+    var dark: Bool?
+    var font: String?
+    /// multipliers, 1 unchanged
+    var contrast: Double?
+    var brightness: Double?
+    var saturation: Double?
+    /// 0...1
+    var grey: Double?
+    var sepia: Double?
+    /// multiple of the font size
+    var lineSpacing: Double?
+    /// em
+    var letterSpacing: Double?
+    /// reading width, ch
+    var width: Double?
+    /// "uppercase", "lowercase" or "capitalize"
+    var textCase: String?
+
+    private static let genericFonts: Set = ["serif", "sans-serif", "monospace", "cursive", "system-ui", "ui-serif", "ui-rounded"]
+    private static let cases: Set = ["uppercase", "lowercase", "capitalize"]
+    /// text, not icon fonts or code
+    private static let text =
+        #"*:not(i, code, pre, kbd, samp, code *, pre *, svg, svg *, [class*="icon" i], [class*="glyph" i], [class*="fa-"], [class*="material-symbols"])"#
+    private static let media = #"img, picture, video, canvas, iframe, embed, object, svg image, [style*="background-image"]"#
+
+    var css: String {
+        func number(_ value: Double, _ range: ClosedRange<Double>) -> String {
+            String(format: "%.2f", value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : range.lowerBound)
+        }
+        var rules: [String] = []
+        var filters = dark == true ? ["invert(1)", "hue-rotate(180deg)"] : []
+        var media = filters
+        if let tint {
+            // sepia's own hue is 38 degrees
+            let turn = (tint.isFinite ? tint : 0).truncatingRemainder(dividingBy: 360) - 38
+            filters += ["sepia(\(number(tintAmount ?? 0.5, 0...1)))", "hue-rotate(\(number(turn, -398...322))deg)"]
+            media.insert("hue-rotate(\(number(-turn, -322...398))deg)", at: 0)
+        }
+        if let brightness { filters.append("brightness(\(number(brightness, 0.5...1.5)))") }
+        if let contrast { filters.append("contrast(\(number(contrast, 0.5...1.5)))") }
+        if let saturation { filters.append("saturate(\(number(saturation, 0...2)))") }
+        if let grey { filters.append("grayscale(\(number(grey, 0...1)))") }
+        if let sepia { filters.append("sepia(\(number(sepia, 0...1)))") }
+        if !filters.isEmpty { rules.append("html { filter: \(filters.joined(separator: " ")) !important; }") }
+        if dark == true { rules.append("html { background-color: #fff; }") }
+        if !media.isEmpty {
+            rules.append("\(Self.media) { filter: \(media.joined(separator: " ")) !important; }")
+            rules.append(":is(\(Self.media)) :is(\(Self.media)) { filter: none !important; }")
+        }
+        var type: [String] = []
+        let family = String((font ?? "").filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }.prefix(64))
+        if !family.isEmpty {
+            type.append("font-family: \(Self.genericFonts.contains(family) ? family : "\"\(family)\"") !important;")
+        }
+        if let lineSpacing { type.append("line-height: \(number(lineSpacing, 1...3)) !important;") }
+        if let letterSpacing { type.append("letter-spacing: \(number(letterSpacing, -0.05...0.5))em !important;") }
+        if let textCase, Self.cases.contains(textCase) { type.append("text-transform: \(textCase) !important;") }
+        if !type.isEmpty { rules.append("\(Self.text) { \(type.joined(separator: " ")) }") }
+        if let width {
+            rules.append("body { max-width: \(number(width, 30...200))ch !important; margin-inline: auto !important; }")
+        }
+        return rules.joined(separator: "\n")
+    }
 }
 
 /// a complete, portable copy of an Artemis setup as one readable JSON document: profiles and their

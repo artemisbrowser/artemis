@@ -766,6 +766,25 @@ describe("signature grouping", () => {
     assert.match(body, /the rest is cut/);
   });
 
+  test("the crashed thread's frames lead, one per line", async () => {
+    const report = crashReport("100");
+    let frame = { binaryName: "Artemis", offsetIntoBinaryTextSegment: 7 };
+    for (let i = 0; i < 3; i++)
+      frame = { binaryName: "AppKit", offsetIntoBinaryTextSegment: i, subFrames: [frame] };
+    report.crashes[0].payload = {
+      callStackTree: {
+        callStacks: [
+          { threadAttributed: false, callStackRootFrames: [{ binaryName: "Other", offsetIntoBinaryTextSegment: 9 }] },
+          { threadAttributed: true, callStackRootFrames: [frame] },
+        ],
+      },
+    };
+    assert.equal((await post(report)).status, 201);
+    const { body } = gh.issues[0];
+    assert.match(body, /<summary>Crashed thread<\/summary>\n\n```\nAppKit \+2\nAppKit \+1\nAppKit \+0\nArtemis \+7\n```/);
+    assert.ok(body.indexOf("Crashed thread") < body.indexOf("Crash report"));
+  });
+
   test("at most twelve signatures are filed per report", async () => {
     const events = Array.from({ length: 20 }, (_, i) =>
       ev(i.toString(16).padStart(2, "0")),

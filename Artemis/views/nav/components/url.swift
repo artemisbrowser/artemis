@@ -13,12 +13,17 @@ struct UrlField: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(\.chromeInk) private var ink
     @Environment(ExtensionManager.self) private var extensions
-    @AppStorage(BrowserToolbar.shownKey) private var showsToolbar = false
+    @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
+    @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
+    private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
+    private var showsToolbar: Bool { showsToolbarSetting || tabsOnTop }
     @AppStorage(BrowserToolbar.fullURLKey) private var showsFullURL = false
     var inToolbar = false
 
     var body: some View {
-        let _ = Bench.tick("UrlField")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("UrlField")
+        #endif
         let locked = SpaceLock.shared.isLocked(tabManager.currentSpace)
         let tab = tabManager.unlockedContentTab
         HStack(spacing: 6) {
@@ -63,7 +68,9 @@ struct UrlField: View {
         .contentShape(Rectangle())
         .onTapGesture { tabManager.editAddress() }
         .contextMenu {
-            Button(showsToolbar ? "Hide Toolbar" : "Show Toolbar") { showsToolbar.toggle() }
+            if !tabsOnTop {
+                Button(showsToolbarSetting ? "Hide Toolbar" : "Show Toolbar") { showsToolbarSetting.toggle() }
+            }
             if inToolbar {
                 Button(showsFullURL ? "Hide Full URL" : "Show Full URL") { showsFullURL.toggle() }
             }
@@ -579,20 +586,36 @@ private struct SiteSettingsButton: View {
     /// the popup an extension opened itself (`chrome.action.openPopup`), anchored here
     @State private var programmaticPopup: WKWebExtension.Action?
     @State private var showProgrammaticPopup = false
+    @AppStorage(BoostInjection.enabledKey) private var boostsOn = true
+    @AppStorage(BoostInjection.indicatorKey) private var indicator = BoostInjection.Indicator.tint
+
+    private var boostMark: BoostInjection.Indicator? {
+        guard BoostInjection.isAvailable, boostsOn, let tab, let site = BoostStore.site(of: tab.url),
+            let boost = BoostStore.shared.covering(site), boost.isEnabled, boost.reaches(tab.loginProfile)
+        else { return nil }
+        return indicator
+    }
 
     var body: some View {
+        let mark = boostMark
+        if mark == .bolt {
+            Image(systemName: "bolt.fill")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 22, height: 22)
+                .accessibilityHidden(true)
+        }
         Button {
             isShowingPanel.toggle()
         } label: {
-            TwoKnobs()
-                .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
-                .frame(width: 16, height: 12)
-                .modifier(ChromeButtonFace(isHovering: isHovering, boxSize: 22, inUrlBar: true))
+            SiteSettingsGlyph(mark: mark, isHovering: isHovering)
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .tooltip("Site settings")
         .accessibilityLabel("Site settings")
+        .accessibilityValue(mark == nil ? "" : "Boost on")
+        .accessibilityIdentifier("site-settings" + (mark.map { "-boost-\($0.rawValue)" } ?? ""))
         .holdsSidebar(while: isShowingPanel)
         .popover(isPresented: $isShowingPanel, arrowEdge: .bottom) {
             // popovers don't always inherit @Observable environment on macOS;
@@ -621,8 +644,25 @@ private struct SiteSettingsButton: View {
     }
 }
 
+/// the site-settings button's face: the chrome's ink, or the accent under Tint
+struct SiteSettingsGlyph: View {
+    let mark: BoostInjection.Indicator?
+    var isHovering = false
+
+    var body: some View {
+        TwoKnobs()
+            .stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+            .frame(width: 16, height: 12)
+            .overlay(alignment: .topTrailing) {
+                if mark == .dot { Circle().fill(Color.accentColor).frame(width: 5, height: 5).offset(x: 3, y: -3) }
+            }
+            .modifier(
+                ChromeButtonFace(isHovering: isHovering, boxSize: 22, inUrlBar: true, tint: mark == .tint ? .accentColor : nil))
+    }
+}
+
 /// the site-settings glyph: two slider knobs, unboxed (SF only ships them in a square)
-private struct TwoKnobs: Shape {
+struct TwoKnobs: Shape {
     func path(in r: CGRect) -> Path {
         var p = Path()
         let d: CGFloat = 5.2
@@ -672,6 +712,11 @@ private struct SiteSettingsPanel: View {
             {
                 SiteBlockingRows(tab: tab, host: host)
                 ChromeDisguiseRow(tab: tab, host: host)
+                if BoostInjection.isAvailable, let manager = tab.manager, manager.kind != .scout,
+                    let site = BoostStore.site(of: url)
+                {
+                    BoostSiteRow(manager: manager, site: site) { dismiss() }
+                }
             }
         }
         .padding(12)
@@ -886,6 +931,33 @@ private struct SiteBlockingRows: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                 }
+            }
+        }
+    }
+}
+
+private struct BoostSiteRow: View {
+    let manager: TabManager
+    let site: String
+    let close: () -> Void
+    @State private var store = BoostStore.shared
+
+    var body: some View {
+        let boost = store.covering(site)
+        HStack {
+            Label("Boost", systemImage: "wand.and.stars")
+                .font(.system(size: 12))
+            Spacer()
+            Button(boost == nil ? "Create" : "Edit") {
+                manager.isBoostPanelVisible = true
+                close()
+            }
+            .controlSize(.small)
+            if let boost {
+                Toggle("Boost", isOn: Binding { boost.isEnabled } set: { on in store.edit(boost) { $0.isEnabled = on } })
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
             }
         }
     }

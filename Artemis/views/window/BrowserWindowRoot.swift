@@ -10,7 +10,9 @@ struct BrowserWindowRoot: View {
     @State private var box = ManagerBox()
 
     var body: some View {
-        let _ = Bench.markOnce("BrowserWindowRoot: first body")
+        #if ARTEMIS_LAB
+            let _ = Bench.markOnce("BrowserWindowRoot: first body")
+        #endif
         let manager = box.resolve()
         MainView()
             .environment(manager)

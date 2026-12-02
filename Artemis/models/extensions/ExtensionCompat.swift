@@ -43,7 +43,7 @@ nonisolated enum ExtensionCompat {
     /// to whether they exist (an empty file) or not (a failed fetch)
     private static let inertImportsKey = "artemis_inert_imports"
     /// bumped whenever the shim or the patch changes, so stored packages re-patch
-    static let shimVersion = 63
+    static let shimVersion = 65
 
     // MARK: - Entry point
 
@@ -586,6 +586,27 @@ nonisolated enum ExtensionCompat {
     /// fills the namespaces WebKit lacks and bridges them over sendNativeMessage
     static let compatJS = pageJS(reaching: nil)
 
+    /// a JS function: whether any glob of a list is the whole of a string. `*` is any run, U+0001 any one character.
+    /// it runs in the page's world: syntax over primitives and in-range indices only, since a method,
+    /// a global or an index past the end reads what the page can replace
+    static let anyGlob = #"""
+        (globs, text) => {
+          for (let g = 0; g < globs.length; g++) {
+            const glob = globs[g];
+            let i = 0, j = 0, star = -1, mark = 0;
+            while (j < text.length) {
+              if (i < glob.length && glob[i] === "*") { star = i++; mark = j; }
+              else if (i < glob.length && (glob[i] === text[j] || glob[i] === "\u0001")) { i++; j++; }
+              else if (star < 0) break;
+              else { i = star + 1; j = ++mark; }
+            }
+            while (i < glob.length && glob[i] === "*") i++;
+            if (i === glob.length && j === text.length) return true;
+          }
+          return false;
+        }
+        """#
+
     private static let shimSource: String = {
         guard let url = Bundle.main.url(forResource: "compat", withExtension: "js"),
             let source = try? String(contentsOf: url, encoding: .utf8)
@@ -623,6 +644,7 @@ nonisolated enum ExtensionCompat {
         let json = (try? JSONSerialization.data(withJSONObject: reachable, options: [.sortedKeys]))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return shimSource.replacingOccurrences(of: "/*@gaps*/{}", with: json)
+            .replacingOccurrences(of: "/*@glob*/null", with: anyGlob)
     }
 
     /// an MV3 manifest whose extension-page policy keeps scripts to the package, as Chrome requires

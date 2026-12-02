@@ -36,33 +36,22 @@ enum HomeEgg {
         return origins.contains("https://" + host) && isSecure && !isPrivate
     }
 
-    /// unlocks once the committed page's own certificate chain verifies for its host
-    static func pageDidCommit(_ webView: WKWebView, isSecure: Bool, isPrivate: Bool) {
-        guard !isUnlocked, unlocks(webView.url, isSecure: isSecure, isPrivate: isPrivate),
-            let host = webView.url?.host(percentEncoded: true),
-            let certificates = webView.serverTrust.flatMap(SecTrustCopyCertificateChain) as? [SecCertificate]
-        else { return }
-        let chain = certificates.map { SecCertificateCopyData($0) as Data }
-        Task {
-            if await verifies(chain, host: host) { unlock() }
-        }
+    /// `response` is the main-frame HTTP response behind the commit, so local or file HTML never unlocks
+    static func pageDidCommit(_ url: URL?, of tab: BrowserTab, response: URL?, isSecure: Bool, isPrivate: Bool) {
+        guard let response, response.host() == url?.host(), unlocks(url, isSecure: isSecure, isPrivate: isPrivate) else { return }
+        unlock(from: tab.manager)
     }
 
-    @concurrent nonisolated private static func verifies(_ chain: [Data], host: String) async -> Bool {
-        let certificates = chain.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
-        var trust: SecTrust?
-        guard certificates.count == chain.count,
-            SecTrustCreateWithCertificates(certificates as CFArray, SecPolicyCreateSSL(true, host as CFString), &trust) == errSecSuccess,
-            let trust
-        else { return false }
-        return SecTrustEvaluateWithError(trust, nil)
-    }
-
-    /// cosmetic and idempotent: the flag, and the attribute for pages loaded after it
-    static func unlock() {
+    /// cosmetic and idempotent: the flag, the attribute for pages loaded after it, and the card over the
+    /// browser window the visit was in, or the front one for a Scout page; never over an incognito window
+    static func unlock(from manager: TabManager? = nil) {
         guard !isUnlocked else { return }
         UserDefaults.standard.set(true, forKey: unlockedKey)
         let icon = script("artemisIcon", "unlocked")
         SharedWebContent.all.forEach { $0.addUserScript(icon) }
+        guard let manager, let window = manager.kind == .scout ? BrowserWindows.shared.browserScope : manager,
+            window.kind == .main
+        else { return }
+        window.card = .homeIcon
     }
 }

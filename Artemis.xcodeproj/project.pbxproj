@@ -12,6 +12,9 @@
 		B401BDA32FA8B84B00429B08 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = B401BDA22FA8B84B00429B08 /* AppIcon.icon */; };
 		D0C700210000000000000001 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = D0C700220000000000000001 /* Sparkle */; };
 		D0C700240000000000000001 /* ContentBlockerConverter in Frameworks */ = {isa = PBXBuildFile; productRef = D0C700250000000000000001 /* ContentBlockerConverter */; };
+		D0C700610000000000000001 /* ArtemisKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0C700420000000000000001 /* ArtemisKit.framework */; };
+		D0C700620000000000000001 /* ArtemisKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = D0C700420000000000000001 /* ArtemisKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		D0C700630000000000000001 /* ArtemisKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = D0C700420000000000000001 /* ArtemisKit.framework */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -28,6 +31,27 @@
 			proxyType = 1;
 			remoteGlobalIDString = D0C700070000000000000001;
 			remoteInfo = ArtemisDockTile;
+		};
+		D0C700650000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B4EF41DC2FA66F50000526C4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D0C700410000000000000001;
+			remoteInfo = ArtemisKit;
+		};
+		D0C700670000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B4EF41DC2FA66F50000526C4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D0C700510000000000000001;
+			remoteInfo = ArtemisDevTools;
+		};
+		D0C700690000000000000001 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = B4EF41DC2FA66F50000526C4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D0C700410000000000000001;
+			remoteInfo = ArtemisKit;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -54,6 +78,17 @@
 			name = "Embed PlugIns";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D0C700640000000000000001 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				D0C700620000000000000001 /* ArtemisKit.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
@@ -61,6 +96,8 @@
 		B401BDA22FA8B84B00429B08 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		B4EF41E42FA66F50000526C4 /* Artemis.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Artemis.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		D0C700020000000000000001 /* ArtemisDockTile.docktileplugin */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ArtemisDockTile.docktileplugin; sourceTree = BUILT_PRODUCTS_DIR; };
+		D0C700420000000000000001 /* ArtemisKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = ArtemisKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		D0C700520000000000000001 /* ArtemisDevTools.bundle */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ArtemisDevTools.bundle; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -92,6 +129,16 @@
 			path = ArtemisDockTile;
 			sourceTree = "<group>";
 		};
+		D0C700430000000000000001 /* ArtemisKit */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ArtemisKit;
+			sourceTree = "<group>";
+		};
+		D0C700530000000000000001 /* ArtemisDevTools */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ArtemisDevTools;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -101,6 +148,22 @@
 			files = (
 				D0C700210000000000000001 /* Sparkle in Frameworks */,
 				D0C700240000000000000001 /* ContentBlockerConverter in Frameworks */,
+				D0C700610000000000000001 /* ArtemisKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0C700450000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0C700550000000000000001 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D0C700630000000000000001 /* ArtemisKit.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -113,6 +176,8 @@
 				B4EF41E62FA66F50000526C4 /* Artemis */,
 				B4EF41E52FA66F50000526C4 /* Products */,
 				D0C700030000000000000001 /* ArtemisDockTile */,
+				D0C700430000000000000001 /* ArtemisKit */,
+				D0C700530000000000000001 /* ArtemisDevTools */,
 				D0C700330000000000000001 /* ArtemisAppShim */,
 				B401BDA22FA8B84B00429B08 /* AppIcon.icon */,
 			);
@@ -123,6 +188,8 @@
 			children = (
 				B4EF41E42FA66F50000526C4 /* Artemis.app */,
 				D0C700020000000000000001 /* ArtemisDockTile.docktileplugin */,
+				D0C700420000000000000001 /* ArtemisKit.framework */,
+				D0C700520000000000000001 /* ArtemisDevTools.bundle */,
 				D0C700320000000000000001 /* ArtemisAppShim */,
 			);
 			name = Products;
@@ -140,12 +207,15 @@
 				B4EF41E22FA66F50000526C4 /* Resources */,
 				D0C700080000000000000001 /* Embed PlugIns */,
 				D0C700380000000000000001 /* Embed Helpers */,
+				D0C700640000000000000001 /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
 			dependencies = (
 				D0C7000A0000000000000001 /* PBXTargetDependency */,
 				D0C7003A0000000000000001 /* PBXTargetDependency */,
+				D0C700660000000000000001 /* PBXTargetDependency */,
+				D0C700680000000000000001 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				B4EF41E62FA66F50000526C4 /* Artemis */,
@@ -195,6 +265,45 @@
 			productReference = D0C700320000000000000001 /* ArtemisAppShim */;
 			productType = "com.apple.product-type.tool";
 		};
+		D0C700410000000000000001 /* ArtemisKit */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D0C700460000000000000001 /* Build configuration list for PBXNativeTarget "ArtemisKit" */;
+			buildPhases = (
+				D0C700440000000000000001 /* Sources */,
+				D0C700450000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				D0C700430000000000000001 /* ArtemisKit */,
+			);
+			name = ArtemisKit;
+			productName = ArtemisKit;
+			productReference = D0C700420000000000000001 /* ArtemisKit.framework */;
+			productType = "com.apple.product-type.framework";
+		};
+		D0C700510000000000000001 /* ArtemisDevTools */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D0C700560000000000000001 /* Build configuration list for PBXNativeTarget "ArtemisDevTools" */;
+			buildPhases = (
+				D0C700540000000000000001 /* Sources */,
+				D0C700550000000000000001 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D0C7006A0000000000000001 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				D0C700530000000000000001 /* ArtemisDevTools */,
+			);
+			name = ArtemisDevTools;
+			productName = ArtemisDevTools;
+			productReference = D0C700520000000000000001 /* ArtemisDevTools.bundle */;
+			productType = "com.apple.product-type.bundle";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -212,6 +321,12 @@
 						CreatedOnToolsVersion = 26.4.1;
 					};
 					D0C700370000000000000001 = {
+						CreatedOnToolsVersion = 26.4.1;
+					};
+					D0C700410000000000000001 = {
+						CreatedOnToolsVersion = 26.4.1;
+					};
+					D0C700510000000000000001 = {
 						CreatedOnToolsVersion = 26.4.1;
 					};
 				};
@@ -236,6 +351,8 @@
 			targets = (
 				B4EF41E32FA66F50000526C4 /* Artemis */,
 				D0C700070000000000000001 /* ArtemisDockTile */,
+				D0C700410000000000000001 /* ArtemisKit */,
+				D0C700510000000000000001 /* ArtemisDevTools */,
 				D0C700370000000000000001 /* ArtemisAppShim */,
 			);
 		};
@@ -274,6 +391,20 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D0C700440000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		D0C700540000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -286,6 +417,21 @@
 			isa = PBXTargetDependency;
 			target = D0C700070000000000000001 /* ArtemisDockTile */;
 			targetProxy = D0C700090000000000000001 /* PBXContainerItemProxy */;
+		};
+		D0C700660000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D0C700410000000000000001 /* ArtemisKit */;
+			targetProxy = D0C700650000000000000001 /* PBXContainerItemProxy */;
+		};
+		D0C700680000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D0C700510000000000000001 /* ArtemisDevTools */;
+			targetProxy = D0C700670000000000000001 /* PBXContainerItemProxy */;
+		};
+		D0C7006A0000000000000001 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D0C700410000000000000001 /* ArtemisKit */;
+			targetProxy = D0C700690000000000000001 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -378,7 +524,7 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = macosx;
-				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG ARTEMIS_LAB $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
 			name = Debug;
@@ -420,6 +566,7 @@
 				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
 				COPY_PHASE_STRIP = NO;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEPLOYMENT_POSTPROCESSING = YES;
 				ENABLE_NS_ASSERTIONS = NO;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = YES;
@@ -436,6 +583,7 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				SDKROOT = macosx;
+				STRIP_INSTALLED_PRODUCT = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 			};
 			name = Release;
@@ -550,6 +698,90 @@
 			};
 			name = Release;
 		};
+		D0C700470000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ARTEMIS_BUNDLE_ID).ArtemisKit";
+			};
+			name = Debug;
+		};
+		D0C700480000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				BUILD_LIBRARY_FOR_DISTRIBUTION = YES;
+				DEFINES_MODULE = YES;
+				DYLIB_COMPATIBILITY_VERSION = 1;
+				DYLIB_CURRENT_VERSION = 1;
+				DYLIB_INSTALL_NAME_BASE = "@rpath";
+				INSTALL_PATH = "$(LOCAL_LIBRARY_DIR)/Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ARTEMIS_BUNDLE_ID).ArtemisKit";
+			};
+			name = Release;
+		};
+		D0C700570000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ARTEMIS_BUNDLE_ID).addon.devtools";
+				WRAPPER_EXTENSION = bundle;
+			};
+			name = Debug;
+		};
+		D0C700580000000000000001 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.0;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
+				PRODUCT_BUNDLE_IDENTIFIER = "$(ARTEMIS_BUNDLE_ID).addon.devtools";
+				WRAPPER_EXTENSION = bundle;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -585,6 +817,24 @@
 			buildConfigurations = (
 				D0C7000B0000000000000001 /* Debug */,
 				D0C7000C0000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D0C700460000000000000001 /* Build configuration list for PBXNativeTarget "ArtemisKit" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D0C700470000000000000001 /* Debug */,
+				D0C700480000000000000001 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		D0C700560000000000000001 /* Build configuration list for PBXNativeTarget "ArtemisDevTools" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D0C700570000000000000001 /* Debug */,
+				D0C700580000000000000001 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

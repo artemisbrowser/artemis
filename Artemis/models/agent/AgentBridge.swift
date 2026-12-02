@@ -141,7 +141,17 @@ final class AgentBridge {
     @ObservationIgnored private var isPrompting = false
     @ObservationIgnored private var tabTails: [BrowserTab.ID: Task<Void, Never>] = [:]
 
-    private init() {}
+    private init() {
+        Addons.shared.onChange(.agent) { [self] in
+            guard !isAdded else { return start() }
+            for manager in BrowserWindows.shared.mainManagers { manager.endAgent() }
+            denied = []
+            for session in all { session.close() }
+            stop()
+        }
+    }
+
+    private var isAdded: Bool { Addons.shared.installed.contains(.agent) }
 
     /// `launcher` with each standalone version number a `*`: an update of one install keeps its
     /// approval, while any other folder or file name is still a different launcher
@@ -175,7 +185,7 @@ final class AgentBridge {
     }
 
     func start() {
-        guard isEnabled || !tasks.isEmpty, listener == nil else { return }
+        guard isAdded, isEnabled || !tasks.isEmpty, listener == nil else { return }
         let fd: Int32
         do {
             fd = try AgentSocket.listen()
@@ -192,7 +202,7 @@ final class AgentBridge {
     }
 
     private func stop() {
-        guard !isEnabled, tasks.isEmpty, let listener else { return }
+        guard !isAdded || !isEnabled, tasks.isEmpty, let listener else { return }
         unlink(AgentSocket.path)
         listener.cancel()
         self.listener = nil

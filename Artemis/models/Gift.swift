@@ -4,6 +4,15 @@
 import AppKit
 import CoreImage.CIFilterBuiltins
 
+/// a glass card over a browser window, modal, closed by Esc or its scrim
+enum WindowCard: Equatable {
+    case gift
+    /// the Home icon, the first time a visit unlocks it
+    case homeIcon
+    /// a missing add-on's shortcut or ⌘T action was used
+    case addon(Addons.ID)
+}
+
 /// "Gift Artemis to a Friend": one line and the site's invite page, whose link preview is the ticket.
 enum Gift {
     static let title = "Gift Artemis to a Friend"
@@ -21,7 +30,7 @@ enum Gift {
     /// the card over `manager`'s window, which comes to the front
     static func open(in manager: TabManager) {
         BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
-        manager.isGiftVisible = true
+        manager.card = .gift
     }
 
     static func copy() {
