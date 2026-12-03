@@ -5,6 +5,16 @@
     <!-- items -->
     <item>
       <title>Artemis 1.2.0</title>
+      <pubDate>Thu, 03 Dec 2026 08:36:14 +0000</pubDate>
+      <sparkle:version>1020001.26120308</sparkle:version>
+      <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<style>:root{color-scheme:light dark}body{font:13px -apple-system,system-ui;line-height:1.45;margin:4px 2px}p{margin:0 0 9px}ul{margin:0 0 9px;padding-left:18px}li{margin:0 0 4px}h2{font-size:15px;margin:14px 0 6px}h3{font-size:13px;margin:10px 0 4px}</style><p>New since <a href="https://github.com/artemisbrowser/artemis/releases/tag/v1.2.0-nightly.26120218">Artemis 1.2.0-nightly.26120218</a>.</p><p>Sync between your Macs is here, and Web apps now updates on its own.</p><h2>New</h2><ul><li>Sync between your Macs: spaces, tabs, history and passwords, encrypted before they leave your Mac. Pair them with a one-time code in Settings › Sync</li><li>Web apps downloads when you add it and updates on its own, without waiting for a new Artemis</li></ul><h2>Fixed</h2><ul><li>A page no longer comes up blank when you open a new window after closing the last one</li><li>The load bar no longer stays stuck after a page has finished loading</li><li>uBlock Origin Lite keeps all its rules when it's turned off and back on straight away</li></ul>]]></description>
+      <sparkle:channel>nightly</sparkle:channel>
+      <enclosure url="https://github.com/artemisbrowser/artemis/releases/download/v1.2.0-nightly.26120308/Artemis-1.2.0-nightly.26120308.dmg" type="application/octet-stream" sparkle:edSignature="JYrj7fl9QvdOWFz3k+KFGZwUkMmXx0AHSmMLyevxpFGpNBxTGfllYYaKkuxASGQZx5AU85ekIJbaYqlbWtYGAA==" length="14739184" />
+    </item>
+    <item>
+      <title>Artemis 1.2.0</title>
       <pubDate>Wed, 02 Dec 2026 18:38:42 +0000</pubDate>
       <sparkle:version>1020001.26120218</sparkle:version>
       <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
