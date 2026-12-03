@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
+import ArtemisKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 /// a site installed as an app: a window of its own over the jar of the space it came from
 struct WebApp: Codable, Identifiable, Equatable {
@@ -96,12 +96,8 @@ final class WebApps {
     private(set) var apps: [WebApp]
 
     private let fileURL = AppStorageLocation.file("apps.json")
-    /// the launcher's Info.plist key naming its app
-    private static let idKey = "ArtemisAppID"
-    /// raised when the launcher's protocol changes, so older launchers are rewritten at launch
-    private static let shimVersion = 1
-    private static let host = Bundle.main.bundleIdentifier ?? "dev.findles.Artemis"
-    private static let shimBinary = Bundle.main.bundleURL.appending(path: "Contents/Helpers/ArtemisAppShim")
+    /// the add-on's plug-in, while it is loaded
+    private var launchers: WebAppLaunchers? { AddonPlugins.shared.service(.webApps) }
 
     /// a test run's launchers stay in its own data folder, out of Spotlight and Launchpad
     private static let launchers: URL =
@@ -180,7 +176,7 @@ final class WebApps {
         var recolours = false
         if case .glyph = app.icon { recolours = app.look != old.look || app.appearance != old.appearance }
         if app.name != old.name || app.icon != old.icon || recolours { refreshLauncher(from: old, to: app) }
-        if app.badges != old.badges, !app.badges { post("badge", for: app, ["badge": ""]) }
+        if app.badges != old.badges, !app.badges { launchers?.badge(app.id, nil) }
         guard let window = window(of: app) else { return }
         window.level = app.floats ? .floating : .normal
         window.title = app.name
@@ -211,20 +207,21 @@ final class WebApps {
     }
 
     private func rewriteLauncher(from old: WebApp, to app: WebApp) {
-        let running = shimIsRunning(old)
-        let previous = Self.existingIcon(of: launcher(of: old))
+        guard let launchers else { return }
+        let running = launchers.isRunning(app.id)
+        let previous = launchers.icon(of: launcher(of: old))
         guard app.name != old.name else {
             writeLauncher(for: app, fallback: previous)
-            return post("icon", for: app)
+            return launchers.iconChanged(app.id)
         }
-        quitShim(old)
+        launchers.quit(app.id)
         try? FileManager.default.removeItem(at: launcher(of: old))
         writeLauncher(for: app, fallback: previous)
         guard running else { return }
         // Launch Services hands an open to a launcher still quitting rather than starting the renamed one
         Task {
-            for _ in 0..<50 where shimIsRunning(app) { try? await Task.sleep(for: .milliseconds(40)) }
-            if window(of: app) != nil { launchShim(app) }
+            for _ in 0..<50 where launchers.isRunning(app.id) { try? await Task.sleep(for: .milliseconds(40)) }
+            if window(of: app) != nil { launchers.launch(launcher(of: app)) }
         }
     }
 
@@ -255,7 +252,7 @@ final class WebApps {
         let app = self.app(app.id) ?? app
         apps.removeAll { $0.id == app.id }
         save()
-        quitShim(app)
+        launchers?.quit(app.id)
         try? FileManager.default.removeItem(at: launcher(of: app))
         try? FileManager.default.removeItem(at: Self.pickedImage(of: app))
         window(of: app)?.performClose(nil)
@@ -271,20 +268,22 @@ final class WebApps {
         } else {
             ScoutWindow.open(app)
             window(of: app)?.level = app.floats ? .floating : .normal
-            if !shimIsRunning(app) { launchShim(app) }
+            if let launchers, !launchers.isRunning(app.id) { launchers.launch(launcher(of: app)) }
         }
     }
 
-    /// opens the app `url` launches; false when it is no installed app's launcher
+    /// opens the app `url` launches, once the add-on is ready; false when it is no installed app's launcher
     func open(launcher url: URL) -> Bool {
-        guard url.pathExtension == "app",
-            let id = (NSDictionary(contentsOf: url.appending(path: "Contents/Info.plist"))?[Self.idKey] as? String)
-                .flatMap(UUID.init),
+        let info = NSDictionary(contentsOf: url.appending(path: "Contents/Info.plist"))
+        guard url.pathExtension == "app", let id = (info?["ArtemisAppID"] as? String).flatMap(UUID.init),
             let app = apps.first(where: { $0.id == id })
         else { return false }
-        if Addons.shared.installed.contains(.webApps) {
-            open(app)
-        } else if let manager = BrowserWindows.shared.mainManagers.first {
+        Task {
+            if await Addons.shared.ready(.webApps) { return open(app) }
+            for running in NSRunningApplication.runningApplications(withBundleIdentifier: info?["CFBundleIdentifier"] as? String ?? "") {
+                running.forceTerminate()
+            }
+            guard let manager = BrowserWindows.shared.mainManagers.first else { return }
             manager.card = .addon(.webApps)
             BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
         }
@@ -300,36 +299,37 @@ final class WebApps {
 
     // MARK: - Launcher
 
-    /// once at launch: listens for launchers quitting, and rewrites any an older Artemis wrote
+    /// once at launch
     func start() {
         Addons.shared.onChange(.webApps) {
-            guard !Addons.shared.installed.contains(.webApps) else { return }
-            for app in self.apps { self.window(of: app)?.performClose(nil) }
-        }
-        DistributedNotificationCenter.default().addObserver(
-            forName: Self.event("quit"), object: nil, queue: .main
-        ) { note in
-            let id = (note.object as? String).flatMap(UUID.init)
-            MainActor.assumeIsolated {
-                if let app = self.app(id) { self.window(of: app)?.performClose(nil) }
+            guard Addons.shared.installed.contains(.webApps) else {
+                for app in self.apps { self.window(of: app)?.performClose(nil) }
+                return
             }
+            self.attach()
         }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 if self.saveTask != nil { self.save() }
             }
         }
-        for app in apps {
-            let info = NSDictionary(contentsOf: launcher(of: app).appending(path: "Contents/Info.plist"))
-            if (info?["ArtemisShim"] as? Int ?? 0) < Self.shimVersion, FileManager.default.fileExists(atPath: Self.shimBinary.path) {
-                writeLauncher(for: app, fallback: Self.existingIcon(of: launcher(of: app)))
-            }
+        if Addons.shared.installed.contains(.webApps) { attach() }
+    }
+
+    /// the plug-in just loaded: it hears launchers quit, and rewrites any an older build wrote
+    private func attach() {
+        guard let launchers else { return }
+        launchers.quitFromDock = { id in
+            if let app = self.app(id) { self.window(of: app)?.performClose(nil) }
+        }
+        for app in apps where !launchers.isCurrent(launcher(of: app)) {
+            writeLauncher(for: app, fallback: launchers.icon(of: launcher(of: app)))
         }
     }
 
     /// the app's window closed: its launcher quits and gives up the Dock tile
     func windowClosed(_ id: UUID) {
-        if let app = app(id) { quitShim(app) }
+        launchers?.quit(id)
     }
 
     /// the page's title changed: the Dock tile shows the count it carries
@@ -338,84 +338,15 @@ final class WebApps {
         let badge = WebApp.badge(in: title) ?? ""
         guard lastBadge[app.id] != badge else { return }
         lastBadge[app.id] = badge
-        post("badge", for: app, ["badge": badge])
+        launchers?.badge(app.id, badge)
     }
 
     @ObservationIgnored private var lastBadge: [UUID: String] = [:]
 
-    func shimID(_ app: WebApp) -> String { "\(Self.host).app.\(app.id.uuidString)" }
-
-    func shimIsRunning(_ app: WebApp) -> Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: shimID(app)).isEmpty
-    }
-
-    /// a launcher has nothing to save, and a signal needs no Apple Events consent
-    private func quitShim(_ app: WebApp) {
-        NSRunningApplication.runningApplications(withBundleIdentifier: shimID(app)).forEach { $0.forceTerminate() }
-    }
-
-    private func launchShim(_ app: WebApp) {
-        let bundle = launcher(of: app)
-        guard (NSDictionary(contentsOf: bundle.appending(path: "Contents/Info.plist"))?["ArtemisShim"]) != nil else { return }
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.addsToRecentItems = false
-        NSWorkspace.shared.openApplication(at: bundle, configuration: configuration)
-    }
-
-    /// must match the names ArtemisAppShim listens for
-    private static func event(_ name: String) -> Notification.Name { Notification.Name("\(host).webapp.\(name)") }
-
-    private func post(_ name: String, for app: WebApp, _ info: [String: String]? = nil) {
-        DistributedNotificationCenter.default().postNotificationName(
-            Self.event(name), object: app.id.uuidString, userInfo: info, deliverImmediately: true)
-    }
-
-    /// a small native app that holds the Dock tile and hands itself to this Artemis; a script
-    /// bundle doing only the handing over when the helper is missing
+    /// the icon drawn here; the plug-in writes the bundle around it
     private func writeLauncher(for app: WebApp, favicon: NSImage? = nil, fallback: NSImage? = nil) {
-        let bundle = launcher(of: app)
-        let contents = bundle.appending(path: "Contents")
-        let fm = FileManager.default
-        guard (try? fm.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)) != nil,
-            (try? fm.createDirectory(at: contents.appending(path: "Resources"), withIntermediateDirectories: true)) != nil
-        else { return }
-        let native = fm.fileExists(atPath: Self.shimBinary.path)
-        let executable = contents.appending(path: "MacOS/launch")
-        // rewritten in place: a running launcher's open of its own bundle must never find it missing
-        try? fm.removeItem(at: executable)
-        var info: [String: Any] = [
-            "CFBundleExecutable": "launch",
-            "CFBundleIdentifier": shimID(app),
-            "CFBundleName": app.name,
-            "CFBundleIconFile": "AppIcon",
-            "CFBundlePackageType": "APPL",
-            "NSHighResolutionCapable": true,
-            Self.idKey: app.id.uuidString,
-            "ArtemisHost": Self.host,
-        ]
-        if native {
-            info["ArtemisShim"] = Self.shimVersion
-            try? fm.copyItem(at: Self.shimBinary, to: executable)
-        } else {
-            info["LSUIElement"] = true
-            try? "#!/bin/sh\nexec /usr/bin/open -b '\(Self.host)' \"${0%/Contents/MacOS/*}\"\n"
-                .write(to: executable, atomically: true, encoding: .utf8)
-            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
-        }
-        (info as NSDictionary).write(to: contents.appending(path: "Info.plist"), atomically: true)
         let icon = dockIcon(of: app, favicon: favicon) ?? fallback ?? glyphPlate(String(app.name.prefix(1)).uppercased(), of: app)
-        try? icon.png()?.write(to: contents.appending(path: "Resources/icon.png"))
-        Self.writeICNS(icon, to: contents.appending(path: "Resources/AppIcon.icns"))
-        if native {
-            let sign = Process()
-            sign.executableURL = URL(filePath: "/usr/bin/codesign")
-            sign.arguments = ["--force", "--sign", "-", bundle.path]
-            sign.standardError = FileHandle.nullDevice
-            try? sign.run()
-            sign.waitUntilExit()
-        }
-        NSWorkspace.shared.noteFileSystemChanged(bundle.path)
+        launchers?.write(launcher(of: app), id: app.id, name: app.name, icon: icon)
     }
 
     // MARK: - Icon
@@ -459,15 +390,6 @@ final class WebApps {
         }
     }
 
-    /// the icon a launcher already wears: its own PNG, else the Finder icon an older Artemis set
-    private static func existingIcon(of bundle: URL) -> NSImage? {
-        if let png = NSImage(contentsOf: bundle.appending(path: "Contents/Resources/icon.png")) { return png }
-        guard FileManager.default.fileExists(atPath: bundle.appending(path: "Icon\r").path) else { return nil }
-        let icon = NSWorkspace.shared.icon(forFile: bundle.path)
-        icon.size = NSSize(width: 1024, height: 1024)
-        return icon
-    }
-
     /// a glyph sits on the window's colour, or the space's accent under glass
     private func plateColour(of app: WebApp) -> Color {
         switch app.look {
@@ -491,18 +413,6 @@ final class WebApps {
             return true
         }
     }
-
-    /// each icns slot wants a rep drawn at its own size
-    private static func writeICNS(_ icon: NSImage, to url: URL) {
-        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.icns.identifier as CFString, 4, nil)
-        else { return }
-        for (pixels, dpi) in [(256, 72), (512, 72), (512, 144), (1024, 144)] {
-            guard let image = icon.rendered(pixels: pixels) else { continue }
-            CGImageDestinationAddImage(
-                destination, image, [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary)
-        }
-        CGImageDestinationFinalize(destination)
-    }
 }
 
 extension NSImage {
@@ -516,10 +426,6 @@ extension NSImage {
         draw(in: NSRect(x: 0, y: 0, width: pixels, height: pixels))
         NSGraphicsContext.restoreGraphicsState()
         return rep.cgImage
-    }
-
-    fileprivate func png() -> Data? {
-        rendered(pixels: 1024).map { NSBitmapImageRep(cgImage: $0) }?.representation(using: .png, properties: [:])
     }
 }
 

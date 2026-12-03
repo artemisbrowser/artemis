@@ -192,7 +192,7 @@ final class Addons {
         case agent
 
         /// its code ships in the app, so adding it downloads nothing
-        var isBuiltIn: Bool { [.webApps, .intelligence, .agent].contains(self) }
+        var isBuiltIn: Bool { [.intelligence, .agent].contains(self) }
 
         /// those this build lists
         static var offered: [ID] { allCases.filter { ($0 != .boosts || BoostInjection.offered) && !Addons.withdrawn($0) } }
@@ -548,6 +548,13 @@ final class Addons {
         installed.remove(id)
         forgive(id)
         changed(id)
+    }
+
+    /// true once `id` is installed, after any install or update of an added one on its way has ended
+    func ready(_ id: ID) async -> Bool {
+        if Self.added.contains(id), !installed.contains(id) { await fetch(id) }
+        while installing.contains(id) { try? await Task.sleep(for: .milliseconds(100)) }
+        return installed.contains(id)
     }
 
     /// drops `id`'s failure once it has been seen

@@ -389,6 +389,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             .appendingPathComponent(ext.id, isDirectory: true)
     }
 
+    /// a context unloaded mid rule update has the write land after its next load, which then drops rules
+    @MainActor
+    private func unloadWhenWritten(_ ext: InstalledExtension, in profile: UUID) {
+        guard let context = ext.contexts[profile], context.isLoaded, ExtensionAPIBridge.shared.writesRules(context)
+        else { return unload(ext, in: profile) }
+        Task {
+            await ExtensionAPIBridge.shared.rulesWritten(context)
+            if !ext.profiles.contains(profile) { unload(ext, in: profile) }
+        }
+    }
+
     @MainActor
     private func unload(_ ext: InstalledExtension, in profile: UUID) {
         guard let context = ext.contexts[profile], context.isLoaded,
@@ -451,8 +462,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             ext.profiles.insert(profile)
             load(ext, in: profile)
         } else {
-            unload(ext, in: profile)
             ext.profiles.remove(profile)
+            unloadWhenWritten(ext, in: profile)
         }
         persist()
     }
@@ -462,8 +473,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     func setEnabled(_ ext: InstalledExtension, _ enabled: Bool) {
         let profiles = enabled ? allProfiles : []
         guard ext.profiles != profiles else { return }
-        for profile in ext.profiles.subtracting(profiles) { unload(ext, in: profile) }
+        let off = ext.profiles.subtracting(profiles)
         ext.profiles = profiles
+        for profile in off { unloadWhenWritten(ext, in: profile) }
         for profile in profiles { load(ext, in: profile) }
         persist()
     }

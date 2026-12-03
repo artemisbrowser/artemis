@@ -1169,7 +1169,7 @@ enum SelfTest {
         // no group may raise a real Touch ID or password sheet; groups that count checks swap in their own
         OwnerUnlock.check = { _ in true }
         // the AI and web-app records need their add-ons; group "without-<id>" runs the others with that one removed
-        for id in Addons.ID.allCases where id.isBuiltIn {
+        for id in [Addons.ID.webApps, .intelligence, .agent] {
             guard groups.contains("without-\(id.rawValue)") else {
                 await Addons.shared.install(id)
                 continue
@@ -6691,7 +6691,7 @@ enum SelfTest {
         record("apps: the launcher opens the app's window", apps.window(of: app) != nil, launcher.path)
         if apps.window(of: app) == nil { apps.open(app) }
         await settle { apps.window(of: app).flatMap(BrowserWindows.shared.manager(for:))?.selectedTab != nil }
-        func shim() -> NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: apps.shimID(app)).first }
+        func shim() -> NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: "\(Bundle.main.bundleIdentifier ?? "").app.\(app.id.uuidString)").first }
         await settle(.seconds(5)) { shim() != nil }
         record(
             "apps: while its window is open the launcher runs as an app of its own, with a Dock tile and a ⌘-Tab entry",
@@ -17104,6 +17104,21 @@ enum SelfTest {
             !tab.isHibernated && (tab.url ?? tab.lastAttemptedURL) != nil,
             "was \(before?.absoluteString ?? "nil")")
 
+        // the last window closing leaves its manager as the seed with its pages asleep; the next window takes it
+        let shownBefore = manager.selectedTabID
+        let shown = manager.newTab(url: nil, select: true)
+        await load(shown, html: "<title>Shown</title>")
+        shown.hibernate()
+        let slept = shown.isHibernated
+        BrowserWindows.shared.seed = manager
+        let reopened = BrowserWindows.shared.nextManager(startingOn: nil)
+        record(
+            "hibernation: a window opened after the last one closed wakes the page it shows",
+            slept && reopened === manager && !shown.isHibernated && shown.pendingURL == nil,
+            "slept=\(slept) same=\(reopened === manager) asleep=\(shown.isHibernated)")
+        manager.close(shown)
+        manager.selectedTabID = shownBefore
+
         // the idle clocks run from when a tab was left, not from when it was chosen
         let previous = manager.selectedTabID
         let read = manager.newTab(url: nil, select: true)
@@ -23227,8 +23242,8 @@ enum SelfTest {
             }) { try? await Task.sleep(for: .milliseconds(100)) }
             await quiet()
             // answers `js` run in uBlock's dashboard
-            let ask = { (js: String) async -> String in
-                guard let tabs = manager.tabManager, let context = blocker.contexts[Profile.defaultID] else { return "no dashboard" }
+            let ask = { (ext: InstalledExtension, js: String) async -> String in
+                guard let tabs = manager.tabManager, let context = ext.contexts[Profile.defaultID] else { return "no dashboard" }
                 let page = tabs.newTab(url: context.baseURL.appendingPathComponent("dashboard.html"),
                     configuration: context.pageConfiguration)
                 defer { tabs.close(page) }
@@ -23237,14 +23252,17 @@ enum SelfTest {
                 }
                 return (try? await page.webView.callAsyncJavaScript(js, contentWorld: .page)) as? String ?? "no reply"
             }
-            let state = { await ask("""
+            let state = { (ext: InstalledExtension) in await ask(ext, """
                 const dnr = chrome.declarativeNetRequest;
                 return JSON.stringify([(await dnr.getEnabledRulesets()).join(","), (await chrome.permissions.getAll()).origins.join(","),
                     (await dnr.getSessionRules()).length, (await dnr.getDynamicRules()).length]);
                 """) }
-            let installed = held(blocker).count, before = await state()
+            // the session rules reach WebKit's store seconds after the writes go quiet; a relaunch before then drops them
+            for _ in 0..<300 where held(blocker).isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            await quiet()
+            let installed = held(blocker).count, before = await state(blocker)
             let first = await relaunch(blocker)
-            let after = await state()
+            let after = await state(blocker)
             let second = await relaunch(blocker)
             let settled = held(blocker).count
             let detail = "\(installed) held at install, \(settled) after; \(before) then \(after); relaunches "
@@ -23255,7 +23273,7 @@ enum SelfTest {
                 second.compiles == 0 && second.megabytes < 20 && settled > 0
                     && !refused(blocker), detail + (refused(blocker) ? ", an update refused" : ""))
             // a site set to no filtering adds a second session rule, set apart from the strict-block ones
-            let modes = await ask("""
+            let modes = await ask(blocker, """
                 return JSON.stringify(await chrome.runtime.sendMessage({ what: "setFilteringModeDetails",
                     modes: { none: ["example.com"], basic: [], optimal: ["all-urls"], complete: [] } }));
                 """)
@@ -23266,6 +23284,33 @@ enum SelfTest {
                 set == settled + 1 && run.compiles == 0 && held(blocker).count == set,
                 "\(modes); \(set) held, \(held(blocker).count) after; \(run.compiles) compiles \(run.megabytes) MB")
             manager.remove(blocker)
+
+            // turned off just after a fresh install's first rule sync, mid-write, and on again once it has stopped
+            let syncs = { ExtensionProxyBridge.shared.consoleLog.filter { $0.contains("rules whose regexFilter would match") }.count }
+            for delay in [500, 1500] {
+                let synced = syncs()
+                UserDefaults.standard.removeObject(forKey: key)
+                await manager.preinstallBlocker()
+                guard let fresh = manager.installed.first(where: { $0.id == ExtensionManager.blockerID }),
+                    let context = fresh.contexts[Profile.defaultID]
+                else { record("diskwrites: uBlock Origin Lite installs again", false); break }
+                for _ in 0..<600 where syncs() == synced { try? await Task.sleep(for: .milliseconds(100)) }
+                try? await Task.sleep(for: .milliseconds(delay))
+                let early = held(fresh).count
+                manager.setEnabled(fresh, false, in: Profile.defaultID)
+                await settle(.seconds(40)) { !context.isLoaded }
+                let stopped = !context.isLoaded
+                manager.setEnabled(fresh, true, in: Profile.defaultID)
+                for _ in 0..<600 where held(fresh).count < installed { try? await Task.sleep(for: .milliseconds(100)) }
+                await quiet()
+                try? await Task.sleep(for: .seconds(25))
+                let kept = await state(fresh), stored = held(fresh).count
+                record("diskwrites: uBlock Origin Lite turned off \(delay) ms after its first rule sync has all its rules once back on",
+                    early < installed && stopped && kept == before && stored == installed && !refused(fresh),
+                    "\(early) held when turned off, stopped \(stopped), \(stored) after; \(kept), settled install \(before)"
+                        + (refused(fresh) ? ", an update refused" : ""))
+                manager.remove(fresh)
+            }
         } else { record("diskwrites: uBlock Origin Lite installs", false) }
 
         let fm = FileManager.default
@@ -26051,6 +26096,23 @@ enum SelfTest {
         record(
             "load bar: and its bar is gone", !stopped.left && !stopped.right,
             "after \(clock.now - start)")
+
+        // WebKit can report loading for good once the newest navigation ended
+        let outlived = manager.newTab(configuration: configuration, select: false)
+        defer { manager.close(outlived) }
+        let navigation = outlived.webView.loadHTMLString(
+            "<html><body><img src='artemis-stall://y.png'></body></html>", baseURL: URL(string: "https://selftest.example/"))
+        await settle { outlived.isLoading && outlived.url != nil }
+        outlived.webView(outlived.webView, didFinish: navigation)
+        let ended = (webKit: outlived.webView.isLoading, tab: outlived.isLoading)
+        await settle(.seconds(2)) { !outlived.isFinishingLoad }
+        record(
+            "load bar: the newest navigation finishing ends the tab's load, though WebKit reports one",
+            ended.webKit && !ended.tab && !outlived.isFinishingLoad, "\(ended) finishing=\(outlived.isFinishingLoad)")
+        outlived.webView.loadHTMLString(
+            "<html><body><img src='artemis-stall://z.png'></body></html>", baseURL: URL(string: "https://selftest.example/next"))
+        await settle { outlived.isLoading }
+        record("load bar: and the next navigation shows its load", outlived.isLoading)
 
         // a load asked for before WebKit has reported the stop: its isLoading never drops between the two
         let gif = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
@@ -30896,28 +30958,53 @@ extension SelfTest {
             "built-in add-ons: Agent added again listens for coding agents and shows its settings",
             AgentTask.isEnabled && FileManager.default.fileExists(atPath: AgentSocket.path) && agentRows.allSatisfy(\.isAvailable))
 
-        // Web apps
+        // Web apps: its plug-in writes and runs the launchers
+        Addons.catalogueURL = catalogue
         let apps = WebApps.shared
         let app = apps.install(URL(string: "http://127.0.0.1:9/app")!, name: "Self-Test Absent App", from: manager.currentSpace, icon: nil)
         defer { apps.remove(app) }
+        let bundle = apps.launcher(of: app)
+        let shimID = "\(Bundle.main.bundleIdentifier ?? "").app.\(app.id.uuidString)"
+        func shimRunning() -> Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: shimID).isEmpty }
+        let launch = (try? Data(contentsOf: bundle.appending(path: "Contents/MacOS/launch"))) ?? Data()
+        let info = NSDictionary(contentsOf: bundle.appending(path: "Contents/Info.plist"))
+        let service: WebAppLaunchers? = AddonPlugins.shared.service(.webApps)
+        record(
+            "web apps add-on: the app carries no launcher helper; the plug-in writes a native launcher that names its app",
+            !FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appending(path: "Contents/Helpers/ArtemisAppShim").path)
+                && service != nil && launch.prefix(4) == Data([0xCF, 0xFA, 0xED, 0xFE])
+                && info?["ArtemisAppID"] as? String == app.id.uuidString && info?["ArtemisShim"] as? Int == 1
+                && service?.isCurrent(bundle) == true && service?.icon(of: bundle) != nil,
+            "service \(service != nil), launch \(launch.count) B, info \(info?.count ?? 0)")
         apps.open(app)
-        await settle { apps.window(of: app) != nil }
-        let opened = apps.window(of: app) != nil
+        await settle(.seconds(5)) { apps.window(of: app) != nil && shimRunning() }
+        let opened = apps.window(of: app) != nil && shimRunning()
         addons.uninstall(.webApps)
-        await settle { apps.window(of: app) == nil }
-        let launcherClaimed = apps.open(launcher: apps.launcher(of: app))
+        await settle(.seconds(5)) { apps.window(of: app) == nil && !shimRunning() }
+        let stopped = apps.window(of: app) == nil && !shimRunning() && (AddonPlugins.shared.service(.webApps) as WebAppLaunchers?) == nil
+        let launcherClaimed = apps.open(launcher: bundle)
+        await settle { manager.card != nil }
         let launcherOffers = manager.card == .addon(.webApps) && apps.window(of: app) == nil
         manager.card = nil
         record(
-            "built-in add-ons: removing Web apps closes app windows, and a launcher then offers it rather than opening as a file",
-            opened && apps.window(of: app) == nil && launcherClaimed && launcherOffers && apps.app(app.id) != nil)
+            "web apps add-on: removing it stops the plug-in, quits launchers, closes app windows, and a launcher then offers it",
+            opened && stopped && launcherClaimed && launcherOffers && apps.app(app.id) != nil && FileManager.default.fileExists(atPath: bundle.path),
+            "opened \(opened), stopped \(stopped)")
         let installOffers = await offers(.webApps, "Install as App…")
         record(
-            "built-in add-ons: without Web apps a page can't be installed, Install as App offers it, and the Apps settings hide",
+            "web apps add-on: without it a page can't be installed, Install as App offers it, and the Apps settings hide",
             page.url != nil && !WebApps.canInstall(page) && installOffers && !SettingID.webApps.isAvailable)
-        await addons.install(.webApps)
+        // as after an app update: added, plug-in not yet fetched; a launcher waits for it rather than offering it
+        Addons.added.insert(.webApps)
+        _ = apps.open(launcher: bundle)
+        await settle(.seconds(10)) { apps.window(of: app) != nil }
+        let waited = apps.window(of: app) != nil && manager.card == nil && addons.installed.contains(.webApps)
         record(
-            "built-in add-ons: Web apps added again installs pages and keeps the apps it had",
+            "web apps add-on: added but not yet fetched, a launcher fetches the plug-in and opens its app instead of offering it",
+            waited && (AddonPlugins.shared.service(.webApps) as WebAppLaunchers?) != nil)
+        apps.window(of: app)?.performClose(nil)
+        record(
+            "web apps add-on: added again installs pages and keeps the apps it had",
             WebApps.canInstall(page) && SettingID.webApps.isAvailable && apps.app(app.id) != nil)
 
         // someone who used a feature before it became an add-on keeps it; a new install starts basic

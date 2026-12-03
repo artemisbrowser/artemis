@@ -115,6 +115,9 @@ final class AddonPlugins {
         commands.removeAll { $0.owner == id }
     }
 
+    /// what a running plug-in offers the app beyond `ArtemisAddon`
+    func service<T>(_ id: Addons.ID) -> T? { running[id] as? T }
+
     func holds(_ page: WKWebView) -> Bool { running.values.contains { $0.holds(page) } }
 
     func locked(_ page: WKWebView) {

@@ -80,6 +80,8 @@ final class BrowserTab: NSObject, Identifiable {
     private(set) var isFinishingLoad = false
     /// a stopped load ends without the run to 100%
     @ObservationIgnored private var stopRequested = false
+    /// Fin's build only
+    @ObservationIgnored let loadTrace = LoadBarTrace.isOn ? LoadBarTrace() : nil
 
     /// the url last asked of `load`, or the main-frame url that last failed;
     /// survives failed loads, unlike `webView.url`
@@ -98,6 +100,10 @@ final class BrowserTab: NSObject, Identifiable {
     @ObservationIgnored private var asked: (navigation: WKNavigation, again: () -> Void)?
     /// a navigation held open by a download's unanswered question shows as loaded, until loading ends or another starts
     @ObservationIgnored private var heldForDownload = false
+    /// the main frame's newest provisional navigation
+    @ObservationIgnored private var latestNavigation: WKNavigation?
+    /// WebKit still reports loading after `latestNavigation` ended; over until it drops or another starts
+    @ObservationIgnored private var outlivedLoad = false
     /// a main-frame load the app or a link click started, and the site it started on
     @ObservationIgnored private var restartable: (navigation: WKNavigation, site: String)?
     /// the load a cross-site redirect restarted, and how many restarts in a row
@@ -814,6 +820,7 @@ final class BrowserTab: NSObject, Identifiable {
         reader = nil
         makeWebView(with: configuration)
         webViewGeneration += 1
+        traceLoad("web view replaced")
     }
 
     /// the host, less a leading "www.": the title a page stands under until it gives one
@@ -1360,6 +1367,7 @@ final class BrowserTab: NSObject, Identifiable {
                 url, allowingReadAccessTo: url.path.hasPrefix(home.path + "/") ? home : url.deletingLastPathComponent())
             : webView.load(URLRequest(url: url))
         asked = requestedNavigation.map { ($0, { [weak self] in self?.load(url) }) }
+        traceLoad("load", requestedNavigation)
     }
 
     /// the url a load waits on its mount for, kept until that load ends; the card mounts the page for it
@@ -1521,6 +1529,7 @@ final class BrowserTab: NSObject, Identifiable {
         asked = webView.reloadFromOrigin().map { ($0, { [weak self] in self?.reloadFromOrigin() }) }
     }
     func stopLoading() {
+        traceLoad("stop")
         asked = nil
         loadTicket += 1
         stopRequested = true
@@ -1532,6 +1541,18 @@ final class BrowserTab: NSObject, Identifiable {
 
     // MARK: - State mirroring
 
+    /// notes an event with the load bar's inputs; `ended`: the main frame's navigation is over
+    func traceLoad(_ event: String, _ navigation: WKNavigation? = nil, ended: Bool? = nil) {
+        guard let loadTrace else { return }
+        if let ended { loadTrace.mainFrameEnded = ended }
+        let id = { (n: WKNavigation?) in n.map { String(UInt(bitPattern: ObjectIdentifier($0)), radix: 16) } ?? "-" }
+        let web = madeWebView.map { "\($0.isLoading) \(String(format: "%.2f", $0.estimatedProgress))" } ?? "none"
+        loadTrace.append(
+            "\(event) nav=\(id(navigation)) req=\(id(requestedNavigation)) asked=\(id(asked?.navigation)) | wk=\(web)"
+                + " tab=\(isLoading) \(String(format: "%.2f", progress)) fin=\(isFinishingLoad) held=\(heldForDownload) over=\(outlivedLoad)"
+                + " stop=\(stopRequested) gen=\(webViewGeneration)")
+    }
+
     /// the main frame's committed url, same-document changes included; SPI, else `webView.url`
     private var committedURL: URL? {
         guard let webView = madeWebView else { return nil }
@@ -1540,13 +1561,18 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     private func mirrorLoading(of webView: WKWebView) {
-        if !webView.isLoading { heldForDownload = false }
-        let loading = webView.isLoading && !heldForDownload
+        if !webView.isLoading {
+            heldForDownload = false
+            outlivedLoad = false
+        }
+        let loading = webView.isLoading && !heldForDownload && !outlivedLoad
         if isLoading && !loading && !stopRequested && !heldForDownload {
             // finished: let the bar animate to the end before hiding
             isFinishingLoad = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
-                guard let self, !self.webView.isLoading else { return }
+                guard let self else { return }
+                traceLoad(isLoading ? "tail kept" : "tail ends")
+                guard !isLoading else { return }
                 self.isFinishingLoad = false
             }
         } else if loading {
@@ -1555,11 +1581,12 @@ final class BrowserTab: NSObject, Identifiable {
         if loading != isLoading { stopRequested = false }
         if loading {
             progress = webView.estimatedProgress
-        } else if !webView.isLoading {
+        } else if !webView.isLoading || outlivedLoad {
             endRequestedLoad()
             asked = nil
         }
         isLoading = loading
+        traceLoad("isLoading")
         hasUnsavedState = true
         ExtensionManager.shared.tabDidChange(.loading, for: self)
     }
@@ -1615,8 +1642,10 @@ final class BrowserTab: NSObject, Identifiable {
             },
             webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak self] webView, _ in
                 // a stop reports 1.0 before it reports the load over
-                guard let self, !self.stopRequested else { return }
+                guard let self else { return }
+                guard !stopRequested else { return traceLoad("progress dropped") }
                 self.progress = webView.estimatedProgress
+                if webView.estimatedProgress >= 1 { self.traceLoad("progress 1") }
             },
             webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] webView, _ in
                 self?.canGoBack = webView.canGoBack
@@ -1720,8 +1749,11 @@ extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         debugLog("didStartProvisionalNavigation url=\(webView.url?.absoluteString ?? "nil")")
         mainHTTPResponse = nil
-        if heldForDownload {
+        traceLoad("didStartProvisional", navigation, ended: false)
+        latestNavigation = navigation
+        if heldForDownload || outlivedLoad {
             heldForDownload = false
+            outlivedLoad = false
             mirrorLoading(of: webView)
         }
         if navigation !== requestedNavigation { endRequestedLoad() }
@@ -1746,6 +1778,7 @@ extension BrowserTab: WKNavigationDelegate {
 
     /// adopt the new site's zoom here, before the page paints
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        traceLoad("didCommit", navigation)
         if let asked, asked.navigation !== navigation { DispatchQueue.main.async(execute: asked.again) }
         asked = nil
         committedAt = Date()
@@ -1783,6 +1816,7 @@ extension BrowserTab: WKNavigationDelegate {
 
     @objc(_webView:navigation:didSameDocumentNavigation:)
     func webView(_ webView: WKWebView, navigation: WKNavigation?, didSameDocumentNavigation type: Int) {
+        traceLoad("sameDocument \(type)", navigation)
         if type == 3 { holdHistoryScroll() }
         adoptCommittedURL()
         // 3 is a step through history, which is the person's
@@ -1832,6 +1866,8 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         debugLog("didFinish url=\(webView.url?.absoluteString ?? "nil")")
+        traceLoad("didFinish", navigation, ended: true)
+        endLoad(after: navigation)
         wakeStill = nil
         loadError = nil
         guard reader == nil else { return }
@@ -1859,6 +1895,7 @@ extension BrowserTab: WKNavigationDelegate {
         withError error: Error
     ) {
         wakeStill = nil
+        traceLoad("didFailProvisional \((error as NSError).code)", navigation, ended: true)
         if navigation === requestedNavigation { endRequestedLoad() }
         if let navigation, navigationDecisions.object(forKey: navigation)?.intValue == userAgentAllowed {
             matchUserAgent()
@@ -1874,7 +1911,17 @@ extension BrowserTab: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         wakeStill = nil
+        traceLoad("didFail \((error as NSError).code)", navigation, ended: true)
+        endLoad(after: navigation)
         handleLoadError(error)
+    }
+
+    /// WebKit can report loading for good once the newest navigation ended, as after a session
+    /// restore it moved to another process; with nothing newer asked for, the tab's load is over
+    private func endLoad(after navigation: WKNavigation?) {
+        guard navigation === latestNavigation, webView.isLoading, asked == nil, requestedNavigation == nil else { return }
+        outlivedLoad = true
+        mirrorLoading(of: webView)
     }
 
     /// WebKit calls this in place of the public method. `reason` is a `_WKProcessTerminationReason`:
@@ -1915,6 +1962,7 @@ extension BrowserTab: WKNavigationDelegate {
     /// at the error page; a shared process can't say whose page took it down
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         debugLog("web content process terminated: \(url?.absoluteString ?? "-")")
+        traceLoad("process ended", ended: true)
         abandonDialog()
         resetFrameState()
         let now = Date()
@@ -1982,6 +2030,10 @@ extension BrowserTab: WKNavigationDelegate {
         preferences: WKWebpagePreferences
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         let decided = await policy(for: navigationAction, preferences: preferences, in: webView)
+        if navigationAction.targetFrame?.isMainFrame == true {
+            let navigation = navigationAction.spiValue(forKey: "_mainFrameNavigation") as? WKNavigation
+            traceLoad("action \(navigationAction.navigationType.rawValue) → \(decided.0.rawValue)", navigation)
+        }
         if let asked, navigationAction.targetFrame?.isMainFrame == true {
             let own = navigationAction.spiValue(forKey: "_mainFrameNavigation") as? WKNavigation === asked.navigation
             // refused, or the page has started a navigation of its own since
@@ -2263,6 +2315,7 @@ extension BrowserTab: WKNavigationDelegate {
         if webView.isLoading {
             heldForDownload = true
             mirrorLoading(of: webView)
+            traceLoad("held for download")
         }
         return await withCheckedContinuation { asked in
             manager.requestPermission([.downloads], origin: site, tab: self) { asked.resume(returning: $0 == .allow) }
@@ -2285,6 +2338,7 @@ extension BrowserTab: WKNavigationDelegate {
         didBecome download: WKDownload
     ) {
         debugLog("navigationAction didBecome download")
+        traceLoad("action became download")
         DownloadManager.shared.register(download)
     }
 
@@ -2294,6 +2348,7 @@ extension BrowserTab: WKNavigationDelegate {
         didBecome download: WKDownload
     ) {
         debugLog("navigationResponse didBecome download")
+        traceLoad("response became download")
         DownloadManager.shared.register(download)
     }
 

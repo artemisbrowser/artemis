@@ -1598,8 +1598,10 @@
             return finish(undefined);
           });
         };
-        if (name === "updateEnabledRulesets") return attempt(args[0], 0);
-        if (name === "updateDynamicRules") return attempt(split(args[0]), 0);
+        call("rules.writing", { add: 1 }).catch(() => {});
+        const written = () => call("rules.writing", { add: -1 }).catch(() => {});
+        if (name === "updateEnabledRulesets") return attempt(args[0], 0).finally(written);
+        if (name === "updateDynamicRules") return attempt(split(args[0]), 0).finally(written);
         const options = split(args[0]) || {};
         const added = (options.addRules || []).filter(Boolean);
         const gone = new Set((options.removeRuleIds || []).concat(added.map((rule) => rule.id)));
@@ -1608,7 +1610,7 @@
         ]).then(([, rules]) => attempt({
           removeRuleIds: rules.map((rule) => rule.id),
           addRules: stored(rules.map(asSession).filter((rule) => !gone.has(rule.id)).concat(added)),
-        }, 0)));
+        }, 0))).finally(written);
       };
     }
     // WebKit answers getMatchedRules without the `rule` a caller buckets on,

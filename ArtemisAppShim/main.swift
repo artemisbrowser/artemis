@@ -13,7 +13,7 @@ final class Shim: NSObject, NSApplicationDelegate {
         self.host = host
     }
 
-    /// must match `WebApps.Shim`
+    /// must match `Launchers.event` in ArtemisWebApps
     private func note(_ event: String) -> Notification.Name { Notification.Name("\(host).webapp.\(event)") }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

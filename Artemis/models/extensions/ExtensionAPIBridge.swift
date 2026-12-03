@@ -19,6 +19,8 @@ final class ExtensionAPIBridge {
     private var liveNotifications: [String: Set<String>] = [:]
     /// per instance: the session rule ids set since it loaded
     private var liveSessionRules: [String: Set<Int>] = [:]
+    /// per instance: rule updates sent to WebKit and not yet answered
+    private var rulesWriting: [String: Int] = [:]
     /// per instance: the shim's tab id → the tab its capture plays into, once access was checked
     private var capturedTabs: [String: NSMapTable<NSNumber, BrowserTab>] = [:]
     private var panelSettings: [String: PanelSettings] =
@@ -71,6 +73,10 @@ final class ExtensionAPIBridge {
             live.formUnion(message["add"] as? [Int] ?? [])
             liveSessionRules[id] = live
             return ["live": Array(live)]
+
+        case "rules.writing":
+            rulesWriting[id, default: 0] += message["add"] as? Int ?? 0
+            return ["ok": true]
 
         case "runtime.installedNow":
             return ["fresh": !PerfFlags.on("install-filter")
@@ -390,6 +396,13 @@ final class ExtensionAPIBridge {
 
     // MARK: - Lifecycle
 
+    func writesRules(_ context: WKWebExtensionContext) -> Bool { rulesWriting[Self.key(of: context)] ?? 0 > 0 }
+
+    /// once WebKit has answered the rule updates `context` sent, or after 30 s
+    func rulesWritten(_ context: WKWebExtensionContext) async {
+        for _ in 0..<300 where writesRules(context) { try? await Task.sleep(for: .milliseconds(100)) }
+    }
+
     /// the extension stopped running: its offscreen page, panel and ports go too
     func tearDown(_ context: WKWebExtensionContext) {
         let id = Self.key(of: context)
@@ -397,6 +410,7 @@ final class ExtensionAPIBridge {
         sidePanels[id]?.close()
         pushPorts[id] = nil
         liveSessionRules[id] = nil
+        rulesWriting[id] = nil
         UserScriptWorld.stop(id)
         if let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:)) {
             ExtensionProxyBridge.shared.release(owner: context.uniqueIdentifier, in: profile)

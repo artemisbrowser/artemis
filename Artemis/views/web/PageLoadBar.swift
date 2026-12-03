@@ -2,6 +2,8 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import SwiftUI
+import WebKit
+import os
 
 /// a page's load progress along its own top edge. lives inside the page's clip,
 /// so it takes the card's or pane's corners; reads only its tab, so progress
@@ -42,6 +44,23 @@ struct PageLoadBar: View {
             .allowsHitTesting(false)
             .onChange(of: target, initial: true) { _, new in update(to: new) }
             .onDisappear { reveal?.cancel() }
+            .task(id: shown) { await watch() }
+    }
+
+    /// Fin's build: the tab's load trace, logged once if the bar outlasts WebKit's load by 8 s or stays 30 s
+    private func watch() async {
+        guard let trace = tab.loadTrace else { return }
+        tab.traceLoad(shown ? "bar shown" : "bar hidden")
+        guard shown else { return }
+        let since = ContinuousClock.now
+        while (try? await Task.sleep(for: .seconds(1))) != nil {
+            let up = ContinuousClock.now - since
+            let web = tab.madeWebView
+            let over = (web.map { !$0.isLoading || $0.estimatedProgress >= 1 } ?? true) || trace.mainFrameEnded
+            guard (over && up >= .seconds(8)) || up >= .seconds(30) else { continue }
+            tab.traceLoad("watchdog: bar up \(up.components.seconds) s")
+            return trace.dump(page: tab.isPrivate ? "a private tab" : tab.url?.host() ?? "-")
+        }
     }
 
     private func update(to new: Double?) {
@@ -94,4 +113,37 @@ struct LoadBarTrack: View {
     }
 
     private func nested(_ radius: CGFloat) -> CGFloat { max(radius - height / 2 + 1, 0) }
+}
+
+/// Fin's build only: a tab's last 40 load events, for `PageLoadBar`'s watchdog
+final class LoadBarTrace {
+    static let isOn = Updates.buildChannel == nil
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "Artemis", category: "loadbar")
+    private static let clock = {
+        let format = DateFormatter()
+        format.dateFormat = "HH:mm:ss.SSS"
+        return format
+    }()
+    private var lines: [String] = []
+    /// the main frame's last navigation finished or failed, and none has started since
+    var mainFrameEnded = false
+
+    func append(_ line: String) {
+        lines.append("\(Self.clock.string(from: .now)) \(line)")
+        if lines.count > 40 { lines.removeFirst() }
+    }
+
+    /// to the unified log and ~/Library/Logs/Artemis/artemis-loadbar.log
+    func dump(page: String) {
+        let text = "load bar stuck on \(page) at \(Date.now)\n" + lines.joined(separator: "\n") + "\n\n"
+        Self.log.error("\(text, privacy: .public)")
+        let file = AppStorageLocation.devFile("artemis-loadbar", "log")
+        if let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(text.utf8))
+        } else {
+            try? Data(text.utf8).write(to: file)
+        }
+    }
 }

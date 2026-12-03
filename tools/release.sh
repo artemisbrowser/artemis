@@ -133,7 +133,7 @@ PY
   if [[ $CHANNEL == nightly ]]; then
     SRC=$OUT/source
     mkdir "$SRC"
-    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools AppIcon.icon Vendor |
+    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps AppIcon.icon Vendor |
       tar -x -C "$SRC"
     CONDITIONS=$(printf '%s ' "$CONDITIONS" \
     )
@@ -250,7 +250,7 @@ publish() {
     rm -f "$OUT/pushed"
     git -C "$PUB" reset -q --hard "$SOURCE"
     git -C "$PUB" "${FIN[@]}" rebase -q origin/main || { git -C "$PUB" rebase --abort; die "the source commit doesn't rebase onto public main"; }
-    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools AppIcon.icon ||
+    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps AppIcon.icon ||
       die "the public app sources changed since prepare"
     # content-addressed, so every app's pinned zips stay; the catalogue is replaced
     mkdir -p "$PUB/website/src/static/addons" && cp -R "$OUT/addons/" "$PUB/website/src/static/addons/"

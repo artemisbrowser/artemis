@@ -5,7 +5,7 @@ import AppKit
 import WebKit
 
 /// raised when the kit gains API; the app skips a plug-in built against a higher one
-public let artemisKitAPI = 1
+public let artemisKitAPI = 2
 
 /// a plug-in's main class, returned by its `@_cdecl("artemisAddon") public func … -> AnyClass`. the app
 /// makes one when the add-on is added or at launch, and calls `stop` when it is removed
@@ -59,4 +59,22 @@ public let artemisKitAPI = 1
         self.title = title
         self.run = run
     }
+}
+
+/// the web-apps add-on's half: each web app's launcher in Applications, a small native app holding its Dock tile,
+/// badge and ⌘-Tab entry that hands every activation to this browser. a launcher is named by the app's `id`
+@MainActor public protocol WebAppLaunchers: AnyObject {
+    /// writes or rewrites the launcher at `bundle`; it keeps the `ArtemisAppID` Info.plist key the browser reads
+    func write(_ bundle: URL, id: UUID, name: String, icon: NSImage)
+    /// false for one an older build wrote, which `write` brings up to date
+    func isCurrent(_ bundle: URL) -> Bool
+    func icon(of bundle: URL) -> NSImage?
+    func launch(_ bundle: URL)
+    func quit(_ id: UUID)
+    func isRunning(_ id: UUID) -> Bool
+    /// nil or empty clears it
+    func badge(_ id: UUID, _ label: String?)
+    func iconChanged(_ id: UUID)
+    /// told of a launcher quit from the Dock or with ⌘Q
+    var quitFromDock: ((UUID) -> Void)? { get set }
 }

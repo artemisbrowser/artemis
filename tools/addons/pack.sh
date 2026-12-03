@@ -28,7 +28,13 @@ for plugin in "$PRODUCTS"/*.bundle; do
   [[ $BID == *.addon.* ]] || continue
   ID=${BID##*.addon.}
   STEM=$(basename "$plugin" .bundle)
-  if [[ -n $IDENTITY ]]; then codesign --force --options runtime ${ADDON_CHANNEL:+--timestamp} --sign "$IDENTITY" "$plugin"; fi
+  if [[ -n $IDENTITY ]]; then
+    # nested helpers first: the bundle's seal covers their signatures
+    for helper in "$plugin"/Contents/Helpers/*; do
+      [[ -f $helper ]] && codesign --force --options runtime ${ADDON_CHANNEL:+--timestamp} --sign "$IDENTITY" "$helper"
+    done
+    codesign --force --options runtime ${ADDON_CHANNEL:+--timestamp} --sign "$IDENTITY" "$plugin"
+  fi
   SIGNED=$(codesign -dvvv "$plugin" 2>&1)
   [[ $SIGNED == *"(runtime)"* && $SIGNED != *"Signature=adhoc"* ]] || die "$STEM isn't signed with the hardened runtime"
   [[ -z ${ADDON_CHANNEL:-} || ($SIGNED == *"TeamIdentifier=${ADDON_TEAM:?}"* && $SIGNED == *"Timestamp="*) ]] ||
