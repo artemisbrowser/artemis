@@ -31,6 +31,12 @@ final class SidebarScroll {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var isRelaying = false
 
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        fade?.cancel()
+        ticker?.cancel()
+    }
+
     /// how far in from each end of the list a held drag scrolls it
     static let edgeZone: CGFloat = 56
     /// points per second with the pointer at the edge

@@ -665,11 +665,14 @@ final class MiniPlayer {
             [weak self, weak webView] result, _ in
             guard let self, let webView else { return }
             let d = result as? [String: Any] ?? [:]
-            self.micOn = d["mic"] as? Bool ?? (webView.microphoneCaptureState == .none
+            let mic = d["mic"] as? Bool ?? (webView.microphoneCaptureState == .none
                 ? nil : webView.microphoneCaptureState == .active)
-            self.cameraOn = d["cam"] as? Bool ?? (webView.cameraCaptureState == .none
+            let cam = d["cam"] as? Bool ?? (webView.cameraCaptureState == .none
                 ? nil : webView.cameraCaptureState == .active)
-            self.canLeave = d["leave"] as? Bool ?? false
+            let leave = d["leave"] as? Bool ?? false
+            if self.micOn != mic { self.micOn = mic }
+            if self.cameraOn != cam { self.cameraOn = cam }
+            if self.canLeave != leave { self.canLeave = leave }
         }
     }
 
@@ -775,7 +778,7 @@ final class MiniPlayer {
         captionTimer?.invalidate()
         captionTimer = nil
         guard wanted else {
-            captionText = ""
+            if !captionText.isEmpty { captionText = "" }
             return
         }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollCaption() }
@@ -795,7 +798,9 @@ final class MiniPlayer {
     private func pollCaption() {
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.caption()") {
             [weak self] result, _ in
-            self?.captionText = (result as? String) ?? ""
+            guard let self else { return }
+            let text = (result as? String) ?? ""
+            if self.captionText != text { self.captionText = text }
         }
     }
 
@@ -821,19 +826,29 @@ final class MiniPlayer {
         webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
             [weak self] result, _ in
             guard let self, let d = result as? [String: Any] else { return }
-            self.isPlaying = (d["playing"] as? Bool) ?? false
-            self.duration = (d["duration"] as? Double) ?? 0
-            self.muted = (d["muted"] as? Bool) ?? false
-            if !self.isAdjustingVolume { self.volume = (d["volume"] as? Double) ?? self.volume }
-            self.activeCaptionID = (d["ccActive"] as? String) ?? ""
+            let playing = (d["playing"] as? Bool) ?? false
+            if self.isPlaying != playing { self.isPlaying = playing }
+            let duration = (d["duration"] as? Double) ?? 0
+            if self.duration != duration { self.duration = duration }
+            let muted = (d["muted"] as? Bool) ?? false
+            if self.muted != muted { self.muted = muted }
+            if !self.isAdjustingVolume, let volume = d["volume"] as? Double, self.volume != volume {
+                self.volume = volume
+            }
+            let ccActive = (d["ccActive"] as? String) ?? ""
+            if self.activeCaptionID != ccActive { self.activeCaptionID = ccActive }
             let captionSource = (d["capSource"] as? Bool) ?? false
             if captionSource != self.hasCaptionSource {
                 self.hasCaptionSource = captionSource
                 self.updateCaptionTimer()
             }
-            self.adActive = (d["ad"] as? Bool) ?? false
-            self.isSkippable = (d["skippable"] as? Bool) ?? false
-            if let label = d["skipLabel"] as? String, !label.isEmpty { self.skipLabel = label }
+            let ad = (d["ad"] as? Bool) ?? false
+            if self.adActive != ad { self.adActive = ad }
+            let skippable = (d["skippable"] as? Bool) ?? false
+            if self.isSkippable != skippable { self.isSkippable = skippable }
+            if let label = d["skipLabel"] as? String, !label.isEmpty, self.skipLabel != label {
+                self.skipLabel = label
+            }
             let current = (d["current"] as? Double) ?? 0
             // a short loops rather than ending: coming round is the cue to move on
             if self.isShortForm, self.autoScroll, !self.switchingShort, self.duration > 1,
@@ -845,7 +860,7 @@ final class MiniPlayer {
                 // still the pre-seek position
             } else if !self.isScrubbing {
                 self.seekTarget = nil
-                self.currentTime = current
+                if self.currentTime != current { self.currentTime = current }
             }
 
             if !self.aspectApplied,
@@ -872,7 +887,6 @@ private extension String {
 private struct MiniPlayerChrome: View {
     @Bindable var player: MiniPlayer
     @AppStorage(MiniPlayer.cornerRadiusKey) private var cornerRadius = MiniPlayer.defaultCornerRadius
-    @AppStorage(MiniPlayer.customCaptionsKey) private var customCaptions = true
     @AppStorage(MiniPlayer.skipSecondsKey) private var skipSeconds = MiniPlayer.defaultSkipSeconds
     @AppStorage("pipShowRemaining") private var showRemaining = false
 
@@ -894,17 +908,7 @@ private struct MiniPlayerChrome: View {
                 .opacity(visible ? 1 : 0)
                 .allowsHitTesting(false)
 
-            if customCaptions, !player.captionText.isEmpty {
-                GeometryReader { geo in
-                    VStack {
-                        Spacer(minLength: 0)
-                        captionBubble(maxWidth: geo.size.width * 0.86)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.bottom, visible ? 52 : 22)
-                }
-                .allowsHitTesting(false)
-            }
+            CaptionOverlay(player: player, chromeVisible: visible)
 
             VStack(spacing: 10) {
                 if player.isShortForm {
@@ -947,30 +951,8 @@ private struct MiniPlayerChrome: View {
             .allowsHitTesting(visible)
         }
         .animation(.easeInOut(duration: 0.18), value: visible)
-        .animation(.easeInOut(duration: 0.1), value: player.captionText)
         .animation(.easeInOut(duration: 0.18), value: player.pageButtons)
         .onChange(of: cornerRadius) { _, r in player.setCornerRadius(r) }
-    }
-
-    private func captionBubble(maxWidth: CGFloat) -> some View {
-        Text(Self.clampLines(player.captionText, 2))
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.white)
-            .multilineTextAlignment(.center)
-            .lineLimit(2)
-            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-            .frame(maxWidth: max(maxWidth, 80))
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .glassEffect(.regular, in: .rect(cornerRadius: 9))
-    }
-
-    /// the last `n` lines, since captions read bottom-up
-    static func clampLines(_ s: String, _ n: Int) -> String {
-        let lines = s.split(whereSeparator: \.isNewline)
-        if lines.count <= n { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
-        return lines.suffix(n).joined(separator: "\n")
     }
 
     private var topBar: some View {
@@ -1060,6 +1042,48 @@ private struct MiniPlayerChrome: View {
         return h > 0
             ? String(format: "%d:%02d:%02d", h, m, s)
             : String(format: "%d:%02d", m, s)
+    }
+}
+
+/// caption text over the video, in a leaf view so caption updates never rebuild the controls
+private struct CaptionOverlay: View {
+    let player: MiniPlayer
+    let chromeVisible: Bool
+    @AppStorage(MiniPlayer.customCaptionsKey) private var customCaptions = true
+
+    var body: some View {
+        ZStack {
+            if customCaptions, !player.captionText.isEmpty {
+                GeometryReader { geo in
+                    VStack {
+                        Spacer(minLength: 0)
+                        Text(Self.clampLines(player.captionText, 2))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+                            .frame(maxWidth: max(geo.size.width * 0.86, 80))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .glassEffect(.regular, in: .rect(cornerRadius: 9))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.bottom, chromeVisible ? 52 : 22)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .animation(.easeInOut(duration: 0.18), value: chromeVisible)
+        .animation(.easeInOut(duration: 0.1), value: player.captionText)
+    }
+
+    /// the last `n` lines, since captions read bottom-up
+    private static func clampLines(_ s: String, _ n: Int) -> String {
+        let lines = s.split(whereSeparator: \.isNewline)
+        if lines.count <= n { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return lines.suffix(n).joined(separator: "\n")
     }
 }
 

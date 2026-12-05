@@ -328,8 +328,14 @@ struct Sidebar: View {
         .overlay { Live { dragOverlay }.environment(\.layoutDirection, .leftToRight) }
         .onAppear {
             // each step re-posts the pointer, so the drop line follows the rows scrolling under it
-            drag.onMove = { [scroll, drag] point in scroll.follow(point) { drag.location = drag.location } }
+            drag.onMove = { [weak scroll, weak drag] point in
+                scroll?.follow(point) {
+                    guard let drag else { return }
+                    drag.location = drag.location
+                }
+            }
         }
+        .onDisappear { drag.onMove = nil }
         .onChange(of: tabManager.renamingTab) { _, tab in
             if let tab {
                 renameDraft = tab.displayTitle

@@ -78,6 +78,13 @@ final class StripView: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+    deinit {
+        edgeTimer?.invalidate()
+        dwell?.cancel()
+        thaw?.cancel()
+        resign.map(NotificationCenter.default.removeObserver)
+    }
+
     override var isFlipped: Bool { true }
 
     /// every click is the strip's, resolved by `placement` rather than by subview
@@ -375,6 +382,8 @@ final class StripView: NSView {
             return
         }
         self.drag = nil
+        edgeTimer?.invalidate()
+        edgeTimer = nil
         dwell?.cancel()
         drop?.target = nil
         cells[drag.id]?.layer?.zPosition = 0
