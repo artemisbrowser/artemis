@@ -13,6 +13,7 @@ enum Launch {
     static func main() {
         let command = CommandLine.arguments.dropFirst().first
         if command == "mcp" { AgentStdio.run() }
+        if command == "repl" { AgentStdio.runRepl() }
         if command == ContentBlocker.helperArgument { ContentBlocker.runHelper() }
         ArtemisApp.main()
     }
@@ -752,6 +753,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// every debounced or queued store write, made synchronously: a quit from
     /// the front never leaves `.active`, so `scenePhase` alone misses it
     func applicationWillTerminate(_ notification: Notification) {
+        for manager in BrowserWindows.shared.mainManagers { manager.endAgent() }
         (BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed)?.saveNow()
         TabNameStore.shared.saveNow()
         for profile in BrowserCore.shared.profiles { profile.saveNow() }

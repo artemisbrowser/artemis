@@ -1262,6 +1262,7 @@ enum SelfTest {
                 await testAgentOutsideMark(manager: manager)
             }),
             ("agentwaits", { await testAgentWaits(manager: manager) }),
+            ("agentparity", { await testAgentParity(manager: manager) }),
             ("agentrules", {
                 await agentOn {
                     await testAgentRules(manager: manager)
@@ -33091,6 +33092,136 @@ extension SelfTest {
             held.failed && held.text.contains("asking the user whether to allow “Waiting test”") && alert
                 && declined.failed && declined.text.contains("chose Don't Allow"),
             "\(held.text.prefix(80)) \(alert) | \(declined.text.prefix(80))")
+    }
+
+    private static func testAgentParity(manager: TabManager) async {
+        // 1. AgentSocket.line framing safety against NaN / non-JSON values
+        let badLine = AgentSocket.line(["result": ["id": 7, "bad": Double.nan]])
+        let parsedBad = (try? JSONSerialization.jsonObject(with: Data(badLine.dropLast()))) as? [String: Any]
+        record(
+            "agent framing: AgentSocket.line sanitizes non-JSON values and never emits bare newline",
+            badLine.last == 0x0A && badLine.count > 2 && parsedBad != nil,
+            "\(String(decoding: badLine, as: UTF8.self))")
+
+        let bridge = AgentBridge.shared
+        let enabled = bridge.isEnabled, approved = bridge.approved, allowed = bridge.allowedSpaceIDs
+        let childHTML = "<html><body><button id=\"childBtn\" onclick=\"document.title='child-ok'\">ChildAction</button></body></html>"
+        guard let childServer = serveLoopback(childHTML) else {
+            return record("agent parity: child loopback server starts", false)
+        }
+        let mainHTML = """
+            <html><body>
+            <button id="trustBtn" onclick="document.title = event.isTrusted ? 'trusted' : 'synthetic'">TrustMe</button>
+            <input id="pw" type="password" placeholder="Password">
+            <input id="up" type="file" onchange="document.title = this.files[0] ? this.files[0].name : 'none'">
+            <div id="status">InitialState</div>
+            <iframe src="http://127.0.0.1:\(childServer.port)/" width="300" height="120"></iframe>
+            </body></html>
+            """
+        guard let mainServer = serveLoopback(mainHTML) else {
+            shutdown(childServer.socket, SHUT_RDWR)
+            close(childServer.socket)
+            return record("agent parity: main loopback server starts", false)
+        }
+        let tab = manager.newTab(url: URL(string: "http://127.0.0.1:\(mainServer.port)/")!, select: false)
+        let tempFile1 = FileManager.default.temporaryDirectory.appending(path: "artemis-parity-\(UUID().uuidString).txt")
+        let tempFile2 = FileManager.default.temporaryDirectory.appending(path: "artemis-parity-2-\(UUID().uuidString).txt")
+        try? Data("hello".utf8).write(to: tempFile1)
+        try? Data("world".utf8).write(to: tempFile2)
+        bridge.approved.append("Self-test \u{2014} /selftest")
+        bridge.allowedSpaceIDs.insert(manager.currentSpace.id)
+        bridge.isEnabled = true
+        let fd = agentConnect(task: nil)
+        defer {
+            fd.map { _ = close($0) }
+            shutdown(mainServer.socket, SHUT_RDWR)
+            close(mainServer.socket)
+            shutdown(childServer.socket, SHUT_RDWR)
+            close(childServer.socket)
+            try? FileManager.default.removeItem(at: tempFile1)
+            try? FileManager.default.removeItem(at: tempFile2)
+            manager.close(tab)
+            bridge.isEnabled = enabled
+            bridge.approved = approved
+            bridge.allowedSpaceIDs = allowed
+        }
+        await tab.settle()
+        try? await Task.sleep(for: .milliseconds(300))
+        guard let fd else { return record("agent parity: outside client attaches", false) }
+        let id = tab.id.uuidString
+
+        // 2. Multi-frame cross-origin iframe snapshot + diffing
+        let snap1 = await agentCall(fd, "take_snapshot", ["tab": id])
+        let snapSame = await agentCall(fd, "take_snapshot", ["tab": id, "diff": true])
+        _ = try? await tab.webView.evaluateJavaScript("document.getElementById('status').textContent = 'UpdatedState'")
+        let snapDiff = await agentCall(fd, "take_snapshot", ["tab": id, "diff": true])
+        let hasChildFrame = snap1.text.contains("ChildAction") && snap1.text.contains("f1e")
+        let diffWorked = snapSame.text.contains("no changes") && snapDiff.text.contains("UpdatedState") && snapDiff.text.contains("+ ")
+        record(
+            "agent parity: take_snapshot captures cross-origin iframes with prefixed uids and computes compact diffs",
+            !snap1.failed && hasChildFrame && diffWorked,
+            "child=\(hasChildFrame) same=\(snapSame.text.prefix(40)) diff=\(snapDiff.text.prefix(80))")
+
+        // 3. Trusted native click + password field refusal
+        let trustUID = snap1.text.split(separator: "\n")
+            .first { $0.contains("\"TrustMe\"") }?
+            .firstMatch(of: /uid=(e\d+)/).map { String($0.1) } ?? "missing"
+        let pwUID = snap1.text.split(separator: "\n")
+            .first { $0.contains("[secret]") }?
+            .firstMatch(of: /uid=(e\d+)/).map { String($0.1) } ?? "missing"
+        let clicked = await agentCall(fd, "click", ["tab": id, "uid": trustUID])
+        await settle(.seconds(2)) { tab.webView.title == "trusted" }
+        let pwFill = await agentCall(fd, "fill", ["tab": id, "uid": pwUID, "value": "secret123"])
+        record(
+            "agent parity: external click dispatches trusted native events and fill still refuses password fields",
+            !clicked.failed && tab.webView.title == "trusted" && pwFill.failed,
+            "title=\(tab.webView.title ?? "nil") pwFailed=\(pwFill.failed)")
+
+        // 4. upload_files arming and multi-file validation
+        let upRes = await agentCall(fd, "upload_files", ["tab": id, "selector": "#up", "paths": [tempFile1.path]])
+        await settle(.seconds(2)) { tab.webView.title == tempFile1.lastPathComponent }
+        let multiReject = await agentCall(fd, "upload_files", ["tab": id, "selector": "#up", "paths": [tempFile1.path, tempFile2.path]])
+        record(
+            "agent parity: upload_files satisfies file input without NSOpenPanel and validates single-file inputs",
+            !upRes.failed && tab.webView.title == tempFile1.lastPathComponent && !tab.isChoosingFile && multiReject.failed,
+            "up=\(upRes.text.prefix(60)) title=\(tab.webView.title ?? "nil") multiReject=\(multiReject.failed)")
+
+        // 5. In-process repl persistent state, snapshot(), display(), and closeTab ownership
+        let pixelPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+        let replCode1 = """
+            const savedCount = 41;
+            const borrowed = await attachBrowserTab(\(String(reflecting: id)));
+            const snap = await snapshot(borrowed);
+            const txt = await borrowed.locator('#status').innerText();
+            display('\(pixelPNG)');
+            JSON.stringify({ hasTree: snap.tree.length > 0, txt });
+            """
+        AgentSocket.writeAll(fd, AgentSocket.line([
+            "call": ["id": 2, "name": "repl", "arguments": ["title": "init", "code": replCode1]],
+        ]))
+        let rawReply1 = (try? JSONSerialization.jsonObject(with: await agentLine(fd))) as? [String: Any]
+        let res1 = (rawReply1?["result"] as? [String: Any])?["result"] as? [String: Any]
+        let content1 = res1?["content"] as? [[String: Any]] ?? []
+        let hasImage = content1.contains { $0["type"] as? String == "image" && ($0["data"] as? String) == pixelPNG }
+        let text1 = content1.compactMap { $0["text"] as? String }.joined(separator: "\n")
+
+        let repl2 = await agentCall(fd, "repl", ["title": "persist", "code": "savedCount + 1"])
+        let replCode3 = """
+            const owned = await openTab('http://127.0.0.1:\(mainServer.port)/owned');
+            const b = await closeTab(borrowed);
+            const o = await closeTab(owned);
+            JSON.stringify({ b, o, ownedId: owned.id });
+            """
+        let repl3 = await agentCall(fd, "repl", ["title": "ownership", "code": replCode3])
+        let borrowedStillOpen = manager.currentSpace.tabs.contains { $0.id == tab.id }
+        let ownershipJSON = (try? JSONSerialization.jsonObject(with: Data(repl3.text.utf8))) as? [String: Any]
+        let ownedID = ownershipJSON?["ownedId"] as? String ?? ""
+        let ownedClosed = !ownedID.isEmpty && !manager.currentSpace.tabs.contains { $0.id.uuidString == ownedID }
+        record(
+            "agent parity: repl persists bindings, runs locator/snapshot/display, and closeTab closes owned tabs while detaching borrowed tabs",
+            hasImage && text1.contains("UpdatedState") && !repl2.failed && repl2.text.trimmingCharacters(in: .whitespacesAndNewlines) == "42"
+                && !repl3.failed && borrowedStillOpen && ownedClosed,
+            "img=\(hasImage) r2=\(repl2.text.prefix(20)) borrowedStillOpen=\(borrowedStillOpen) ownedClosed=\(ownedClosed)")
     }
 
     /// one tool call through `Artemis mcp` as an agent launches it; the reply's text

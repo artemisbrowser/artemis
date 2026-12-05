@@ -16,13 +16,16 @@ final class AgentSession: Identifiable {
     @ObservationIgnored fileprivate var isApproved = false
     /// why the session's calls are refused, said to the agent
     @ObservationIgnored fileprivate var refusal: String?
-    @ObservationIgnored fileprivate var isClosed = false
+    @ObservationIgnored var isClosed = false
     @ObservationIgnored fileprivate var isAttached = false
     /// calls that arrived before the user answered the approval prompt
     @ObservationIgnored fileprivate var waiting: [(id: Int, name: String, arguments: [String: Any])] = []
     @ObservationIgnored fileprivate var touched: Set<BrowserTab.ID> = []
     /// set for the CLI a built-in task launched: its calls go past that task's mode, in its tabs
     @ObservationIgnored fileprivate var task: AgentTask?
+    /// persistent CLI REPL session name, when connected via `Artemis repl --session`
+    @ObservationIgnored var replSessionKey: String?
+    @ObservationIgnored var replSession: AgentReplSession?
 
     @ObservationIgnored private let fd: Int32
     @ObservationIgnored private let source: DispatchSourceRead
@@ -111,6 +114,8 @@ final class AgentBridge {
             if isEnabled { start() } else {
                 denied = []
                 for session in all where session.task == nil { session.close() }
+                for repl in namedReplSessions.values { repl.dispose() }
+                namedReplSessions.removeAll()
                 stop()
             }
         }
@@ -140,6 +145,29 @@ final class AgentBridge {
     @ObservationIgnored private var prompts: [AgentSession] = []
     @ObservationIgnored private var isPrompting = false
     @ObservationIgnored private var tabTails: [BrowserTab.ID: Task<Void, Never>] = [:]
+    @ObservationIgnored var frameRegistries: [BrowserTab.ID: [String: AgentFrameEntry]] = [:]
+    @ObservationIgnored var lastSnapshots: [String: String] = [:]
+    @ObservationIgnored var namedReplSessions: [String: AgentReplSession] = [:]
+
+    /// power tools exposed only to external coding agents, never to built-in `AgentTask`
+    static let externalOnlyTools: Set<String> = [
+        "list_spaces",
+        "evaluate_script",
+        "repl",
+        "upload_files",
+        "download_url",
+        "wait_for_download",
+        "list_downloads",
+        "handle_dialog",
+        "get_cookies",
+        "set_cookies",
+        "delete_cookies",
+        "console_messages",
+        "network_requests",
+        "search_page_text",
+        "pdf",
+        "annotated_screenshot",
+    ]
 
     private init() {
         Addons.shared.onChange(.agent) { [self] in
@@ -147,6 +175,8 @@ final class AgentBridge {
             for manager in BrowserWindows.shared.mainManagers { manager.endAgent() }
             denied = []
             for session in all { session.close() }
+            for repl in namedReplSessions.values { repl.dispose() }
+            namedReplSessions.removeAll()
             stop()
         }
     }
@@ -175,10 +205,10 @@ final class AgentBridge {
     }
 
     /// spaces a coding agent may reach: shared by the user, never locked
-    private var reachableSpaces: [Space] { spaces(for: nil) }
+    var reachableSpaces: [Space] { spaces(for: nil) }
 
     /// a task's tabs can sit in any space; a locked one is out of reach all the same
-    private func spaces(for task: AgentTask?) -> [Space] {
+    func spaces(for task: AgentTask?) -> [Space] {
         BrowserCore.shared.spaces.filter {
             (task != nil || allowedSpaceIDs.contains($0.id)) && !SpaceLock.shared.isLocked($0)
         }
@@ -243,6 +273,7 @@ final class AgentBridge {
             // a session says who it is once
             guard !session.isAttached else { return }
             session.attach(attach["client"] as? [String: Any] ?? [:])
+            session.replSessionKey = attach["sessionKey"] as? String
             if let token = attach["task"] as? String {
                 // one server per task: the one its own Claude Code started
                 session.task = tasks.first { task in
@@ -276,16 +307,25 @@ final class AgentBridge {
     /// a task's hold on its tabs outlives its Claude Code, whose pages can still send
     fileprivate func ended(_ session: AgentSession) {
         all.removeAll { $0 === session }
+        session.replSession?.dispose()
+        session.replSession = nil
         if let task = session.task, tasks.contains(where: { $0 === task }) { return }
         release(session.touched)
     }
 
     private func release(_ ids: Set<BrowserTab.ID>) {
         let stillUsed = Set(all.flatMap(\.touched))
+        for id in ids where !stillUsed.contains(id) {
+            frameRegistries.removeValue(forKey: id)
+            let prefix = id.uuidString + "|"
+            lastSnapshots = lastSnapshots.filter { !$0.key.hasPrefix(prefix) }
+            DownloadManager.shared.cancelAgentWaiter(for: id)
+        }
         for tab in BrowserCore.shared.spaces.flatMap(\.tabs) + BrowserCore.shared.allEssentials
         where ids.contains(tab.id) && !stillUsed.contains(tab.id) {
             tab.agentName = nil
             tab.agentGate = nil
+            tab.clearAgentHooks()
         }
     }
 
@@ -390,7 +430,7 @@ final class AgentBridge {
     }
 
     /// `turn` is the task's when the call arrived
-    private func perform(
+    func perform(
         _ name: String, _ arguments: [String: Any], for session: AgentSession, _ turn: Int
     ) async throws -> [String: Any] {
         let task = session.task
@@ -398,9 +438,10 @@ final class AgentBridge {
         guard isEnabled || task != nil, !session.isClosed,
             let manager = task == nil ? BrowserWindows.shared.browserScope : task?.manager
         else { throw AgentFailure("Artemis has no browser window open, or agents were just turned off.") }
-        switch name {
-        case "list_spaces" where task != nil, "evaluate_script" where task != nil, "fill_saved" where task == nil:
+        if (task != nil && Self.externalOnlyTools.contains(name)) || (task == nil && name == "fill_saved") {
             throw AgentFailure("Unknown tool \(name).")
+        }
+        switch name {
         case "list_spaces":
             let spaces = reachableSpaces
             guard !spaces.isEmpty else {
@@ -416,7 +457,7 @@ final class AgentBridge {
                 .filter { row in task.map { $0.tabs.contains(row.tab.id) && $0.reaches(row.tab) } ?? true }
             return Self.text((task == nil ? "" : Self.titlesNote) + Self.json(tabs.map { info($0.tab, in: $0.space, manager: manager) }))
         case "open_tab", "search":
-            let space = try task?.space ?? space(arguments)
+            let space = try task?.space ?? resolveDefaultSpace(arguments, manager: manager)
             if let task, space.profileID != task.profileID { throw AgentFailure(Self.otherProfile) }
             let engine = BrowserCore.shared.profile(of: space).searchEngine
             let url = try name == "search" ? Self.results(arguments["query"], on: engine) : Self.webURL(arguments["url"])
@@ -432,6 +473,22 @@ final class AgentBridge {
             task?.note(.step, name == "search" ? "Searched \(engine.label)" : "Opened \(url.host() ?? url.absoluteString)", act: name)
             return Self.noting(
                 Self.waiting(on: tab), in: Self.text((task == nil ? "" : Self.titlesNote) + Self.json(info(tab, in: space, manager: manager))))
+        case "search_page_text":
+            try task?.running(turn)
+            return try await performSearchPageText(arguments: arguments, task: task)
+        case "list_downloads":
+            let tab = arguments["tab"] != nil ? (try resolveTab(arguments, for: session)).0 : nil
+            return performListDownloads(tab: tab)
+        case "wait_for_download":
+            let (tab, _) = try resolveTab(arguments, for: session)
+            touch(tab, by: session)
+            return try await performWaitForDownload(on: tab, arguments: arguments)
+        case "handle_dialog":
+            let (tab, _) = try resolveTab(arguments, for: session)
+            touch(tab, by: session)
+            return try performHandleDialog(on: tab, arguments: arguments)
+        case "repl":
+            return try await performRepl(arguments: arguments, for: session)
         default:
             let (tab, _) = try resolveTab(arguments, for: session)
             if name == "show_tab", task?.isWatched(in: manager) == false {
@@ -447,7 +504,9 @@ final class AgentBridge {
                     try task?.running(turn)
                 }
                 let run = {
-                    try await self.perform(name, arguments, on: tab, in: space, manager: manager, stillReachable: reachable)
+                    try await self.perform(
+                        name, arguments, on: tab, in: space, manager: manager,
+                        stillReachable: reachable, isExternal: task == nil)
                 }
                 defer { AgentDriving.shared.drove(tab.id) }
                 guard let task else { return try await self.marked(name, arguments, on: tab, run) }
@@ -474,6 +533,8 @@ final class AgentBridge {
         } else if let request = BrowserCore.shared.permissionQueue.first(where: { $0.tabID == tab.id }) {
             let site = URL(string: request.origin)?.host() ?? request.origin
             asked = ("allow \(site) to \(request.permissions.map(\.request).formatted(.list(type: .and)))", "click Allow in Artemis if they want it")
+        } else if let task = AgentBridge.shared.task(of: tab.id), let question = task.pendingPermission(for: tab.id) {
+            asked = ("answer \"\(question.title)\"", "click Allow or Don't Allow in Artemis")
         } else {
             return nil
         }
@@ -613,9 +674,11 @@ final class AgentBridge {
     ) async throws -> (what: String, leads: String, typed: String) {
         // `uid` empty for the focused element
         func element(_ verb: String, _ typed: String = "", uid: String? = nil) async throws -> (what: String, leads: String, typed: String) {
+            let resolvedUID = try uid ?? Self.required(arguments["uid"] as? String, "uid")
+            let target = resolvedUID.isEmpty ? (frame: nil as WKFrameInfo?, offset: CGPoint.zero) : frameTarget(for: resolvedUID, in: tab)
             let said = try await Self.page(tab, "return A.describe(uid, enters);", [
-                "uid": try uid ?? Self.required(arguments["uid"] as? String, "uid"), "enters": arguments["key"] as? String == "Enter",
-            ]).split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                "uid": resolvedUID, "enters": arguments["key"] as? String == "Enter",
+            ], frame: target.frame).split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             return ("\(verb) \(said[0])", said.count > 1 ? said[1] : "", typed)
         }
         switch name {
@@ -707,7 +770,7 @@ final class AgentBridge {
     /// `stillReachable` throws once the tab has left what the caller may touch; asked after each wait
     private func perform(
         _ name: String, _ arguments: [String: Any], on tab: BrowserTab, in space: Space, manager: TabManager,
-        stillReachable: () throws -> Void
+        stillReachable: () throws -> Void, isExternal: Bool
     ) async throws -> [String: Any] {
         try Self.isWeb(tab)
         switch name {
@@ -715,7 +778,9 @@ final class AgentBridge {
             manager.focus(tab)
             return Self.text("Showing the tab.")
         case "close_tab":
-            guard !tab.isPinned else { throw AgentFailure("Pinned tabs belong to the user and can't be closed by agents.") }
+            guard !tab.isPinned, !tab.isEssential else {
+                throw AgentFailure("Pinned tabs and favourites belong to the user and can't be closed by agents.")
+            }
             manager.close(tab)
             return Self.text("Closed.")
         case "navigate":
@@ -730,6 +795,12 @@ final class AgentBridge {
             }
             await tab.settle { Self.waiting(on: tab) != nil }
             return Self.text(Self.json(info(tab, in: space, manager: manager)))
+        case "get_cookies":
+            return try await performGetCookies(on: tab, arguments: arguments)
+        case "set_cookies":
+            return try await performSetCookies(on: tab, arguments: arguments)
+        case "delete_cookies":
+            return try await performDeleteCookies(on: tab, arguments: arguments)
         default:
             break
         }
@@ -738,38 +809,37 @@ final class AgentBridge {
         await tab.wake()
         // again once awake, which can take 15 s
         try stillReachable()
-        let uid = arguments["uid"] as? String
         switch name {
         case "take_snapshot":
-            return Self.text(try await Self.page(tab, "return A.snapshot();"))
-        case "click", "hover":
-            let text = try await Self.page(tab, "return A.\(name)(uid);", ["uid": try Self.required(uid, "uid")])
-            if name == "click" { await tab.settle { Self.waiting(on: tab) != nil } }
-            return Self.text(text)
+            return Self.text(try await takeSnapshot(on: tab, arguments: arguments).text)
+        case "click":
+            return Self.text(try await performClick(on: tab, arguments: arguments, preferNative: isExternal))
+        case "hover":
+            return Self.text(try await performHover(on: tab, arguments: arguments, preferNative: isExternal))
         case "fill":
-            let value = try Self.required(arguments["value"] as? String, "value")
-            return Self.text(try await Self.page(
-                tab, "return A.fill(uid, value);", ["uid": try Self.required(uid, "uid"), "value": value]))
+            return Self.text(try await performFill(on: tab, arguments: arguments, preferNative: isExternal))
         case "type_text":
-            let text = try Self.required(arguments["text"] as? String, "text")
-            return Self.text(try await Self.page(tab, "return A.typeText(text);", ["text": text]))
+            return Self.text(try await performTypeText(on: tab, arguments: arguments, preferNative: isExternal))
         case "press_key":
-            let key = try Self.required(arguments["key"] as? String, "key")
-            let modifiers = arguments["modifiers"] as? [String] ?? []
-            let text = try await Self.page(
-                tab, "return A.pressKey(key, modifiers);", ["key": key, "modifiers": modifiers])
-            await tab.settle { Self.waiting(on: tab) != nil }
-            return Self.text(text)
+            return Self.text(try await performPressKey(on: tab, arguments: arguments, preferNative: isExternal))
         case "scroll":
-            return Self.text(try await Self.page(
-                tab, "return A.scroll(uid, dy);",
-                ["uid": uid ?? NSNull(), "dy": (arguments["dy"] as? NSNumber) ?? NSNull()]))
+            return Self.text(try await performScroll(on: tab, arguments: arguments, preferNative: isExternal))
         case "screenshot":
-            return ["content": [["type": "image", "data": try await Self.screenshot(tab), "mimeType": "image/png"]]]
+            return try await performScreenshot(on: tab, arguments: arguments, allowDiskWrite: isExternal)
+        case "annotated_screenshot":
+            return try await performAnnotatedScreenshot(on: tab, arguments: arguments)
+        case "pdf":
+            return try await performPDF(on: tab, arguments: arguments)
+        case "upload_files":
+            return try await performUploadFiles(on: tab, arguments: arguments)
+        case "download_url":
+            return try await performDownloadURL(on: tab, arguments: arguments)
+        case "console_messages":
+            return try await performConsoleMessages(on: tab, arguments: arguments)
+        case "network_requests":
+            return try await performNetworkRequests(on: tab, arguments: arguments)
         case "wait_for":
-            return Self.text(try await Self.wait(
-                for: arguments["text"] as? String, in: tab,
-                timeout: max(0, min((arguments["timeout_ms"] as? Double) ?? 10_000, 60_000))))
+            return Self.text(try await performWaitFor(on: tab, arguments: arguments))
         case "evaluate_script":
             guard allowsScripts else {
                 throw AgentFailure("Running scripts is off. The user can allow it in Artemis › Settings › Intelligence › “Let agents run scripts in pages”.")
@@ -784,7 +854,7 @@ final class AgentBridge {
 
     // MARK: - Helpers
 
-    private func space(_ arguments: [String: Any]) throws -> Space {
+    func space(_ arguments: [String: Any]) throws -> Space {
         let key = try Self.required(arguments["space"] as? String, "space")
         guard let space = reachableSpaces.first(where: {
             $0.id.uuidString.caseInsensitiveCompare(key) == .orderedSame
@@ -794,7 +864,7 @@ final class AgentBridge {
     }
 
     /// a task reaches its own tabs wherever they are, never one in a locked space or another profile
-    private func resolveTab(_ arguments: [String: Any], for session: AgentSession) throws -> (BrowserTab, Space) {
+    func resolveTab(_ arguments: [String: Any], for session: AgentSession) throws -> (BrowserTab, Space) {
         let raw = try Self.required(arguments["tab"] as? String, "tab")
         let task = session.task
         let all = spaces(for: task).flatMap { space in space.tabs.map { (tab: $0, space: space) } } + favourites(of: task)
@@ -813,7 +883,7 @@ final class AgentBridge {
         return profile.essentials.filter { task.tabs.contains($0.id) }.map { ($0, task.space) }
     }
 
-    private func touch(_ tab: BrowserTab, by session: AgentSession) {
+    func touch(_ tab: BrowserTab, by session: AgentSession) {
         tab.agentName = session.task == nil ? session.name : "Agent"
         session.touched.insert(tab.id)
         AgentDriving.shared.drove(tab.id)
@@ -837,7 +907,7 @@ final class AgentBridge {
         return try await task.value
     }
 
-    private func info(_ tab: BrowserTab, in space: Space, manager: TabManager) -> [String: Any] {
+    func info(_ tab: BrowserTab, in space: Space, manager: TabManager) -> [String: Any] {
         var info: [String: Any] = [
             "id": tab.id.uuidString, "space": space.name, "title": tab.displayTitle,
             "url": Self.location(of: tab)?.absoluteString ?? NSNull(), "isPinned": tab.isPinned,
@@ -857,12 +927,12 @@ final class AgentBridge {
         }
     }
 
-    private static func required<T>(_ value: T?, _ key: String) throws -> T {
+    static func required<T>(_ value: T?, _ key: String) throws -> T {
         guard let value else { throw AgentFailure("Missing `\(key)`.") }
         return value
     }
 
-    private static func webURL(_ raw: Any?) throws -> URL {
+    static func webURL(_ raw: Any?) throws -> URL {
         guard let raw = raw as? String, let url = URL(string: raw),
             ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host() != nil
         else { throw AgentFailure("Agents can only open http and https URLs.") }
@@ -877,10 +947,24 @@ final class AgentBridge {
 
     /// the call's answer, or the user wait it ran into: a page dialog holds the page's scripts, and
     /// the call's answer with them, until the user answers it
-    private static func page(
-        _ tab: BrowserTab, _ call: String, _ arguments: [String: Any] = [:], world: WKContentWorld = AgentPage.world
+    static func page(
+        _ tab: BrowserTab, _ call: String, _ arguments: [String: Any] = [:],
+        frame: WKFrameInfo? = nil, world: WKContentWorld? = nil
     ) async throws -> String {
-        let source = world == AgentPage.world ? AgentPage.library + call : call
+        let resolvedWorld = world ?? AgentPage.world
+        let isAgentWorld = resolvedWorld == AgentPage.world
+        let firstSource = isAgentWorld ? AgentPage.fastPrefix + call : call
+        let first = try await runJS(tab, firstSource, arguments, frame: frame, world: resolvedWorld)
+        if isAgentWorld, first == AgentPage.needsInitSentinel {
+            return try await runJS(tab, AgentPage.library + call, arguments, frame: frame, world: resolvedWorld)
+        }
+        return first
+    }
+
+    private static func runJS(
+        _ tab: BrowserTab, _ source: String, _ arguments: [String: Any],
+        frame: WKFrameInfo?, world: WKContentWorld
+    ) async throws -> String {
         let latch = Latch()
         return try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
             func finish(_ result: Result<String, Error>) {
@@ -890,7 +974,8 @@ final class AgentBridge {
             }
             Task { @MainActor in
                 do {
-                    let value = try await tab.webView.callAsyncJavaScript(source, arguments: arguments, contentWorld: world)
+                    let value = try await tab.webView.callAsyncJavaScript(
+                        source, arguments: arguments, in: frame, contentWorld: world)
                     finish(.success(value as? String ?? "\(value ?? "null")"))
                 } catch {
                     let message = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
@@ -906,61 +991,15 @@ final class AgentBridge {
         }
     }
 
-    private static func wait(for text: String?, in tab: BrowserTab, timeout milliseconds: Double) async throws -> String {
-        let deadline = Date(timeIntervalSinceNow: milliseconds / 1000)
-        let check = "return String(text == null ? document.readyState === 'complete' : (document.body?.innerText ?? '').includes(text));"
-        var asked = false
-        while Date() < deadline {
-            if waiting(on: tab) != nil {
-                asked = true
-            } else if !tab.webView.isLoading, (try? await page(tab, check, ["text": text ?? NSNull()])) == "true" {
-                let found = text.map { "Found “\($0)”." } ?? "The page has finished loading."
-                return asked ? "The user has answered Artemis's prompt. " + found : found
-            }
-            try await Task.sleep(for: .milliseconds(250))
-        }
-        if let wait = waiting(on: tab) {
-            throw AgentFailure("Still waiting after \(Int(milliseconds))ms. " + wait.message, waitsOnUser: true)
-        }
-        throw AgentFailure("Timed out after \(Int(milliseconds))ms waiting for \(text.map { "“\($0)”" } ?? "the page to load").")
-    }
-
-    private static func screenshot(_ tab: BrowserTab) async throws -> String {
-        let image = try await tab.webView.takeSnapshot(configuration: nil)
-        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-            let png = await png(cgImage)
-        else { throw AgentFailure("The tab couldn't be captured.") }
-        return png
-    }
-
-    /// base64 PNG, at most 1600px wide
-    @concurrent nonisolated private static func png(_ image: CGImage) async -> String? {
-        var image = image
-        if image.width > 1600, let context = CGContext(
-            data: nil, width: 1600, height: image.height * 1600 / image.width, bitsPerComponent: 8,
-            bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        {
-            context.interpolationQuality = .high
-            context.draw(image, in: CGRect(x: 0, y: 0, width: context.width, height: context.height))
-            image = context.makeImage() ?? image
-        }
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
-        else { return nil }
-        CGImageDestinationAddImage(destination, image, nil)
-        return CGImageDestinationFinalize(destination) ? (data as Data).base64EncodedString() : nil
-    }
-
-    private static func text(_ text: String) -> [String: Any] {
+    static func text(_ text: String) -> [String: Any] {
         ["content": [["type": "text", "text": text]]]
     }
 
-    private static func failure(_ text: String) -> [String: Any] {
+    static func failure(_ text: String) -> [String: Any] {
         ["content": [["type": "text", "text": text]], "isError": true]
     }
 
-    private static func json(_ object: Any) -> String {
+    static func json(_ object: Any) -> String {
         let data = try? JSONSerialization.data(
             withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return data.map { String(decoding: $0, as: UTF8.self) } ?? "null"
