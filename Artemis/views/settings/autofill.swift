@@ -36,13 +36,15 @@ struct AutofillSettings: View {
                     .settingsAnchor(.addresses)
             }
 
-            SettingsCard(title: "Cards", info: "Card numbers are kept in your keychain. Security codes are never saved.") {
+            SettingsCard(title: "Cards", info: "Card numbers and optional security codes are kept in your keychain.") {
                 ForEach(store.cards(in: profileID)) { card in
                     savedRow(
                         card.label, card.holder.isEmpty ? "Expires \(card.expiry)" : "\(card.holder), expires \(card.expiry)",
                         edit: { open(card) }
                     ) {
-                        if confirmDelete("Delete \(card.label)?", "Its number is removed from your keychain.") { store.delete(card) }
+                        if confirmDelete("Delete \(card.label)?", "Its number and security code are removed from your keychain.") {
+                            store.delete(card)
+                        }
                     }
                 }
                 Button("Add Card…") {
@@ -263,10 +265,19 @@ private struct CardEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var card: SavedCard
     @State private var number = ""
+    @State private var securityCode = ""
     @State private var refused = false
-    @FocusState private var editingNumber: Bool
+    @FocusState private var editingField: Field?
+
+    private enum Field { case number, cvc }
 
     private var isNew: Bool { !AutofillStore.shared.cards.contains { $0.id == card.id } }
+    private var editingNumber: Bool { editingField == .number }
+    private var editingCVC: Bool { editingField == .cvc }
+    private var detectedBrand: CardBrand {
+        let digits = number.filter(\.isNumber)
+        return digits.isEmpty ? card.brand : CardBrand(number: digits)
+    }
     private var years: [Int] {
         let now = Calendar.current.component(.year, from: Date())
         return Array(Set(Array(now...(now + 15)) + [card.expiryYear])).sorted()
@@ -288,10 +299,27 @@ private struct CardEditor: View {
             set: { if editingNumber { number = CardBrand.grouped($0) } })
     }
 
+    /// masked when unfocused so onlookers never read the code at rest
+    private var shownSecurityCode: Binding<String> {
+        Binding(
+            get: {
+                guard !editingCVC, !securityCode.isEmpty else { return securityCode }
+                return String(repeating: "•", count: securityCode.count)
+            },
+            set: { if editingCVC { securityCode = String($0.filter(\.isNumber).prefix(4)) } })
+    }
+
+    private var isCVCValid: Bool {
+        securityCode.isEmpty || CardBrand.isValidSecurityCode(securityCode)
+    }
+
     private var problem: String? {
         let digits = number.filter(\.isNumber)
         let finished = !editingNumber || digits.count >= CardBrand(number: digits).lengths.last ?? 19
         if !digits.isEmpty, finished, !CardBrand.isValid(digits) { return "That isn't a valid card number." }
+        if !securityCode.isEmpty, !editingCVC, !CardBrand.isValidSecurityCode(securityCode) {
+            return "Security code must be 3 or 4 digits."
+        }
         return card.isExpired ? "This card has expired." : nil
     }
 
@@ -299,8 +327,9 @@ private struct CardEditor: View {
         VStack(spacing: 0) {
             Form {
                 Section {
+                    TextField("Nickname (optional)", text: $card.nickname, prompt: Text("Personal Visa"))
                     TextField("Card number", text: shownNumber, prompt: Text(isNew ? "" : "•••• \(card.last4)"))
-                        .focused($editingNumber)
+                        .focused($editingField, equals: .number)
                     TextField("Name on card", text: $card.holder)
                     LabeledContent("Expiry") {
                         HStack(spacing: 6) {
@@ -316,6 +345,12 @@ private struct CardEditor: View {
                         }
                         .labelsHidden()
                     }
+                    TextField(
+                        "Security code (optional)",
+                        text: shownSecurityCode,
+                        prompt: Text(detectedBrand == .amex ? "4 digits" : "3 digits")
+                    )
+                    .focused($editingField, equals: .cvc)
                 }
             }
             .modifier(FittedForm())
@@ -330,10 +365,15 @@ private struct CardEditor: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    if AutofillStore.shared.save(card, number: number.isEmpty ? nil : number) { dismiss() } else { refused = true }
+                    let saved = AutofillStore.shared.saveCard(
+                        card,
+                        number: number.isEmpty ? nil : number,
+                        nickname: card.nickname,
+                        securityCode: securityCode.isEmpty ? nil : securityCode)
+                    if saved { dismiss() } else { refused = true }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled((number.isEmpty ? isNew : !CardBrand.isValid(number)) || card.isExpired)
+                .disabled((number.isEmpty ? isNew : !CardBrand.isValid(number)) || !isCVCValid || card.isExpired)
             }
             .padding()
         }
@@ -341,6 +381,11 @@ private struct CardEditor: View {
         .presentationSizing(.fitted)
         .background(CaptureShield())
         // opened only through a cards check
-        .onAppear { if !isNew { number = CardBrand.grouped(AutofillStore.shared.number(for: card) ?? "") } }
+        .onAppear {
+            if !isNew {
+                number = CardBrand.grouped(AutofillStore.shared.number(for: card) ?? "")
+                securityCode = card.hasSecurityCode ? (AutofillStore.shared.securityCode(for: card) ?? "") : ""
+            }
+        }
     }
 }

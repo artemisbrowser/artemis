@@ -300,6 +300,22 @@ final class TabManager {
     var renamingTab: BrowserTab?
     /// the new-space creator is up; it is the only way a space is created
     var isSpaceCreatorVisible = false
+    /// the Payment Card Vault popover is open
+    var isCardVaultOpen = false
+
+    func openCardVault() {
+        guard !SpaceLock.shared.isLocked(currentSpace) else { return }
+        if isSidebarCollapsed, !BrowserToolbar.isShown { sidebarPeekRequest += 1 }
+        isCardVaultOpen = true
+    }
+
+    func toggleCardVault() {
+        if isCardVaultOpen {
+            isCardVaultOpen = false
+        } else {
+            openCardVault()
+        }
+    }
     /// a window drag is in flight: the floating sidebar must not read the window
     /// moving under a still pointer as the pointer leaving
     var isDraggingWindow = false

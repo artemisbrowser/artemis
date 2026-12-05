@@ -286,6 +286,14 @@ struct ArtemisApp: App {
                     NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
                 }
                 .keyboardShortcut("v", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Payment Card Vault…") {
+                    shown(tabManager).toggleCardVault()
+                }
+                .keyboardShortcut("y", modifiers: [.command, .option])
+                .disabled(SpaceLock.shared.isLocked(tabManager.currentSpace))
             }
 
             CommandGroup(replacing: .sidebar) {}

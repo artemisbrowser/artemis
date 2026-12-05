@@ -650,6 +650,15 @@ struct CommandBarEngine {
                 id: "passwords", title: "Passwords", symbol: "key",
                 keywords: ["logins", "passkeys", "keychain", "credentials", "accounts"],
                 run: { ProfilesNavigator.show(.passwords, for: manager.currentProfile.id) }),
+            CommandAction(
+                id: "card-vault", title: "Payment Card Vault", symbol: "creditcard",
+                keywords: ["cards", "cards vault", "credit card", "debit card", "checkout", "pay", "autofill", "cvc", "cvv"],
+                run: {
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(120))
+                        manager.openCardVault()
+                    }
+                }),
         ]
         if BoostInjection.isAvailable {
             out.append(CommandAction(

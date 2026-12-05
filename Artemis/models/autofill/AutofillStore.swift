@@ -102,6 +102,15 @@ nonisolated enum CardBrand: String, Codable, CaseIterable {
         }
     }
 
+    /// standard security code digit count printed on this network's cards
+    var securityCodeLength: Int { self == .amex ? 4 : 3 }
+
+    /// three or four digits, with optional surrounding whitespace
+    static func isValidSecurityCode(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        return (3...4).contains(trimmed.count) && trimmed.allSatisfy(\.isNumber)
+    }
+
     /// the digits spaced as printed on the card (Amex 4-6-5, 14-digit Diners 4-6-4, else fours);
     /// digits past what the card can hold are dropped
     static func grouped(_ number: String) -> String {
@@ -130,16 +139,18 @@ nonisolated enum CardBrand: String, Codable, CaseIterable {
     }
 }
 
-/// a payment card's display details; its number is a Keychain item of its own and no security code is ever kept
+/// a payment card's display details; its number and optional security code live in Keychain
 nonisolated struct SavedCard: Codable, Identifiable, Hashable {
     var id = UUID()
+    var nickname = ""
     var holder = ""
-    /// 1–12
+    /// 1-12
     var expiryMonth: Int
     /// four digits
     var expiryYear: Int
     var brand: CardBrand
     var last4: String
+    var hasSecurityCode = false
     var created = Date()
     var updated = Date()
     var lastUsed: Date?
@@ -147,11 +158,39 @@ nonisolated struct SavedCard: Codable, Identifiable, Hashable {
     var profileID: UUID?
 
     var profile: UUID { profileID ?? Profile.defaultID }
-    var label: String { "\(brand.name) •••• \(last4)" }
+    var displayName: String { nickname.isEmpty ? brand.name : nickname }
+    var label: String { "\(displayName) •••• \(last4)" }
+    var maskedNumber: String {
+        brand == .amex ? "•••• •••••• •\(last4)" : "•••• •••• •••• \(last4)"
+    }
     var expiry: String { String(format: "%02d/%02d", expiryMonth, expiryYear % 100) }
     var isExpired: Bool {
         let now = Calendar.current.dateComponents([.year, .month], from: Date())
         return (expiryYear, expiryMonth) < (now.year ?? 0, now.month ?? 0)
+    }
+
+    fileprivate enum CodingKeys: String, CodingKey {
+        case id, nickname, holder, expiryMonth, expiryYear, brand, last4, hasSecurityCode, created, updated, lastUsed,
+            profileID
+    }
+}
+
+nonisolated extension SavedCard {
+    /// decodes cards saved before `nickname` or `hasSecurityCode` existed
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        nickname = try c.decodeIfPresent(String.self, forKey: .nickname) ?? ""
+        holder = try c.decodeIfPresent(String.self, forKey: .holder) ?? ""
+        expiryMonth = try c.decode(Int.self, forKey: .expiryMonth)
+        expiryYear = try c.decode(Int.self, forKey: .expiryYear)
+        brand = try c.decode(CardBrand.self, forKey: .brand)
+        last4 = try c.decode(String.self, forKey: .last4)
+        hasSecurityCode = try c.decodeIfPresent(Bool.self, forKey: .hasSecurityCode) ?? false
+        created = try c.decodeIfPresent(Date.self, forKey: .created) ?? Date()
+        updated = try c.decodeIfPresent(Date.self, forKey: .updated) ?? Date()
+        lastUsed = try c.decodeIfPresent(Date.self, forKey: .lastUsed)
+        profileID = try c.decodeIfPresent(UUID.self, forKey: .profileID)
     }
 }
 
@@ -251,18 +290,72 @@ final class AutofillStore {
         persist()
     }
 
-    /// adds, or replaces the card with the same id; a nil `number` keeps the stored one. False when the
-    /// Keychain refused the number.
+    private nonisolated static func cvcKey(for id: UUID) -> String { "\(id.uuidString).cvc" }
+
+    private enum SecurityCodeChange {
+        case keep
+        case replace(String?)
+    }
+
+    /// adds, or replaces the card with the same id; a nil `number` keeps the stored one and any stored
+    /// security code stays untouched. False when the Keychain refused the number.
     @discardableResult
     func save(_ card: SavedCard, number: String?) -> Bool {
+        saveCard(card, number: number, nickname: nil, securityCodeChange: .keep)
+    }
+
+    /// adds or updates a card with optional nickname and optional Keychain-backed security code;
+    /// a nil or empty `securityCode` clears any previously stored code
+    @discardableResult
+    func saveCard(_ card: SavedCard, number: String?, nickname: String, securityCode: String?) -> Bool {
+        saveCard(card, number: number, nickname: nickname, securityCodeChange: .replace(securityCode))
+    }
+
+    private func saveCard(
+        _ card: SavedCard, number: String?, nickname: String?, securityCodeChange: SecurityCodeChange
+    ) -> Bool {
         guard !isUnreadable else { return false }
+        let isNew = !cards.contains { $0.id == card.id }
         var card = card
-        if let number {
-            let digits = number.filter(\.isNumber)
-            let kept = Self.queue.sync { vault.put(card.id.uuidString, Data(digits.utf8)) }
-            guard kept else { return false }
+        if let nickname {
+            card.nickname = nickname.trimmingCharacters(in: .whitespaces)
+        } else {
+            card.nickname = card.nickname.trimmingCharacters(in: .whitespaces)
+        }
+        let numberDigits = number?.filter(\.isNumber)
+        let cardKey = card.id.uuidString
+        let cvcKey = Self.cvcKey(for: card.id)
+        let vault = vault
+        let ok: Bool = Self.queue.sync {
+            let previousNumber = (!isNew && numberDigits != nil) ? vault.read(cardKey) : nil
+            if let digits = numberDigits {
+                guard vault.put(cardKey, Data(digits.utf8)) else { return false }
+            }
+            switch securityCodeChange {
+            case .keep:
+                break
+            case .replace(let raw):
+                let digits = (raw ?? "").filter(\.isNumber)
+                if digits.isEmpty {
+                    vault.delete(cvcKey)
+                } else if !vault.put(cvcKey, Data(digits.utf8)) {
+                    if let previousNumber {
+                        _ = vault.put(cardKey, previousNumber)
+                    } else if isNew, numberDigits != nil {
+                        vault.delete(cardKey)
+                    }
+                    return false
+                }
+            }
+            return true
+        }
+        guard ok else { return false }
+        if let digits = numberDigits {
             card.brand = CardBrand(number: digits)
             card.last4 = String(digits.suffix(4))
+        }
+        if case .replace(let raw) = securityCodeChange {
+            card.hasSecurityCode = !(raw ?? "").filter(\.isNumber).isEmpty
         }
         card.updated = Date()
         cards.removeAll { $0.id == card.id }
@@ -275,12 +368,21 @@ final class AutofillStore {
         cards.removeAll { $0.id == card.id }
         persist()
         let vault = vault
-        Self.queue.async { vault.delete(card.id.uuidString) }
+        let id = card.id
+        Self.queue.async {
+            vault.delete(id.uuidString)
+            vault.delete(Self.cvcKey(for: id))
+        }
     }
 
     /// the card's digits; callers check the device owner first
     func number(for card: SavedCard) -> String? {
         Self.queue.sync { vault.read(card.id.uuidString) }.flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// the card's stored security code, if any; callers check the device owner first
+    func securityCode(for card: SavedCard) -> String? {
+        Self.queue.sync { vault.read(Self.cvcKey(for: card.id)) }.flatMap { String(data: $0, encoding: .utf8) }
     }
 
     /// the profile's card with these digits
