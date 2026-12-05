@@ -1244,6 +1244,7 @@ enum SelfTest {
             ("fingerprintnoise", { await testFingerprintNoise(manager: manager) }),
             ("passkeyformat", { testPasskeyFormat() }),
             ("passwordstore", { await testPasswordStore() }),
+            ("applepasswordsimport", { await testApplePasswordsImport() }),
             ("passwordpages", { await testPasswordPages(manager: manager) }),
             ("autofillparse", { await testAutofillParse(manager: manager) }),
             ("autofillfill", { await testAutofillFill(manager: manager) }),
@@ -12927,6 +12928,222 @@ enum SelfTest {
                 && store.lookalike(of: "artemis-bank.com", in: UUID()) == nil,
             zip(fakes, warned).map { "\($0)=\($1)" }.joined(separator: " "))
         store.delete(bank)
+    }
+
+    private static func testApplePasswordsImport() async {
+        let store = PasswordStore.shared
+        let (autofill, restoreAutofill) = scratchAutofill()
+        defer { restoreAutofill() }
+        let scratch = Profile(name: "SelfTest Apple Passwords", icon: "key.fill")
+        BrowserCore.shared.profiles.append(scratch)
+        defer {
+            store.deleteAll(in: scratch.id)
+            BrowserCore.shared.profiles.removeAll { $0.id == scratch.id }
+        }
+
+        let rfc = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        let at59 = Date(timeIntervalSince1970: 59)
+
+        // Apple Passwords CSV with UTF-8 BOM, quoted header, multi-line quoted notes, multiple URLs, and TOTP
+        let expectedNote = "Line 1, with comma\nLine 2 \"quoted\"\nRecovery: 1234"
+        let csv = "\u{FEFF}\"Title\",\"URL\",\"Username\",\"Password\",\"Notes\",\"OTPAuth\"\r\n"
+            + "\"Apple Test Vault\",\"https://primary.applecsv.example/login, https://alt.applecsv.example/signin\","
+            + "\"alice@example.com\",\"s3cr3t!\",\"Line 1, with comma\r\nLine 2 \"\"quoted\"\"\r\nRecovery: 1234\","
+            + "\"otpauth://totp/Vault:alice?secret=\(rfc)&digits=6&period=30\"\r\n"
+
+        let csvFirst = try? await ApplePasswordsImport.importCSV(csv, into: scratch.id, passwordStore: store)
+        let csvAgain = try? await ApplePasswordsImport.importCSV(csv, into: scratch.id, passwordStore: store)
+        let primary = store.logins(in: scratch.id).first { $0.origin == "https://primary.applecsv.example" }
+        let secondary = store.logins(in: scratch.id).first { $0.origin == "https://alt.applecsv.example" }
+        record(
+            "apple passwords csv: BOM, title, multi-line quoted notes, multiple URLs, TOTP and idempotent re-import",
+            csvFirst?.passwordsImported == 2 && csvFirst?.totpImported == 2 && csvFirst?.notesImported == 2
+                && csvFirst?.skipped == 0
+                && csvAgain?.passwordsImported == 0 && csvAgain?.passwordsUpdated == 0 && csvAgain?.skipped == 2
+                && primary?.title == "Apple Test Vault" && secondary?.title == "Apple Test Vault"
+                && primary?.notes == expectedNote && secondary?.notes == expectedNote
+                && primary.flatMap(store.oneTimeCode(for:))?.code(at: at59) == "287082",
+            "first=\(String(describing: csvFirst)) again=\(String(describing: csvAgain)) notes=\(String(describing: primary?.notes))")
+
+        // FIDO CXF 1.0 JSON with basic-auth + totp + note + P-256 passkey + invalid passkey + credit-card + standalone note
+        let pk = P256.Signing.PrivateKey()
+        let credID = Data("selftest-cxf-cred-id".utf8).base64URL
+        let userHandle = Data("selftest-cxf-user".utf8).base64URL
+        let cxfObject: [String: Any] = [
+            "version": ["major": 1, "minor": 0],
+            "exporterName": "Apple Passwords",
+            "timestamp": 1_760_000_000,
+            "accounts": [
+                [
+                    "id": "acct-1",
+                    "userName": "alice@icloud.com",
+                    "items": [
+                        [
+                            "id": "item-login",
+                            "title": "Code Host",
+                            "scope": ["urls": ["https://git.cxf.example/login"]],
+                            "credentials": [
+                                [
+                                    "type": "basic-auth",
+                                    "userName": ["id": "u1", "fieldType": "string", "value": "octocat"],
+                                    "password": ["id": "p1", "fieldType": "concealed-string", "value": "gh-secret"],
+                                ],
+                                [
+                                    "type": "totp",
+                                    "secret": rfc,
+                                    "period": 30,
+                                    "digits": 6,
+                                    "algorithm": "sha1",
+                                    "issuer": "Code Host",
+                                ],
+                                [
+                                    "type": "note",
+                                    "content": ["id": "n1", "fieldType": "string", "value": "Backup note line 1\nLine 2"],
+                                ],
+                            ],
+                        ],
+                        [
+                            "id": "item-passkey",
+                            "title": "Passkey Site",
+                            "credentials": [
+                                [
+                                    "type": "passkey",
+                                    "credentialId": credID,
+                                    "rpId": "passkey.cxf.example",
+                                    "userName": "octocat",
+                                    "userDisplayName": "Octo Cat",
+                                    "userHandle": userHandle,
+                                    "key": pk.derRepresentation.base64URL,
+                                ],
+                            ],
+                        ],
+                        [
+                            "id": "item-bad-passkey",
+                            "title": "Unsupported Key",
+                            "credentials": [
+                                [
+                                    "type": "passkey",
+                                    "credentialId": Data("bad-key-cred".utf8).base64URL,
+                                    "rpId": "badkey.cxf.example",
+                                    "userName": "nobody",
+                                    "userHandle": userHandle,
+                                    "key": Data("not-a-p256-key".utf8).base64URL,
+                                ],
+                            ],
+                        ],
+                        [
+                            "id": "item-card",
+                            "title": "Personal Visa",
+                            "credentials": [
+                                [
+                                    "type": "credit-card",
+                                    "number": "4111 1111 1111 1111",
+                                    "fullName": "Ada Lovelace",
+                                    "expiryDate": "2029-12",
+                                    "verificationNumber": "123",
+                                ],
+                            ],
+                        ],
+                        [
+                            "id": "item-note-only",
+                            "title": "Standalone Note",
+                            "credentials": [
+                                [
+                                    "type": "note",
+                                    "content": ["value": "Door code 4242"],
+                                ],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        let cxfData = (try? JSONSerialization.data(withJSONObject: cxfObject)) ?? Data()
+        let cxfFirst = try? await ApplePasswordsImport.importCXF(
+            cxfData, into: scratch.id, passwordStore: store, autofillStore: autofill)
+        let cxfAgain = try? await ApplePasswordsImport.importCXF(
+            cxfData, into: scratch.id, passwordStore: store, autofillStore: autofill)
+        let cxfLogin = store.logins(in: scratch.id).first { $0.origin == "https://git.cxf.example" }
+        let cxfPasskey = store.passkeys(in: scratch.id).first { $0.id == credID }
+        let passkeySigns: Bool = {
+            guard let cxfPasskey, let blob = store.passkeyKey(cxfPasskey) else { return false }
+            let auth = Passkeys.authenticatorData(rpID: cxfPasskey.rpID, verified: true)
+            let client = Passkeys.clientDataJSON(type: "webauthn.get", challenge: "abc", origin: "https://passkey.cxf.example")
+            guard let sig = try? Passkeys.sign(authData: auth, clientData: client, blob: blob, enclave: cxfPasskey.enclave),
+                let parsedSig = try? P256.Signing.ECDSASignature(derRepresentation: sig)
+            else { return false }
+            return pk.publicKey.isValidSignature(parsedSig, for: auth + Data(SHA256.hash(data: client)))
+        }()
+        let cxfCard = autofill.cards(in: scratch.id).first { $0.last4 == "1111" }
+        record(
+            "apple passwords cxf: imports login, TOTP, note, P-256 passkey and card; warns on skipped items and deduplicates",
+            cxfFirst?.passwordsImported == 1 && cxfFirst?.totpImported == 1 && cxfFirst?.notesImported == 1
+                && cxfFirst?.passkeysImported == 1 && cxfFirst?.cardsImported == 1 && cxfFirst?.skipped == 2
+                && cxfFirst?.warnings.count == 2
+                && cxfAgain?.passwordsImported == 0 && cxfAgain?.passwordsUpdated == 0
+                && cxfAgain?.passkeysImported == 0 && cxfAgain?.cardsImported == 0 && cxfAgain?.skipped == 5
+                && cxfLogin?.title == "Code Host" && cxfLogin?.notes == "Backup note line 1\nLine 2"
+                && cxfLogin.flatMap(store.oneTimeCode(for:))?.code(at: at59) == "287082"
+                && passkeySigns
+                && cxfCard?.holder == "Ada Lovelace" && cxfCard?.expiryMonth == 12 && cxfCard?.expiryYear == 2029
+                && cxfCard.flatMap(autofill.number(for:)) == "4111111111111111",
+            "first=\(String(describing: cxfFirst)) again=\(String(describing: cxfAgain)) passkeySigns=\(passkeySigns)")
+
+        // malformed, non-CXF, and oversized payloads are rejected cleanly
+        var malformedRejected = false
+        do {
+            _ = try await ApplePasswordsImport.importCXF(
+                Data("{not json".utf8), into: scratch.id, passwordStore: store, autofillStore: autofill)
+        } catch ApplePasswordsImportError.unrecognizedFormat {
+            malformedRejected = true
+        } catch {}
+
+        var nonCXFRejected = false
+        do {
+            _ = try await ApplePasswordsImport.importCXF(
+                Data("{\"history\":[]}".utf8), into: scratch.id, passwordStore: store, autofillStore: autofill)
+        } catch ApplePasswordsImportError.unrecognizedFormat {
+            nonCXFRejected = true
+        } catch {}
+
+        var oversizedRejected = false
+        do {
+            let huge = Data(count: ApplePasswordsImport.maxFileBytes + 1)
+            _ = try await ApplePasswordsImport.importCXF(
+                huge, into: scratch.id, passwordStore: store, autofillStore: autofill)
+        } catch ApplePasswordsImportError.fileTooLarge {
+            oversizedRejected = true
+        } catch {}
+        record(
+            "apple passwords cxf: malformed, non-CXF, and oversized files are rejected",
+            malformedRejected && nonCXFRejected && oversizedRejected,
+            "malformed=\(malformedRejected) nonCXF=\(nonCXFRejected) oversized=\(oversizedRejected)")
+
+        // Apple Passwords / Safari ZIP archive containing Passwords.csv and History.json
+        let workDir = FileManager.default.temporaryDirectory.appending(path: "apple-pw-zip-\(UUID().uuidString)")
+        let srcDir = workDir.appending(path: "src")
+        let zipURL = workDir.appending(path: "SafariExport.zip")
+        defer { try? FileManager.default.removeItem(at: workDir) }
+        try? FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        let zipCSV = "Title,URL,Username,Password,Notes,OTPAuth\nZipSite,https://zip.apple.example/,zipuser,zippw,From zip,\n"
+        try? Data(zipCSV.utf8).write(to: srcDir.appending(path: "Passwords.csv"))
+        try? Data("{\"history\":[]}".utf8).write(to: srcDir.appending(path: "History.json"))
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--norsrc", srcDir.path, zipURL.path]
+        let zipped = (try? ditto.run()) != nil
+        if zipped { ditto.waitUntilExit() }
+        let zipReport =
+            zipped && ditto.terminationStatus == 0
+            ? try? await ApplePasswordsImport.importFile(
+                zipURL, into: scratch.id, passwordStore: store, autofillStore: autofill)
+            : nil
+        let zipLogin = store.logins(in: scratch.id).first { $0.origin == "https://zip.apple.example" }
+        record(
+            "apple passwords zip: imports Passwords.csv from an archive while ignoring non-CXF JSON",
+            zipReport?.passwordsImported == 1 && zipReport?.notesImported == 1
+                && zipLogin?.title == "ZipSite" && zipLogin?.notes == "From zip",
+            "report=\(String(describing: zipReport))")
     }
 
     // MARK: - Autofill

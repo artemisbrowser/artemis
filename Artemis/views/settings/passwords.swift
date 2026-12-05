@@ -18,6 +18,7 @@ struct PasswordsSettings: View {
     @State private var openSite: String?
     @State private var status: String?
     @State private var editingRecipe: PasswordRecipe?
+    @State private var showingAppleImport = false
     private var store: PasswordStore { .shared }
     private var logins: [SavedLogin] { store.logins(in: profileID) }
     private var passkeys: [SavedPasskey] { store.passkeys(in: profileID) }
@@ -28,7 +29,13 @@ struct PasswordsSettings: View {
         guard !q.isEmpty else { return all }
         return all.filter { site in
             site.domain.localizedCaseInsensitiveContains(q)
-                || site.accounts.contains { $0.name.localizedCaseInsensitiveContains(q) }
+                || site.accounts.contains { account in
+                    account.name.localizedCaseInsensitiveContains(q)
+                        || account.logins.contains {
+                            $0.title?.localizedCaseInsensitiveContains(q) == true
+                                || $0.notes?.localizedCaseInsensitiveContains(q) == true
+                        }
+                }
         }
     }
 
@@ -53,6 +60,11 @@ struct PasswordsSettings: View {
             page
         }
         .sheet(item: $editingRecipe) { PasswordRecipeEditor(recipe: $0) }
+        .sheet(isPresented: $showingAppleImport) {
+            ApplePasswordsImportSheet(profileID: profileID) { report in
+                status = report.summaryLine
+            }
+        }
     }
 
     private var page: some View {
@@ -166,9 +178,11 @@ struct PasswordsSettings: View {
 
             SettingsCard(
                 title: "Import & Export",
-                info: "Put a CSV from another browser or password manager in Downloads, then import it into this profile. Verification codes come too, and exports save there as plain text."
+                info: "Import from Apple Passwords (.csv, .json, or .zip) or a CSV from another browser or password manager. Verification codes, notes, and compatible passkeys come too, and exports save to Downloads as plain text."
             ) {
                 HStack {
+                    Button("Import from Apple Passwords…") { showingAppleImport = true }
+                    Spacer()
                     Button("Import CSV…") { importCSV() }
                     Button("Export CSV…") { Task { await exportCSV() } }
                         .disabled(logins.isEmpty)
@@ -193,44 +207,19 @@ struct PasswordsSettings: View {
 
     private func importCSV() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.commaSeparatedText, .plainText]
-        panel.message = "Choose a password export (.csv)."
+        panel.allowedContentTypes = [.commaSeparatedText, .json, .zip, .plainText]
+        panel.message = "Choose a password export (.csv, .json, or .zip)."
         // a picked file in iCloud-synced Documents can be refused (EPERM); Downloads is reliably readable
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].resolvingSymlinksInPath()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let text: String
-        do {
-            text = try Self.readText(url)
-        } catch {
-            let posix = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
-            if posix?.domain == NSPOSIXErrorDomain, posix?.code == Int(EPERM) {
-                return status = "macOS won't let Artemis read files in that folder. Move the export into Downloads and import it from there."
-            }
-            return status = "That file couldn't be read: \(error.localizedDescription)"
-        }
         Task {
-            guard let summary = await store.importCSV(text, into: profileID) else {
-                return status = "That file has no url and password columns, so nothing was imported."
+            do {
+                let report = try await ApplePasswordsImport.importFile(url, into: profileID)
+                status = report.summaryLine
+            } catch {
+                status = error.localizedDescription
             }
-            status = "Imported: \(summary.added) added, \(summary.updated) updated, \(summary.skipped) skipped."
         }
-    }
-
-    /// coordinated, so a file iCloud has offloaded is downloaded first; UTF-8, UTF-16 (BOM) or Windows-1252
-    private static func readText(_ url: URL) throws -> String {
-        var coordinationError: NSError?
-        var result: Result<Data, Error> = .failure(CocoaError(.fileReadUnknown))
-        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readable in
-            result = Result { try Data(contentsOf: readable) }
-        }
-        if let coordinationError { throw coordinationError }
-        let data = try result.get()
-        // without a byte-order mark almost any even-length bytes decode as UTF-16
-        let unicode = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
-        for encoding: String.Encoding in unicode ? [.utf16] : [.utf8, .windowsCP1252] {
-            if let text = String(data: data, encoding: encoding) { return text }
-        }
-        throw CocoaError(.fileReadInapplicableStringEncoding)
     }
 
     private func exportCSV() async {
@@ -673,6 +662,7 @@ private struct AccountCard: View {
     @State private var draftPassword = ""
     @State private var draftCode = ""
     @State private var scanNote: String?
+    @State private var draftTitle = ""
     @State private var draftNotes = ""
     @State private var draftSites: [String] = []
     @State private var newSite = ""
@@ -706,6 +696,11 @@ private struct AccountCard: View {
 
     private var viewer: some View {
         Section {
+            if let label = account.primary?.title, !label.isEmpty,
+                label.lowercased() != account.primary?.host.lowercased()
+            {
+                LabeledContent("Title") { CopyValue(value: label) }
+            }
             ForEach(Array(names.enumerated()), id: \.offset) { _, name in
                 LabeledContent(Self.kind(of: name)) { CopyValue(value: name) }
             }
@@ -740,8 +735,17 @@ private struct AccountCard: View {
                     Text(modified.formatted(.relative(presentation: .named))).foregroundStyle(.secondary)
                 }
             }
-            if let notes = account.primary?.notes {
-                Text(notes).foregroundStyle(.secondary).textSelection(.enabled)
+            if let notes = account.primary?.notes, !notes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Notes")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(notes)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } header: {
             HStack {
@@ -762,6 +766,7 @@ private struct AccountCard: View {
         draftPassword = password ?? ""
         draftCode = oneTimeCode?.setup ?? ""
         scanNote = nil
+        draftTitle = account.primary?.title ?? ""
         draftNotes = account.primary?.notes ?? ""
         draftSites = account.logins.map(\.host)
         newSite = ""
@@ -771,6 +776,11 @@ private struct AccountCard: View {
     @ViewBuilder
     private var editor: some View {
         Section {
+            LabeledContent("Title") {
+                TextField("Title", text: $draftTitle, prompt: Text("Optional label"))
+                    .multilineTextAlignment(.trailing)
+                    .labelsHidden()
+            }
             ForEach($draftNames) { $name in
                 let isFirst = name.id == draftNames.first?.id
                 LabeledContent(isFirst ? "Username" : Self.kind(of: name.text)) {
@@ -930,10 +940,13 @@ private struct AccountCard: View {
         let cleaned = draftNames.map { $0.text.trimmingCharacters(in: .whitespaces) }
         let draftUser = cleaned.first ?? ""
         let others = Array(cleaned.dropFirst().filter { !$0.isEmpty })
+        let cleanedTitle = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         var saved: [SavedLogin] = []
         for login in account.logins {
             if draftSites.contains(login.host) {
-                store.edit(login, username: draftUser, password: changedPassword, notes: draftNotes, otherNames: others)
+                store.edit(
+                    login, username: draftUser, password: changedPassword, notes: draftNotes, otherNames: others,
+                    title: cleanedTitle)
                 saved.append(login)
             } else {
                 store.delete(login)
@@ -944,7 +957,7 @@ private struct AccountCard: View {
             let added = store.save(
                 origin: "https://\(host)", username: draftUser, password: draftPassword,
                 in: account.logins.first?.profile ?? Profile.defaultID)
-            store.edit(added, username: draftUser, password: nil, notes: draftNotes, otherNames: others)
+            store.edit(added, username: draftUser, password: nil, notes: draftNotes, otherNames: others, title: cleanedTitle)
             saved.append(added)
         }
         // every website the account signs in on offers its code

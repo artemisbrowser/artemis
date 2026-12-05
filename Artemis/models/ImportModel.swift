@@ -182,9 +182,9 @@ final class ImportModel {
 
     func choosePasswordFile() {
         let panel = NSOpenPanel()
-        panel.message = "Choose the passwords CSV you exported."
+        panel.message = "Choose the passwords file (.csv, .json, or .zip) you exported."
         panel.directoryURL = Self.downloads
-        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.allowedContentTypes = [.commaSeparatedText, .json, .zip, .plainText]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         passwordFile = url
         selection.insert(.passwords)
@@ -392,11 +392,18 @@ final class ImportModel {
             }
         }
         if let passwordFile, let target = profiles.first(where: \.isDefault) ?? profiles.first {
-            if let text = Self.text(passwordFile) { await land(text, into: target) } else { failed = true }
+            do {
+                let report = try await ApplePasswordsImport.importFile(
+                    passwordFile, into: home(target).id, passwordStore: store)
+                taken += report.totalImported
+                skipped += report.skipped
+            } catch {
+                failed = true
+            }
         }
         var line = failed && taken == 0 ? "No passwords came in" : "\(Self.count(taken, "password")) into Artemis Passwords"
         if skipped > 0 { line += " (\(skipped) already there or unusable)" }
-        if passwordFile != nil, taken > 0 { line += ". Now delete the CSV file" }
+        if passwordFile != nil, taken > 0 { line += ". Now delete the exported file" }
         if loginsFile, !all.isEmpty {
             line += "; " + store.writePlaintext(
                 Self.csv(all), suggesting: "\(name.lowercased())-passwords.csv", count: all.count)

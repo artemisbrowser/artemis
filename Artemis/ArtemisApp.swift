@@ -777,8 +777,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppIconChoice.apply()
         WebApps.shared.start()
         SpotlightIndex.scheduleRefresh()
-        // Safari exports a quit or crash left unpacked
+        // Safari and Passwords exports a quit or crash left unpacked
         try? FileManager.default.removeItem(at: SafariImport.exports)
+        try? FileManager.default.removeItem(at: ApplePasswordsImport.exports)
         if AppStorageLocation.reportsAndUpdates() {
             Diagnostics.watchExceptions()
             Task { await Reports.run() }
