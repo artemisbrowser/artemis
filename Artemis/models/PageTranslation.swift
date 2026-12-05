@@ -380,6 +380,7 @@ final class PageTranslator {
     private let batches: AsyncStream<Batch>
     private let sink: AsyncStream<Batch>.Continuation
     private var isStopped = false
+    private var hasRestored = false
     private var frames: [WKFrameInfo?] = []
     private var tokens: Set<String> = []
     /// frames whose first pass over the document hasn't finished
@@ -389,6 +390,7 @@ final class PageTranslator {
     private var polling = 0
     private var queued = 0
     private var task: Task<Void, Never>?
+    private var pollTasks: [Task<Void, Never>] = []
 
     private struct Batch {
         let frame: WKFrameInfo?
@@ -407,17 +409,22 @@ final class PageTranslator {
     }
 
     func start() {
-        task = Task { await run() }
+        task = Task { [weak self] in await self?.run() }
     }
 
     /// `restoring` puts the original text back in every frame
     func stop(restoring: Bool) {
-        guard !isStopped else { return }
-        isStopped = true
-        task?.cancel()
-        session.cancel()
-        sink.finish()
-        guard restoring, let webView else { return }
+        if !isStopped {
+            isStopped = true
+            task?.cancel()
+            task = nil
+            pollTasks.forEach { $0.cancel() }
+            pollTasks.removeAll()
+            session.cancel()
+            sink.finish()
+        }
+        guard restoring, !hasRestored, let webView else { return }
+        hasRestored = true
         for frame in frames {
             webView.callAsyncJavaScript(PageTranslation.restore, in: frame, in: PageTranslation.world)
         }
@@ -425,7 +432,10 @@ final class PageTranslator {
 
     private func run() async {
         await discoverFrames()
-        guard !frames.isEmpty else { return report(.failed("There's no text on this page to translate.")) }
+        guard !frames.isEmpty else {
+            stop(restoring: false)
+            return report(.failed("There's no text on this page to translate."))
+        }
         var found = 0
         var done = 0
         var settled = false
@@ -476,6 +486,7 @@ final class PageTranslator {
                     await flush()
                 } catch {
                     guard !isStopped else { return }
+                    stop(restoring: false)
                     return report(.failed(error.localizedDescription))
                 }
             }
@@ -505,29 +516,34 @@ final class PageTranslator {
 
     private func poll(_ frame: WKFrameInfo?, _ token: String) {
         polling += 1
-        Task {
+        let pollTask = Task { [weak self] in
             defer {
-                // a frame that stops answering mid-pass (navigated, restored) has still finished scanning
-                queued += 1
-                sink.yield(Batch(frame: frame, token: token, units: [], framesChanged: false, more: false))
-                polling -= 1
-                if polling == 0 { sink.finish() }
+                if let self {
+                    // a frame that stops answering mid-pass (navigated, restored) has still finished scanning
+                    self.queued += 1
+                    self.sink.yield(Batch(frame: frame, token: token, units: [], framesChanged: false, more: false))
+                    self.polling -= 1
+                    if self.polling == 0 { self.sink.finish() }
+                }
             }
-            while !isStopped,
-                let reply = try? await webView?.callAsyncJavaScript(
+            while !Task.isCancelled {
+                guard let webView = self?.webView, self?.isStopped == false else { break }
+                guard let reply = try? await webView.callAsyncJavaScript(
                     PageTranslation.next, in: frame, contentWorld: PageTranslation.world) as? [String: Any]
-            {
+                else { break }
+                guard let self, !self.isStopped, !Task.isCancelled else { break }
                 let units = (reply["units"] as? [[Any]] ?? []).compactMap { pair -> (Int, String)? in
                     guard pair.count == 2, let unit = pair[0] as? Int, let text = pair[1] as? String else { return nil }
                     return (unit, text)
                 }
-                queued += 1
-                sink.yield(
+                self.queued += 1
+                self.sink.yield(
                     Batch(
                         frame: frame, token: token, units: units,
                         framesChanged: reply["frames"] as? Bool ?? false, more: reply["more"] as? Bool ?? false))
             }
         }
+        pollTasks.append(pollTask)
     }
 }
 
