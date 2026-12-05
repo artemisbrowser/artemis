@@ -601,6 +601,8 @@ final class BrowserTab: NSObject, Identifiable {
     var autofillOffer: AutofillOffer?
     /// each frame's address and card fields, by `LoginKeys.key`
     @ObservationIgnored var autofillFrames: [AnyHashable: AutofillFrame] = [:]
+    /// true while any frame in this tab reports live card fields
+    var hasCardFields = false
 
     // MARK: - Zoom
 

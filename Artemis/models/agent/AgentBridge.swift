@@ -673,7 +673,10 @@ final class AgentBridge {
                 try reachable()
                 throw unfilled
             }
-            secrets = [AutofillStore.shared.number(for: card)].compactMap { $0 }
+            secrets = [
+                AutofillStore.shared.number(for: card),
+                card.hasSecurityCode ? AutofillStore.shared.securityCode(for: card) : nil,
+            ].compactMap { $0 }
         } else {
             // a form in a frame of another site is the user's to fill
             guard let target = PasswordAutofill.shared.target(in: tab), target.frame?.isMainFrame != false else {

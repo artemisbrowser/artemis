@@ -29,6 +29,7 @@ The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them
 | Shortcut  | Action                                                                                                      |
 | --------- | ----------------------------------------------------------------------------------------------------------- |
 | ⌘Z / ⌘⇧Z  | Undo / Redo the last sidebar action, the typing in a focused field or page, or in Settings the last change |
+| ⌥⌘Y       | Payment Card Vault…                                                                                         |
 
 ## View
 

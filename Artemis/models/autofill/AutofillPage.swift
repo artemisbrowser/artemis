@@ -347,6 +347,7 @@ enum AutofillPage {
           case "cc-exp-month": return String(v.month).padStart(2, "0");
           case "cc-exp-year": return el.maxLength === 2 ? String(v.year % 100).padStart(2, "0") : String(v.year);
           case "cc-exp": return expiryText(el, v);
+          case "cc-csc": return v.csc || "";
           case "cc-type": return v.brand;
         }
         return "";
@@ -589,7 +590,7 @@ enum AutofillPage {
           filling = true;
           try {
             for (const { el, type } of s.fields) {
-              if (type === "cc-csc" || !visible(el) || (el !== field && !untouched(el))) continue;
+              if ((type === "cc-csc" && !values.csc) || !visible(el) || (el !== field && !untouched(el))) continue;
               if (isSelect(el)) {
                 const i = option(el, type, values);
                 if (i < 0 || i === el.selectedIndex) continue;

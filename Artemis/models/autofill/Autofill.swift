@@ -52,6 +52,15 @@ struct AutofillOffer: Identifiable {
     var shown = false
 }
 
+/// outcome of filling a saved card from the Card Vault popover
+enum CardFillResult: Equatable {
+    case filled
+    case insecurePage
+    case noCardFields
+    case cancelled
+    case unavailable
+}
+
 /// the rows under a focused field: only choices holding a value for it, narrowed by prefix to what the field
 /// holds; ↑ and ↓ in the page move `highlighted`
 @MainActor
@@ -76,11 +85,11 @@ final class AutofillList {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).trimmingCharacters(in: .whitespaces)
     }
 
-    /// what a choice offers this field: a card its holder and last four, an address the field type's value
+    /// what a choice offers this field: a card its holder, nickname and last four, an address the field type's value
     private func values(of choice: AutofillChoice) -> [String] {
         let a: SavedAddress
         switch choice {
-        case .card(let card): return [card.holder, card.last4]
+        case .card(let card): return [card.holder, card.last4, card.nickname]
         case .address(let address): a = address
         }
         let lines = a.streetLines
@@ -139,6 +148,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
             let kinds = body["kinds"] as? [String: [String]] ?? [:]
             tab.autofillFrames[LoginKeys.key(frame)] =
                 kinds.isEmpty ? nil : AutofillFrame(frame: frame, origin: origin, kinds: kinds)
+            tab.hasCardFields = tab.autofillFrames.values.contains { $0.kinds["card"] != nil }
         case "focus":
             suggest(body, into: AutofillTarget(frame: frame, origin: origin), in: tab)
         case "dismiss":
@@ -177,6 +187,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
     func pageDidCommit(in tab: BrowserTab) {
         if suggestions?.tab == tab.id { closeSuggestions() }
         tab.autofillFrames = [:]
+        tab.hasCardFields = false
         if let offer = tab.autofillOffer, Date().timeIntervalSince(offer.at) > 5 { tab.autofillOffer = nil }
     }
 
@@ -227,10 +238,14 @@ final class Autofill: NSObject, WKScriptMessageHandler {
                 : OwnerUnlock.authenticate(.cards, "fill your \(card.label)")
             else { return false }
             guard stillWanted(), let number = store.number(for: card) else { return false }
-            values = [
+            var cardValues: [String: Any] = [
                 "name": card.holder, "number": number, "month": card.expiryMonth, "year": card.expiryYear,
                 "brand": card.brand.name,
             ]
+            if card.hasSecurityCode, let csc = store.securityCode(for: card), !csc.isEmpty {
+                cardValues["csc"] = csc
+            }
+            values = cardValues
         }
         let asked = LoginKeys.key(target.frame)
         var filled = await fill(values, kind: choice.kind, in: target.frame, origin: target.origin, of: tab)
@@ -249,6 +264,56 @@ final class Autofill: NSObject, WKScriptMessageHandler {
         return true
     }
 
+    /// fills `card` into matching visible card fields on `tab`'s active page (and visible same-origin payment
+    /// iframes), requiring HTTPS or localhost and an owner unlock check
+    func fillCard(_ card: SavedCard, in tab: BrowserTab) async -> CardFillResult {
+        let store = AutofillStore.shared
+        guard let pageURL = tab.madeWebView?.url ?? tab.url else { return .noCardFields }
+        guard let topOrigin = SitePermissionStore.originString(pageURL),
+            PasswordStore.isSecure(topOrigin), tab.offersCredentials(to: topOrigin)
+        else { return .insecurePage }
+        await refresh(tab)
+        let cardFrames = tab.autofillFrames.values.filter {
+            $0.kinds["card"] != nil && takesCards($0.origin, in: tab)
+        }
+        var targetFrame: AutofillFrame?
+        if let main = cardFrames.first(where: \.frame.isMainFrame) {
+            targetFrame = main
+        } else {
+            var visibleFrames: [AutofillFrame] = []
+            for frame in cardFrames where await isShown(frame.frame, in: tab) {
+                visibleFrames.append(frame)
+            }
+            let origins = Set(visibleFrames.map(\.origin))
+            if origins.count == 1 { targetFrame = visibleFrames.first }
+        }
+        guard let target = targetFrame else { return .noCardFields }
+        guard store.cards(in: tab.loginProfile).contains(where: { $0.id == card.id }) else { return .unavailable }
+        guard await OwnerUnlock.authenticate(.cards, "fill your \(card.label)") else { return .cancelled }
+        guard SitePermissionStore.originString(tab.madeWebView?.url ?? tab.url) == topOrigin,
+            takesCards(target.origin, in: tab)
+        else { return .insecurePage }
+        guard store.cards(in: tab.loginProfile).contains(where: { $0.id == card.id }) else { return .unavailable }
+        guard let number = store.number(for: card) else { return .unavailable }
+        var values: [String: Any] = [
+            "name": card.holder, "number": number, "month": card.expiryMonth, "year": card.expiryYear,
+            "brand": card.brand.name,
+        ]
+        if card.hasSecurityCode, let csc = store.securityCode(for: card), !csc.isEmpty {
+            values["csc"] = csc
+        }
+        let asked = LoginKeys.key(target.frame)
+        var filled = await fill(values, kind: "card", in: target.frame, origin: target.origin, of: tab)
+        for (key, other) in tab.autofillFrames
+        where key != asked && other.origin == target.origin && other.kinds["card"] != nil {
+            if !other.frame.isMainFrame, await !isShown(other.frame, in: tab) { continue }
+            filled += await fill(values, kind: "card", in: other.frame, origin: other.origin, of: tab)
+        }
+        guard filled > 0 else { return .noCardFields }
+        if !tab.isPrivate { store.markUsed(card) }
+        return .filled
+    }
+
     /// whether the top document shows `frame` through each iframe between them; the frame names itself to the top
     /// by a trusted postMessage, so no other frame on its origin can stand in for it
     /// rescans every frame now, so `tab.autofillFrames` holds this moment's forms rather than the last report.
@@ -262,6 +327,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
             let origin = SitePermissionStore.originString(frame.securityOrigin)
             tab.autofillFrames[LoginKeys.key(frame)] = kinds.isEmpty ? nil : AutofillFrame(frame: frame, origin: origin, kinds: kinds)
         }
+        tab.hasCardFields = tab.autofillFrames.values.contains { $0.kinds["card"] != nil }
     }
 
     func isShown(_ frame: WKFrameInfo, in tab: BrowserTab) async -> Bool {
