@@ -13,6 +13,8 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     private static var running: [String: UserScriptWorld] = [:]
     private static let handlerName = "artemisUserScript"
     private static let remove = NSSelectorFromString("_removeUserScript:")
+    private static let matchesSPI = WKUserScript.instancesRespond(to: NSSelectorFromString(
+        "_initWithSource:injectionTime:forMainFrameOnly:includeMatchPatternStrings:excludeMatchPatternStrings:associatedURL:contentWorld:"))
     /// names a document the same in every world of its frame; compat.js's `frameKey` returns this expression
     static let frameKey =
         #"[performance.timeOrigin, (performance.getEntriesByType("navigation")[0] || {}).name, document.referrer].join("|")"#
@@ -70,27 +72,30 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             let entries = registry["scripts"] as? [String: [String: Any]]
         else { return }
         let granted = context.currentPermissionMatchPatterns.map(\.string)
+        guard Self.matchesSPI, !granted.isEmpty else { return }
         var scripts: [WKUserScript] = []
         for script in (registry["order"] as? [String] ?? entries.keys.sorted()).compactMap({ entries[$0] })
         where script["world"] as? String != "MAIN" {
             for path in script["files"] as? [String] ?? [] {
                 // only this profile's own files, whatever path the registry gives
                 let file = folder.appendingPathComponent((path as NSString).lastPathComponent)
-                guard let code = try? String(contentsOf: file, encoding: .utf8) else { continue }
-                scripts.append(
-                    WKUserScript(
-                        source: Self.matching(script, granted: granted, code),
+                guard let code = try? String(contentsOf: file, encoding: .utf8),
+                    let userScript = Self.makeScript(
+                        source: code, script: script, granted: granted,
                         injectionTime: script["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
-                        forMainFrameOnly: script["allFrames"] as? Bool != true, in: world))
+                        forMainFrameOnly: script["allFrames"] as? Bool != true, in: world)
+                else { continue }
+                scripts.append(userScript)
             }
         }
         guard !scripts.isEmpty else { return }
         let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
-        if messaging {
-            scripts.insert(
-                WKUserScript(
-                    source: Self.runtime(id: context.baseURL.host() ?? ""), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world),
-                at: 0)
+        if messaging, let runtime = Self.makeScript(
+            source: Self.runtime(id: context.baseURL.host() ?? ""),
+            script: ["matches": ["<all_urls>"]], granted: granted,
+            injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world)
+        {
+            scripts.insert(runtime, at: 0)
         }
         for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
             let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
@@ -112,11 +117,13 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         running[key] = world
         for (controller, script) in world.registered.removeValue(forKey: id) ?? [] { controller.perform(remove, with: script) }
         guard type == "contentScripts.register", let code = message["code"] as? String else { return ["ok": true] }
-        let script = WKUserScript(
-            source: matching(message, granted: context.currentPermissionMatchPatterns.map(\.string), code),
+        let granted = context.currentPermissionMatchPatterns.map(\.string)
+        guard let script = makeScript(
+            source: code, script: message, granted: granted,
             injectionTime: message["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
             forMainFrameOnly: message["allFrames"] as? Bool != true,
             in: message["world"] as? String == "MAIN" ? .page : world.world)
+        else { return ["ok": false] }
         for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
             let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
             guard controller.responds(to: remove) else { continue }
@@ -134,15 +141,147 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         installed = []
     }
 
-    /// `code` behind the script's match patterns and the extension's host access, neither of which
-    /// WebKit checks for a script added to the page natively
-    private static func matching(_ script: [String: Any], granted: [String], _ code: String) -> String {
-        var conditions = [PageNamespaceGate.anyMatch(granted)]
-        if let matches = script["matches"] as? [String], !matches.isEmpty { conditions.append(PageNamespaceGate.anyMatch(matches)) }
-        if let excluded = script["excludeMatches"] as? [String], !excluded.isEmpty {
-            conditions.append("!" + PageNamespaceGate.anyMatch(excluded))
+    /// enforces host permissions natively via WebKit match patterns; fails closed if nothing
+    /// intersects `granted` or the SPI is absent
+    static func makeScript(
+        source: String, script: [String: Any], granted: [String],
+        injectionTime: WKUserScriptInjectionTime, forMainFrameOnly: Bool, in world: WKContentWorld
+    ) -> WKUserScript? {
+        guard matchesSPI, !granted.isEmpty, let matches = script["matches"] as? [String], !matches.isEmpty else {
+            return nil
         }
-        return "if (\(conditions.joined(separator: " && "))) {\n\(code)\n}"
+        let include = intersect(matches, with: granted)
+        guard !include.isEmpty else { return nil }
+        let exclude = expand(script["excludeMatches"] as? [String] ?? [])
+        let includeGlobs = (script["includeGlobs"] as? [String] ?? []).filter { !$0.isEmpty }
+        let excludeGlobs = (script["excludeGlobs"] as? [String] ?? []).filter { !$0.isEmpty }
+        // WebKit's URL pattern ignores query strings, so exact paths check the full path+search too
+        let needsQueryCheck = include.contains { !$0.hasSuffix("*") }
+        let body: String
+        if !includeGlobs.isEmpty || !excludeGlobs.isEmpty || needsQueryCheck {
+            var conditions: [String] = []
+            if needsQueryCheck { conditions.append(PageNamespaceGate.anyMatch(include)) }
+            if !includeGlobs.isEmpty { conditions.append(globMatch(includeGlobs)) }
+            if !excludeGlobs.isEmpty { conditions.append("!" + globMatch(excludeGlobs)) }
+            let gate = conditions.joined(separator: " && ")
+            if world === WKContentWorld.page {
+                body = "if (\(gate)) {\n\(source)\n}"
+            } else {
+                guard let data = try? JSONSerialization.data(withJSONObject: [source]) else { return nil }
+                let literal = String(decoding: data, as: UTF8.self).dropFirst().dropLast()
+                body = "if (\(gate)) { (0, eval)(\(literal)); }"
+            }
+        } else {
+            body = source
+        }
+        return unsafeBitCast(WKUserScript.self, to: UserScriptMatchSPI.Type.self).init(
+            source: body, injectionTime: injectionTime, forMainFrameOnly: forMainFrameOnly,
+            includeMatchPatternStrings: include, excludeMatchPatternStrings: exclude.isEmpty ? nil : exclude,
+            associatedURL: nil, contentWorld: world) as? WKUserScript
+    }
+
+    private static func globMatch(_ globs: [String]) -> String {
+        let encoded = globs.map { $0.replacingOccurrences(of: "?", with: "\u{0001}") }
+        let list = (try? JSONSerialization.data(withJSONObject: encoded))
+            .map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+        return "(\(ExtensionCompat.anyGlob))(\(list), location.href)"
+    }
+
+    private static func intersect(_ matches: [String], with granted: [String]) -> [String] {
+        let allowed = granted.flatMap(MatchPattern.parse)
+        guard !allowed.isEmpty else { return [] }
+        let intersected = matches.flatMap(MatchPattern.parse).flatMap { wanted in
+            allowed.compactMap { wanted.intersected(with: $0) }.flatMap { $0.expanded() }
+        }
+        var seen = Set<String>()
+        return intersected.filter { seen.insert($0).inserted }
+    }
+
+    private static func expand(_ patterns: [String]) -> [String] {
+        var seen = Set<String>()
+        return patterns.flatMap(MatchPattern.parse).flatMap { $0.expanded() }.filter { seen.insert($0).inserted }
+    }
+
+    private struct MatchPattern {
+        let schemes: [String]
+        let host: String
+        let path: String
+
+        static func parse(_ raw: String) -> [MatchPattern] {
+            if raw == "<all_urls>" {
+                return [
+                    MatchPattern(schemes: ["http", "https", "ftp"], host: "*", path: "/*"),
+                    MatchPattern(schemes: ["file"], host: "", path: "/*"),
+                ]
+            }
+            guard let sep = raw.range(of: "://") else { return [] }
+            let scheme = raw[..<sep.lowerBound].lowercased()
+            let rest = raw[sep.upperBound...]
+            guard let slash = rest.firstIndex(of: "/") else { return [] }
+            let host = rest[..<slash].lowercased()
+            let path = String(rest[slash...])
+            let schemes: [String]
+            switch scheme {
+            case "*": schemes = ["http", "https"]
+            case "http", "https", "ftp", "ws", "wss": schemes = [scheme]
+            case "file": schemes = ["file"]
+            default: return []
+            }
+            if scheme == "file" {
+                guard host.isEmpty || host == "*" else { return [] }
+                return [MatchPattern(schemes: schemes, host: "", path: path)]
+            }
+            guard !host.isEmpty else { return [] }
+            if host != "*" {
+                let bare = host.hasPrefix("*.") ? String(host.dropFirst(2)) : host
+                guard !bare.isEmpty, !bare.contains("*"), !bare.contains(":") else { return [] }
+            }
+            return [MatchPattern(schemes: schemes, host: host, path: path)]
+        }
+
+        func expanded() -> [String] {
+            schemes.map { "\($0)://\(host)\(path)" }
+        }
+
+        func intersected(with other: MatchPattern) -> MatchPattern? {
+            let commonSchemes = schemes.filter { other.schemes.contains($0) }
+            guard !commonSchemes.isEmpty,
+                let commonHost = Self.intersectHost(host, other.host),
+                let commonPath = Self.intersectPath(path, other.path)
+            else { return nil }
+            return MatchPattern(schemes: commonSchemes, host: commonHost, path: commonPath)
+        }
+
+        private static func intersectHost(_ a: String, _ b: String) -> String? {
+            if a == "*" { return b }
+            if b == "*" { return a }
+            if a == b { return a }
+            if a.hasPrefix("*.") {
+                let domain = String(a.dropFirst(2))
+                if b == domain || b.hasSuffix("." + domain) { return b }
+            }
+            if b.hasPrefix("*.") {
+                let domain = String(b.dropFirst(2))
+                if a == domain || a.hasSuffix("." + domain) { return a }
+            }
+            return nil
+        }
+
+        private static func intersectPath(_ a: String, _ b: String) -> String? {
+            if a == "/*" { return b }
+            if b == "/*" { return a }
+            if a == b { return a }
+            if covers(a, b) { return b }
+            if covers(b, a) { return a }
+            return nil
+        }
+
+        /// true when every path matching `narrow` also matches `broad`
+        private static func covers(_ broad: String, _ narrow: String) -> Bool {
+            guard broad.hasSuffix("*") else { return false }
+            let prefix = broad.dropLast()
+            return !prefix.contains("*") && narrow.hasPrefix(prefix)
+        }
     }
 
     /// the world's whole `chrome`: `runtime.id` and the four messaging members Chrome gives a user script,
@@ -401,4 +540,12 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         }
         return ["ok": false]
     }
+}
+
+@objc private protocol UserScriptMatchSPI {
+    @objc(_initWithSource:injectionTime:forMainFrameOnly:includeMatchPatternStrings:excludeMatchPatternStrings:associatedURL:contentWorld:)
+    init(
+        source: String, injectionTime: WKUserScriptInjectionTime, forMainFrameOnly: Bool,
+        includeMatchPatternStrings: [String]?, excludeMatchPatternStrings: [String]?, associatedURL: URL?,
+        contentWorld: WKContentWorld?)
 }

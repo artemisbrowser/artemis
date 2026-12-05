@@ -43,7 +43,11 @@ enum ProfileFetch {
         }
         let configuration = ExtensionProxyBridge.sessionConfiguration(in: profile)
         configuration.timeoutIntervalForResource = 15
-        let session = URLSession(configuration: configuration, delegate: BridgedFetchRedirects(), delegateQueue: nil)
+        let session = URLSession(
+            configuration: configuration,
+            delegate: BridgedFetchRedirects(
+                profile: withCookies ? profile : nil, persistCookies: false, crossOriginCookies: false),
+            delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (response, setCookie) = try await download(request, via: session)
         // a refusal's Set-Cookie may expire the session the open tab still uses

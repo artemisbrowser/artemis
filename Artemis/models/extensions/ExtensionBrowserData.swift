@@ -91,7 +91,13 @@ extension ExtensionAPIBridge {
             return await UserScriptWorld.handle(type, message, for: context, in: profileID)
 
         // Firefox lets any MV2 extension register code for the sites it can reach
-        case "contentScripts.register", "contentScripts.unregister":
+        case "contentScripts.register":
+            guard context.webExtension.manifestVersion < 3, !context.currentPermissionMatchPatterns.isEmpty,
+                let profileID
+            else { return ["ok": false] }
+            return UserScriptWorld.contentScript(type, message, for: context, in: profileID)
+
+        case "contentScripts.unregister":
             guard context.webExtension.manifestVersion < 3, let profileID else { return ["ok": false] }
             return UserScriptWorld.contentScript(type, message, for: context, in: profileID)
 

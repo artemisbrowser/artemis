@@ -94,7 +94,9 @@ enum ExtensionStores {
 
     /// pull the 32-char extension id out of a chromewebstore.google.com URL
     private static func chromeExtensionID(from url: URL) -> String? {
-        guard let host = url.host(), host.contains("chrome"), host.contains("google.com")
+        guard url.scheme?.lowercased() == "https",
+            let host = url.host()?.lowercased(),
+            host == "chromewebstore.google.com" || host == "chrome.google.com"
         else { return nil }
         // .../detail/<slug>/<id> or .../detail/<id>
         return url.pathComponents.last { $0.range(of: "^[a-p]{32}$", options: .regularExpression) != nil }
@@ -145,7 +147,9 @@ enum ExtensionStores {
 
     /// pull the add-on slug out of an addons.mozilla.org URL
     private static func firefoxSlug(from url: URL) -> String? {
-        guard let host = url.host(), host.contains("addons.mozilla.org") else { return nil }
+        guard url.scheme?.lowercased() == "https",
+            url.host()?.lowercased() == "addons.mozilla.org"
+        else { return nil }
         // .../addon/<slug>/...
         guard let i = url.pathComponents.firstIndex(of: "addon"),
             url.pathComponents.indices.contains(i + 1)

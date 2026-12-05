@@ -91,7 +91,7 @@ final class ExtensionAPIBridge {
         case "identity.launch":
             let interactive = message["interactive"] as? Bool ?? false
             guard let url = (message["url"] as? String).flatMap(URL.init(string:)),
-                url.scheme == "https" || url.scheme == "http"
+                Self.isAllowedAuthURL(url)
             else { return ["error": "Authorization page could not be loaded."] }
             let host = ExtensionCompat.redirectHost(
                 storedID: context.uniqueIdentifier, manifest: context.webExtension.manifest)
@@ -501,6 +501,13 @@ final class ExtensionAPIBridge {
         url.scheme == context.baseURL.scheme && url.host() == context.baseURL.host()
     }
 
+    private static func isAllowedAuthURL(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased()
+        if scheme == "https" { return true }
+        guard scheme == "http", let host = url.host()?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1"
+    }
+
     // MARK: - Downloads
 
     /// a web URL downloads through a tab of the extension's profile, the current one first, so it
@@ -590,11 +597,15 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         let target = navigationAction.request.url
+        let scheme = target?.scheme?.lowercased()
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
         if let target, target.host()?.lowercased() == redirectHost {
-            finish(target)
+            if isMainFrame, scheme == "https" { finish(target) }
             return (.cancel, preferences)
         }
-        if navigationAction.targetFrame?.isMainFrame == true {
+        let isBlank = scheme == "about" && ["about:blank", "about:srcdoc"].contains(target?.absoluteString.lowercased() ?? "")
+        guard scheme == "https" || scheme == "http" || isBlank else { return (.cancel, preferences) }
+        if isMainFrame {
             ContentBlocker.shared.gate(preferences, for: target, ephemeral: !webView.configuration.websiteDataStore.isPersistent)
         }
         return (.allow, preferences)
@@ -615,11 +626,19 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
     ) {
         let error = error as NSError
         let failing = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
-        if failing?.host()?.lowercased() == redirectHost {
+        if failing?.scheme?.lowercased() == "https", failing?.host()?.lowercased() == redirectHost {
             finish(failing)
         } else if window == nil, ![NSURLErrorCancelled, 102].contains(error.code) {
             finish(nil)
         }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if ![NSURLErrorCancelled, 102].contains((error as NSError).code) { finish(nil) }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finish(nil)
     }
 
     func windowWillClose(_ notification: Notification) { finish(nil) }
