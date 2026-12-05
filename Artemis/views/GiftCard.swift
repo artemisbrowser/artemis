@@ -102,6 +102,7 @@ private struct WindowCardGlass: ViewModifier {
             .glassEffect(.regular, in: .rect(cornerRadius: GiftTicket.radius + GiftCard.inset))
             .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
             .onAppear {
+                if let escMonitor { NSEvent.removeMonitor(escMonitor) }
                 // a monitor, as SwiftUI's key handling never sees keys over a WKWebView; it sees every window's
                 escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [manager] event in
                     guard event.keyCode == 53, let window = event.window, BrowserWindows.shared.manager(for: window) === manager
@@ -110,7 +111,10 @@ private struct WindowCardGlass: ViewModifier {
                     return nil
                 }
             }
-            .onDisappear { if let escMonitor { NSEvent.removeMonitor(escMonitor) } }
+            .onDisappear {
+                if let escMonitor { NSEvent.removeMonitor(escMonitor) }
+                escMonitor = nil
+            }
     }
 }
 

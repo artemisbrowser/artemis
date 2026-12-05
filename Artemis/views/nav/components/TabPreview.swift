@@ -46,6 +46,17 @@ final class TabPreviews {
     private weak var quietTooltips: TooltipState?
     /// the window whose floating sidebar the card holds open, given back on dismiss
     private weak var heldSidebar: TabManager?
+    /// runs once `tab` no longer has a pending dwell or shown card
+    private var onEnd: [BrowserTab.ID: () -> Void] = [:]
+
+    func isTracking(_ tab: BrowserTab.ID) -> Bool {
+        live?.tab == tab || shown?.tab == tab
+    }
+
+    private func finish(_ id: BrowserTab.ID) {
+        guard live?.tab != id, shown?.tab != id else { return }
+        onEnd.removeValue(forKey: id)?()
+    }
 
     /// what a card over `tab` reads, and the space it reads for; nil for a tab that gets no card:
     /// not pinned or a favourite, the one on screen, private, or in a refused space
@@ -62,17 +73,33 @@ final class TabPreviews {
     }
 
     /// the pointer came onto `tab`'s row; `place` is read when the card shows
-    func enter(_ tab: BrowserTab, in manager: TabManager, at place: @escaping () -> Place) {
+    func enter(
+        _ tab: BrowserTab, in manager: TabManager, onEnd: (() -> Void)? = nil, at place: @escaping () -> Place
+    ) {
         hovered = tab.id
-        if shown?.tab == tab.id, live?.tab == tab.id { return }
+        if shown?.tab == tab.id, live?.tab == tab.id {
+            if let onEnd { self.onEnd[tab.id] = onEnd }
+            return
+        }
+        let previous = live?.tab
         dwelling?.cancel()
         live = nil
-        guard shown?.tab != tab.id, case let (source, space)? = Self.source(for: tab, in: manager) else { return }
+        if let previous, previous != tab.id { finish(previous) }
+        guard shown?.tab != tab.id, case let (source, space)? = Self.source(for: tab, in: manager) else {
+            if shown?.tab == tab.id, let onEnd { self.onEnd[tab.id] = onEnd }
+            return
+        }
+        if let onEnd { self.onEnd[tab.id] = onEnd }
         let attempt = Attempt(tab: tab.id)
         live = attempt
         dwelling = Task {
             try? await Task.sleep(for: Self.dwell)
-            guard !Task.isCancelled, live == attempt, Self.source(for: tab, in: manager) != nil else { return }
+            guard !Task.isCancelled, live == attempt else { return }
+            guard Self.source(for: tab, in: manager) != nil else {
+                live = nil
+                finish(tab.id)
+                return
+            }
             let loading = Task {
                 try? await Task.sleep(for: Self.patience)
                 guard !Task.isCancelled, live == attempt, let card = TabPreviewCard(source, nil) else { return }
@@ -84,7 +111,9 @@ final class TabPreviews {
             if let card = TabPreviewCard(source, outcome) {
                 present(card, for: tab, in: manager, at: place())
             } else {
+                live = nil
                 dismiss(tab.id)
+                finish(tab.id)
             }
         }
     }
@@ -95,12 +124,14 @@ final class TabPreviews {
         guard live?.tab == tab, shown?.tab != tab else { return }
         live = nil
         dwelling?.cancel()
+        finish(tab)
     }
 
     /// takes down the card, or only `tab`'s
     func dismiss(_ tab: BrowserTab.ID? = nil) {
         guard let shown, tab == nil || tab == shown.tab else { return }
-        if live?.tab == shown.tab {
+        let id = shown.tab
+        if live?.tab == id {
             live = nil
             dwelling?.cancel()
         }
@@ -115,12 +146,18 @@ final class TabPreviews {
         quietTooltips = nil
         heldSidebar?.isSidebarPopoverOpen = false
         heldSidebar = nil
+        finish(id)
     }
 
     private func present(_ card: TabPreviewCard, for tab: BrowserTab, in manager: TabManager, at place: Place) {
         guard Self.source(for: tab, in: manager) != nil, let window = BrowserWindows.shared.window(of: manager),
             window.isVisible
-        else { return dismiss(tab.id) }
+        else {
+            if live?.tab == tab.id { live = nil }
+            dismiss(tab.id)
+            finish(tab.id)
+            return
+        }
         let view = TabPreviewCardView(card: card) { [weak self, weak tab, weak manager] link in
             guard let self, let tab, let manager else { return }
             open(link, in: tab, manager: manager)
@@ -144,8 +181,10 @@ final class TabPreviews {
             frame.origin.y = max(bounds.minY, min(frame.minY, bounds.maxY - size.height))
         }
         if let screen { frame.origin.x = max(screen.minX, min(frame.minX, screen.maxX - size.width)) }
+        let previous = shown?.tab
         let appearing = shown == nil || !panel.isVisible
         shown = (tab.id, card)
+        if let previous, previous != tab.id { finish(previous) }
         panel.setFrame(frame, display: true)
         panel.invalidateShadow()
         if panel.parent !== window {
@@ -241,6 +280,8 @@ struct TabPreviewHover: ViewModifier {
     let tab: BrowserTab
     /// written on every move, read when a card shows: a box, so the writes redraw nothing
     @State private var spot = Spot()
+    /// mounted only while this row has a pending dwell or shown preview
+    @State private var watching = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
@@ -255,18 +296,20 @@ struct TabPreviewHover: ViewModifier {
                         guard !spot.hovering else { return }
                         spot.hovering = true
                         guard drag?.isDragging != true else { return }
-                        TabPreviews.shared.enter(tab, in: manager) { [spot, drag] in
+                        TabPreviews.shared.enter(tab, in: manager, onEnd: { watching = false }) { [spot, drag] in
                             spot.place(sidebar: drag?.sidebarFrame)
                         }
+                        watching = TabPreviews.shared.isTracking(tab.id)
                     case .ended:
                         spot.hovering = false
                         TabPreviews.shared.leave(tab.id)
                     }
                 }
-                .onChange(of: manager.selectedTab?.id == tab.id || drag?.isDragging == true) { _, gone in
-                    if gone { drop() }
+                .background {
+                    if watching {
+                        TabPreviewDismissWatcher(tab: tab, onDrop: drop)
+                    }
                 }
-                .onChange(of: manager.currentSpace.id) { drop() }
                 .onDisappear {
                     spot.hovering = false
                     drop()
@@ -277,6 +320,7 @@ struct TabPreviewHover: ViewModifier {
     }
 
     private func drop() {
+        watching = false
         TabPreviews.shared.leave(tab.id)
         TabPreviews.shared.dismiss(tab.id)
     }
@@ -294,6 +338,26 @@ struct TabPreviewHover: ViewModifier {
                 edge: (WindowChrome.isSidebarOnRight
                     ? min(frame.minX, sidebar?.minX ?? frame.minX) : max(frame.maxX, sidebar?.maxX ?? 0)) + origin.x)
         }
+    }
+}
+
+/// watches selection, drag and space changes only while this row has an active preview
+private struct TabPreviewDismissWatcher: View {
+    @Environment(TabManager.self) private var manager
+    @Environment(SidebarDragState.self) private var drag: SidebarDragState?
+    let tab: BrowserTab
+    let onDrop: () -> Void
+
+    private var isSelected: Bool {
+        tab.isEssential ? manager.activeEssentialID == tab.id : manager.selectedTabID == tab.id
+    }
+
+    var body: some View {
+        Color.clear
+            .onChange(of: isSelected || drag?.isDragging == true, initial: true) { _, gone in
+                if gone { onDrop() }
+            }
+            .onChange(of: manager.selectedSpaceID) { onDrop() }
     }
 }
 

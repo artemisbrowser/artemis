@@ -462,6 +462,7 @@ private struct IntroChrome: View {
             if !Task.isCancelled { isAwake = false }
         }
         .onAppear {
+            monitor.map(NSEvent.removeMonitor)
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .keyDown, .keyUp, .leftMouseDown, .scrollWheel]) { event in
                 let isKey = event.type == .keyDown || event.type == .keyUp
                 if event.type != .keyUp { stirs += 1 }
@@ -471,6 +472,7 @@ private struct IntroChrome: View {
                     hold = nil
                     withAnimation(.easeOut(duration: 0.3)) { held = 0 }
                 } else if !event.isARepeat {
+                    hold?.cancel()
                     withAnimation(.linear(duration: 1)) { held = 1 }
                     hold = Task {
                         try? await Task.sleep(for: .seconds(1))
@@ -480,7 +482,12 @@ private struct IntroChrome: View {
                 return nil
             }
         }
-        .onDisappear { monitor.map(NSEvent.removeMonitor) }
+        .onDisappear {
+            monitor.map(NSEvent.removeMonitor)
+            monitor = nil
+            hold?.cancel()
+            hold = nil
+        }
     }
 }
 
