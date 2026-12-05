@@ -369,8 +369,11 @@ nonisolated extension SettingID {
                 keywords: ["blocked sites", "never save", "exceptions"])
         case .importExportPasswords:
             SettingsEntry(
-                pane: .profiles, page: .passwords, title: "Import CSV…", section: "Import & Export",
-                keywords: ["export passwords", "import passwords", "1password", "bitwarden", "backup"])
+                pane: .profiles, page: .passwords, title: "Import from Apple Passwords…", section: "Import & Export",
+                keywords: [
+                    "apple passwords", "icloud keychain", "cxf", "passkeys", "export passwords", "import passwords",
+                    "import csv", "1password", "bitwarden", "backup",
+                ])
         case .addresses:
             SettingsEntry(
                 pane: .profiles, page: .autofill, title: "Add Details…", section: "Your Details",
