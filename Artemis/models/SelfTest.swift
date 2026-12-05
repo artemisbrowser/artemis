@@ -1400,6 +1400,7 @@ enum SelfTest {
             ("extensionapibridgeprobe", { await testExtensionAPIBridgeProbe() }),
             ("workerclients", { await testWorkerClientsProbe() }),
             ("incognitoextensions", { await testIncognitoExtensions(manager: manager) }),
+            ("securityhardening", { await testSecurityHardening(manager: manager) }),
             ("newtabpage", { await testNewTabPage(manager: manager) }),
         ]
         let run = plumbing
@@ -19925,12 +19926,19 @@ enum SelfTest {
                     ) { continuation.resume(returning: $0) }
                 }
             }
+            let cookieStore = ProfileStore.dataStore(for: Profile.defaultID).httpCookieStore
+            let sessionCookie = HTTPCookie(properties: [
+                .name: "session", .value: "1", .domain: "granted.example", .path: "/", .secure: "TRUE",
+            ])!
+            await cookieStore.setCookie(sessionCookie)
             let cookieAfterRedirect = { (target: String) async -> String? in
-                await redirected(target, BridgedFetchRedirects())?.value(forHTTPHeaderField: "Cookie")
+                await redirected(target, BridgedFetchRedirects(profile: Profile.defaultID))?
+                    .value(forHTTPHeaderField: "Cookie")
             }
             let sameOrigin = await cookieAfterRedirect("https://granted.example/next")
             let elsewhere = await cookieAfterRedirect("https://elsewhere.example/")
             let downgraded = await cookieAfterRedirect("http://granted.example/next")
+            await cookieStore.deleteCookie(sessionCookie)
             record("bridge gate: a bridged fetch's cookies never follow a redirect off their origin",
                 sameOrigin == "session=1" && elsewhere == nil && downgraded == nil)
             let gated = BridgedFetchRedirects { vpn.hasAccess(to: $0) }
@@ -34546,6 +34554,254 @@ extension SelfTest {
 
         for (key, value) in zip(keys, saved) {
             if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+    }
+
+    private static func testSecurityHardening(manager: TabManager) async {
+        // 1. UserScriptWorld native match patterns block JS syntax breakout and fail closed on empty grants
+        let emptyGrant = UserScriptWorld.makeScript(
+            source: "window.__pwned = 1;", script: ["matches": ["<all_urls>"]], granted: [],
+            injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .page)
+        let breakout = UserScriptWorld.makeScript(
+            source: "} window.__pwned = 1; {", script: ["matches": ["<all_urls>"]],
+            granted: ["https://granted.example/*"], injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .page)
+        let globWorld = WKContentWorld.world(name: "Artemis.SelfTest.SecurityGlob")
+        let globBreakout = UserScriptWorld.makeScript(
+            source: "} globalThis.__globPwned = 1; {",
+            script: ["matches": ["https://granted.example/*"], "includeGlobs": ["*allowed*"]],
+            granted: ["https://granted.example/*"], injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: globWorld)
+        let allowedScript = UserScriptWorld.makeScript(
+            source: "window.__allowed = 1;", script: ["matches": ["<all_urls>"]],
+            granted: ["https://granted.example/*"], injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: .page)
+        var pwnedOnUngranted = "skipped"
+        var globPwnedOnMiss = "skipped"
+        var allowedOnGranted = "skipped"
+        if let breakout, let globBreakout, let allowedScript {
+            let config = WKWebViewConfiguration()
+            config.userContentController.addUserScript(breakout)
+            config.userContentController.addUserScript(globBreakout)
+            config.userContentController.addUserScript(allowedScript)
+            let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: config)
+            webView.loadHTMLString("<html><body>ungranted</body></html>", baseURL: URL(string: "https://ungranted.example/"))
+            await settle(.seconds(5)) {
+                guard !webView.isLoading, webView.url?.host() == "ungranted.example" else { return false }
+                return (try? await webView.evaluateJavaScript("document.readyState") as? String) == "complete"
+            }
+            pwnedOnUngranted = (try? await webView.evaluateJavaScript("typeof window.__pwned") as? String) ?? "err"
+            webView.loadHTMLString("<html><body>granted</body></html>", baseURL: URL(string: "https://granted.example/other"))
+            await settle(.seconds(5)) {
+                guard !webView.isLoading, webView.url?.host() == "granted.example" else { return false }
+                return (try? await webView.evaluateJavaScript("document.readyState") as? String) == "complete"
+            }
+            allowedOnGranted = (try? await webView.evaluateJavaScript("String(window.__allowed)") as? String) ?? "err"
+            globPwnedOnMiss = (try? await webView.evaluateJavaScript("typeof globalThis.__globPwned", in: nil, contentWorld: globWorld) as? String) ?? "err"
+        }
+        record(
+            "security: UserScriptWorld fails closed on empty grants and blocks JS breakout on ungranted origins",
+            emptyGrant == nil && pwnedOnUngranted == "undefined" && globPwnedOnMiss == "undefined" && allowedOnGranted == "1",
+            "empty=\(emptyGrant == nil) ungranted=\(pwnedOnUngranted) globMiss=\(globPwnedOnMiss) granted=\(allowedOnGranted)")
+
+        // 2. ZipArchive rejects symlinks and path traversal without touching outside files
+        func makeZip(_ entries: [(name: String, data: Data, mode: UInt16)]) -> Data {
+            func append16(_ out: inout Data, _ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+            func append32(_ out: inout Data, _ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { out.append(contentsOf: $0) } }
+            var body = Data(), cd = Data()
+            for entry in entries {
+                let name = Data(entry.name.utf8), offset = UInt32(body.count), len = UInt32(entry.data.count)
+                append32(&body, 0x0403_4b50)
+                append16(&body, 20)
+                append16(&body, 0)
+                append16(&body, 0)
+                append32(&body, 0)
+                append32(&body, 0)
+                append32(&body, len)
+                append32(&body, len)
+                append16(&body, UInt16(name.count))
+                append16(&body, 0)
+                body.append(name)
+                body.append(entry.data)
+
+                append32(&cd, 0x0201_4b50)
+                append16(&cd, 0x0314)
+                append16(&cd, 20)
+                append16(&cd, 0)
+                append16(&cd, 0)
+                append32(&cd, 0)
+                append32(&cd, 0)
+                append32(&cd, len)
+                append32(&cd, len)
+                append16(&cd, UInt16(name.count))
+                append16(&cd, 0)
+                append16(&cd, 0)
+                append16(&cd, 0)
+                append16(&cd, 0)
+                append32(&cd, UInt32(entry.mode) << 16)
+                append32(&cd, offset)
+                cd.append(name)
+            }
+            var eocd = Data()
+            append32(&eocd, 0x0605_4b50)
+            append32(&eocd, 0)
+            append16(&eocd, UInt16(entries.count))
+            append16(&eocd, UInt16(entries.count))
+            append32(&eocd, UInt32(cd.count))
+            append32(&eocd, UInt32(body.count))
+            append16(&eocd, 0)
+            return body + cd + eocd
+        }
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("selftest-sec-zip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmp) }
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let goodZip = tmp.appendingPathComponent("good.zip")
+        let linkZip = tmp.appendingPathComponent("link.zip")
+        let travZip = tmp.appendingPathComponent("trav.zip")
+        try? makeZip([("manifest.json", Data("{}".utf8), 0o100644)]).write(to: goodZip)
+        try? makeZip([("link", Data("/etc/hosts".utf8), 0o120777)]).write(to: linkZip)
+        try? makeZip([("../escape.txt", Data("pwn".utf8), 0o100644)]).write(to: travZip)
+        let goodOut = tmp.appendingPathComponent("good-out", isDirectory: true)
+        let linkOut = tmp.appendingPathComponent("link-out", isDirectory: true)
+        let travOut = tmp.appendingPathComponent("trav-out", isDirectory: true)
+        let goodOK = await ZipArchive.extract(goodZip, to: goodOut)
+        let linkOK = await ZipArchive.extract(linkZip, to: linkOut)
+        let travOK = await ZipArchive.extract(travZip, to: travOut)
+        let escaped = fm.fileExists(atPath: tmp.appendingPathComponent("escape.txt").path)
+        let linkFolder = tmp.appendingPathComponent("link-manifest", isDirectory: true)
+        try? fm.createDirectory(at: linkFolder, withIntermediateDirectories: true)
+        try? fm.createSymbolicLink(atPath: linkFolder.appendingPathComponent("manifest.json").path, withDestinationPath: "/etc/hosts")
+        let symlinkManifest = ExtensionInstaller.manifestRoot(under: linkFolder)
+        record(
+            "security: ZipArchive extracts plain archives and rejects symlinks and path traversal",
+            goodOK && fm.fileExists(atPath: goodOut.appendingPathComponent("manifest.json").path)
+                && !linkOK && !travOK && !escaped && symlinkManifest == nil,
+            "good=\(goodOK) link=\(linkOK) trav=\(travOK) escaped=\(escaped) linkManifest=\(symlinkManifest != nil)")
+
+        // 3. ExtensionStores requires exact HTTPS official store hosts
+        let badStoreURLs = [
+            "https://chrome.google.com.evil.example/detail/abcdefghijklmnopabcdefghijklmnop",
+            "https://addons.mozilla.org.evil.example/addon/foo",
+            "https://eviladdons.mozilla.org/addon/foo",
+            "http://addons.mozilla.org/addon/foo",
+            "http://chromewebstore.google.com/detail/abcdefghijklmnopabcdefghijklmnop",
+        ]
+        let rejectedBad = badStoreURLs.allSatisfy { URL(string: $0).flatMap(ExtensionStores.itemPageSource(for:)) == nil }
+        let acceptedChrome = ExtensionStores.itemPageSource(
+            for: URL(string: "https://chromewebstore.google.com/detail/probe/abcdefghijklmnopabcdefghijklmnop")!) == .chrome
+        let acceptedLegacyChrome = ExtensionStores.itemPageSource(
+            for: URL(string: "https://chrome.google.com/webstore/detail/abcdefghijklmnopabcdefghijklmnop")!) == .chrome
+        let acceptedAMO = ExtensionStores.itemPageSource(
+            for: URL(string: "https://addons.mozilla.org/en-US/firefox/addon/darkreader/")!) == .firefox
+        record(
+            "security: ExtensionStores rejects lookalike and HTTP store URLs and accepts official HTTPS URLs",
+            rejectedBad && acceptedChrome && acceptedLegacyChrome && acceptedAMO)
+
+        // 4. BridgedFetchRedirects blocks non-HTTP(S), strips auth on origin/port change, and scopes cookies by path
+        let adminCookie = HTTPCookie(properties: [
+            .name: "admin", .value: "1", .domain: "granted.example", .path: "/admin", .secure: "TRUE",
+        ])!
+        let jar = ProfileStore.dataStore(for: Profile.defaultID).httpCookieStore
+        await jar.setCookie(adminCookie)
+        let adminURL = URL(string: "https://granted.example/admin")!
+        let redirectDelegate = BridgedFetchRedirects(profile: Profile.defaultID)
+        func stepRedirect(from: URL, to: URL) async -> URLRequest? {
+            let task = URLSession.shared.dataTask(with: adminURL)
+            defer { task.cancel() }
+            var next = URLRequest(url: to)
+            next.setValue("admin=1", forHTTPHeaderField: "Cookie")
+            next.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+            next.setValue("Basic proxy", forHTTPHeaderField: "Proxy-Authorization")
+            let resp = HTTPURLResponse(url: from, statusCode: 302, httpVersion: nil, headerFields: nil)!
+            return await withCheckedContinuation { done in
+                redirectDelegate.urlSession(.shared, task: task, willPerformHTTPRedirection: resp, newRequest: next) {
+                    done.resume(returning: $0)
+                }
+            }
+        }
+        let toPublic = await stepRedirect(from: adminURL, to: URL(string: "https://granted.example/public")!)
+        let toOtherPort = await stepRedirect(from: adminURL, to: URL(string: "https://granted.example:8443/admin")!)
+        let toFile = await stepRedirect(from: adminURL, to: URL(string: "file:///etc/hosts")!)
+        await jar.deleteCookie(adminCookie)
+        record(
+            "security: BridgedFetchRedirects scopes path cookies, strips auth on port change, and blocks non-HTTP(S)",
+            toPublic?.value(forHTTPHeaderField: "Cookie") == nil
+                && toPublic?.value(forHTTPHeaderField: "Authorization") == "Bearer secret"
+                && toOtherPort?.value(forHTTPHeaderField: "Authorization") == nil
+                && toOtherPort?.value(forHTTPHeaderField: "Proxy-Authorization") == nil
+                && toFile == nil)
+
+        // 5. PasswordAutofill refuses hidden (opacity:0, 0x0, redirected) cross-origin iframes
+        let loginHTML = "<html><body><form><input id=u autocomplete=username><input id=p type=password></form></body></html>"
+        if let loginServer = serveLoopback(loginHTML) {
+            defer {
+                shutdown(loginServer.socket, SHUT_RDWR)
+                close(loginServer.socket)
+            }
+            let redirStatus = "302 Found\r\nLocation: http://127.0.0.1:\(loginServer.port)/login"
+            let redirServer = serveLoopback("", status: redirStatus)
+            defer {
+                if let redirServer {
+                    shutdown(redirServer.socket, SHUT_RDWR)
+                    close(redirServer.socket)
+                }
+            }
+            let tab = manager.newTab(url: nil, select: false)
+            defer { manager.close(tab) }
+            tab.webView.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+            func testIframe(_ iframeTag: String) async -> (shown: Bool, filled: Bool) {
+                tab.loginTarget = nil
+                await load(tab, html: "<html><body>\(iframeTag)</body></html>", at: "http://127.0.0.1:1/")
+                var subframe: WKFrameInfo?
+                await settle(.seconds(5)) {
+                    let frames = await PageTranslation.allFrames(in: tab.webView) ?? []
+                    guard let found = frames.first(where: { !$0.isMainFrame && $0.securityOrigin.port == Int(loginServer.port) })
+                    else { return false }
+                    let ready = (try? await tab.webView.evaluateJavaScript(
+                        "Boolean(document.querySelector('input[type=password]'))", in: found, contentWorld: PasswordPage.world) as? Bool) ?? false
+                    if ready { subframe = found }
+                    return ready
+                }
+                guard let subframe else { return (false, false) }
+                let origin = "http://127.0.0.1:\(loginServer.port)"
+                let shown = await PasswordAutofill.shared.frameIsShown(subframe, in: tab)
+                let filled = await PasswordAutofill.shared.fill(
+                    username: "fin", password: "secret",
+                    into: LoginTarget(frame: subframe, origin: origin, focused: false), in: tab)
+                return (shown, filled)
+            }
+            let hiddenOpacity = await testIframe(
+                "<iframe src=\"http://127.0.0.1:\(loginServer.port)/login\" width=300 height=160 style=\"opacity:0\"></iframe>")
+            let hiddenZero = await testIframe(
+                "<iframe src=\"http://127.0.0.1:\(loginServer.port)/login\" width=0 height=0 style=\"border:0\"></iframe>")
+            let hiddenRedirect = redirServer.map { server in
+                "<iframe src=\"http://127.0.0.1:\(server.port)/go\" width=300 height=160 style=\"opacity:0\"></iframe>"
+            }
+            let redirectedResult: (shown: Bool, filled: Bool) =
+                if let hiddenRedirect { await testIframe(hiddenRedirect) } else { (shown: false, filled: false) }
+            let visibleResult = await testIframe(
+                "<iframe src=\"http://127.0.0.1:\(loginServer.port)/login\" width=300 height=160></iframe>")
+            record(
+                "security: PasswordAutofill refuses hidden, zero-size, and redirected hidden cross-origin iframes",
+                !hiddenOpacity.shown && !hiddenOpacity.filled
+                    && !hiddenZero.shown && !hiddenZero.filled
+                    && !redirectedResult.shown && !redirectedResult.filled
+                    && visibleResult.shown && visibleResult.filled,
+                "opacity=\(hiddenOpacity) zero=\(hiddenZero) redirect=\(redirectedResult) visible=\(visibleResult)")
+        } else {
+            record("security: PasswordAutofill loopback server starts", false)
+        }
+
+        // 6. identity.launch rejects cleartext remote HTTP and non-web schemes
+        if let idContext = await throwawayContext(["permissions": ["identity"]]) {
+            let httpReply = await ExtensionAPIBridge.shared.handle(
+                ["artemisCompat": "identity.launch", "url": "http://idp.example/auth", "interactive": false],
+                for: idContext)
+            let fileReply = await ExtensionAPIBridge.shared.handle(
+                ["artemisCompat": "identity.launch", "url": "file:///etc/hosts", "interactive": false],
+                for: idContext)
+            record(
+                "security: identity.launch rejects non-HTTPS remote and file URLs",
+                httpReply?["url"] == nil && httpReply?["error"] != nil
+                    && fileReply?["url"] == nil && fileReply?["error"] != nil)
         }
     }
 }
