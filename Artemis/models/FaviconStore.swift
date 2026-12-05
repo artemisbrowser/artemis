@@ -30,6 +30,7 @@ final class FaviconStore {
 
     // how many hosts' icons stay in memory; an evicted one reloads from disk
     private static let memoryLimit = 300
+    private nonisolated static let diskQueue = DispatchQueue(label: "com.artemis.favicon-disk", qos: .utility)
 
     // host → icon; bounded, and emptied by the system under memory pressure
     private let cache: NSCache<NSString, Entry> = {
@@ -79,11 +80,14 @@ final class FaviconStore {
     /// delete the icons written since `since`, each named for a site visited; icons
     /// already in memory stay, so open tabs keep theirs
     func removeIcons(since: Date) {
-        let files = (try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        for file in files {
-            let written = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-            if (written ?? .now) >= since { try? FileManager.default.removeItem(at: file) }
+        let dir = dir
+        Self.diskQueue.sync {
+            let files = (try? FileManager.default.contentsOfDirectory(
+                at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+            for file in files {
+                let written = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                if (written ?? .now) >= since { try? FileManager.default.removeItem(at: file) }
+            }
         }
     }
 
@@ -203,7 +207,12 @@ final class FaviconStore {
                 cache.setObject(Entry(image: image), forKey: key as NSString)
                 knownMissing.remove(key)
                 versions[key]?.value &+= 1
-                if !isPrivate { try? png.write(to: fileURL(for: key)) }
+                if !isPrivate {
+                    let destination = fileURL(for: key)
+                    Self.diskQueue.async {
+                        try? png.write(to: destination, options: .atomic)
+                    }
+                }
                 return
             }
         }
@@ -224,16 +233,8 @@ final class FaviconStore {
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
-        defer { bytes.task.cancel() }
-        guard response.expectedContentLength <= maxBytes else { return nil }
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                guard data.count <= maxBytes else { return nil }
-            }
-        } catch { return nil }
+        guard case .data(let data) = await ChunkedDownload.load(request, via: session, cap: maxBytes)
+        else { return nil }
         guard let image = NSImage(data: data), image.size.width > 0, image.size.height > 0 else { return nil }
         // a vector rep reports no pixels and renders at the cap
         let pixels = image.representations.map { max($0.pixelsWide, $0.pixelsHigh) }.max() ?? 0

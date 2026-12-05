@@ -601,7 +601,9 @@ final class TabManager {
 
         // playing-media state, for the sidebar speaker indicator, tab mute and Now Playing
         let media = MediaStateReporter { [weak self] webView, info, frame, playing, pageMedia in
-            guard let tab = self?.tab(hosting: webView) else { return }
+            guard let tab = (webView.navigationDelegate as? BrowserTab)
+                ?? (self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed)?.tab(hosting: webView)
+            else { return }
             tab.setFramePlaying(playing, frame: frame)
             tab.setFrameMedia(pageMedia, frame: frame, info: info)
         }
@@ -2432,7 +2434,10 @@ final class TabManager {
     private func startArchiveSweeps() {
         archiveStaleTabs()
         archiveTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
-            self?.archiveStaleTabs()
+            MainActor.assumeIsolated {
+                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
+                manager.archiveStaleTabs()
+            }
         }
         watchMemoryPressure()
     }
@@ -2552,7 +2557,10 @@ final class TabManager {
         let source = DispatchSource.makeMemoryPressureSource(eventMask: events, queue: .main)
         source.setEventHandler { [weak self, weak source] in
             let critical = source?.data.contains(.critical) ?? true
-            Task { await self?.relieveMemoryPressure(critical: critical) }
+            Task { @MainActor in
+                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
+                await manager.relieveMemoryPressure(critical: critical)
+            }
         }
         source.resume()
         memoryPressureSource = source
@@ -2561,7 +2569,7 @@ final class TabManager {
             withTimeInterval: PerfFlags.keepsNewestAwake ? 60 : 300, repeats: true
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let manager = self ?? BrowserWindows.shared.mainManagers.first else { return }
+                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
                 Task { await manager.hibernateIdleTabs() }
             }
         }

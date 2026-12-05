@@ -220,8 +220,9 @@ final class AutofillStore {
         if let encoded { AppStorageLocation.writeDurable(encoded, to: file) }
     }
 
-    /// the write finished before it returns, for `applicationWillTerminate`, where a queued one dies with the process
+    /// flushes queued vault deletes and finishes the write before returning, for `applicationWillTerminate`
     func saveNow(keepsBackup: Bool = true) {
+        Self.queue.sync {}
         if let encoded { AppStorageLocation.writeDurableNow(encoded, to: file, keepsBackup: keepsBackup) }
     }
 

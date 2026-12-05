@@ -7,6 +7,160 @@ import Compression
 import CryptoKit
 import Foundation
 import Observation
+import os
+
+/// downloads a request in chunks up to `cap` bytes, cancelling immediately on task
+/// cancellation, a rejected response, or byte overflow
+nonisolated enum ChunkedDownload {
+    enum Outcome: Sendable {
+        case data(Data)
+        case refused
+        case unreachable
+    }
+
+    static func load(
+        _ request: URLRequest,
+        via session: URLSession,
+        cap: Int,
+        accept: @escaping @Sendable (URLResponse) -> Bool = { _ in true }
+    ) async -> Outcome {
+        let loader = Loader(cap: cap, accept: accept)
+        let task = session.dataTask(with: request)
+        task.delegate = loader
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                loader.start(task, continuation: continuation)
+            }
+        } onCancel: {
+            loader.cancel()
+        }
+    }
+
+    private nonisolated final class Loader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private struct State {
+            var task: URLSessionDataTask?
+            var continuation: CheckedContinuation<Outcome, Never>?
+            var data = Data()
+            var finished = false
+            var cancelled = false
+        }
+
+        private let cap: Int
+        private let accept: @Sendable (URLResponse) -> Bool
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        init(cap: Int, accept: @escaping @Sendable (URLResponse) -> Bool) {
+            self.cap = cap
+            self.accept = accept
+        }
+
+        func start(_ task: URLSessionDataTask, continuation: CheckedContinuation<Outcome, Never>) {
+            let shouldResume = state.withLock { s -> Bool in
+                if s.cancelled {
+                    s.finished = true
+                    return false
+                }
+                s.task = task
+                s.continuation = continuation
+                return true
+            }
+            if shouldResume {
+                task.resume()
+            } else {
+                task.cancel()
+                continuation.resume(returning: .unreachable)
+            }
+        }
+
+        func cancel() {
+            let (task, continuation) = state.withLock { s -> (URLSessionDataTask?, CheckedContinuation<Outcome, Never>?) in
+                s.cancelled = true
+                s.finished = true
+                s.data = Data()
+                let task = s.task
+                let continuation = s.continuation
+                s.task = nil
+                s.continuation = nil
+                return (task, continuation)
+            }
+            task?.cancel()
+            continuation?.resume(returning: .unreachable)
+        }
+
+        private func finish(_ outcome: Outcome) {
+            let continuation = state.withLock { s -> CheckedContinuation<Outcome, Never>? in
+                s.finished = true
+                s.task = nil
+                s.data = Data()
+                let continuation = s.continuation
+                s.continuation = nil
+                return continuation
+            }
+            continuation?.resume(returning: outcome)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            dataTask: URLSessionDataTask,
+            didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            guard accept(response) else {
+                completionHandler(.cancel)
+                finish(.unreachable)
+                return
+            }
+            let expected = response.expectedContentLength
+            guard expected <= Int64(cap) else {
+                completionHandler(.cancel)
+                finish(.refused)
+                return
+            }
+            if expected > 0 {
+                state.withLock { s in
+                    guard !s.finished else { return }
+                    s.data.reserveCapacity(min(Int(expected), min(cap, 1 << 20)))
+                }
+            }
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let overflow = state.withLock { s -> CheckedContinuation<Outcome, Never>? in
+                guard !s.finished else { return nil }
+                if chunk.count > cap - s.data.count {
+                    s.finished = true
+                    s.task = nil
+                    s.data = Data()
+                    let continuation = s.continuation
+                    s.continuation = nil
+                    return continuation
+                }
+                s.data.append(chunk)
+                return nil
+            }
+            if let overflow {
+                dataTask.cancel()
+                overflow.resume(returning: .refused)
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+            let result = state.withLock { s -> (CheckedContinuation<Outcome, Never>, Outcome)? in
+                guard let continuation = s.continuation else { return nil }
+                s.finished = true
+                s.task = nil
+                s.continuation = nil
+                let payload = s.data
+                s.data = Data()
+                return (continuation, error == nil ? .data(payload) : .unreachable)
+            }
+            if let (continuation, outcome) = result {
+                continuation.resume(returning: outcome)
+            }
+        }
+    }
+}
 
 /// a file an add-on fetches over HTTPS or from inside the app: at most `size` bytes, stored only when its SHA-256 matches
 /// the pin. a pin with a `cdhash` is a zipped plug-in bundle, see `AddonPlugins`
@@ -61,30 +215,26 @@ nonisolated enum AddonDownload {
             return data.count <= cap ? .success(data) : .failure(.refused)
         }
         guard allowed(url) else { return .failure(.unreachable) }
+        let request = URLRequest(url: url)
         let download = Task { () -> Result<Data, Failure> in
-            guard let (bytes, response) = try? await session.bytes(from: url),
-                (response as? HTTPURLResponse)?.statusCode == 200, allowed(response.url)
-            else { return .failure(.unreachable) }
-            guard response.expectedContentLength <= cap else { return .failure(.refused) }
-            var data = [UInt8]()
-            data.reserveCapacity(min(cap, 1 << 20))
-            do {
-                for try await byte in bytes {
-                    guard data.count < cap else {
-                        bytes.task.cancel()
-                        return .failure(.refused)
-                    }
-                    data.append(byte)
-                }
-            } catch { return .failure(.unreachable) }
-            return .success(Data(data))
+            switch await ChunkedDownload.load(request, via: session, cap: cap, accept: { response in
+                (response as? HTTPURLResponse)?.statusCode == 200 && allowed(response.url)
+            }) {
+            case .data(let data): .success(data)
+            case .refused: .failure(.refused)
+            case .unreachable: .failure(.unreachable)
+            }
         }
         let timer = Task {
             try await Task.sleep(for: limit)
             download.cancel()
         }
         defer { timer.cancel() }
-        return await download.value
+        return await withTaskCancellationHandler {
+            await download.value
+        } onCancel: {
+            download.cancel()
+        }
     }
 
     /// nil once `file` holds what `entry` pins

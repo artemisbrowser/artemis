@@ -749,6 +749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for profile in BrowserCore.shared.profiles { profile.saveNow() }
         ZoomStore.shared.saveNow()
         RoutingStore.shared.saveNow()
+        WebApps.shared.saveNow()
         AutofillStore.shared.saveNow()
         PasswordStore.saveNow()
         AppStorageLocation.retryUnsavedNow()

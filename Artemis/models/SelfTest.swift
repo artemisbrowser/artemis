@@ -1768,6 +1768,20 @@ enum SelfTest {
             store.saveNow()
         } reload: { RoutingStore(fileURL: $0).rules.count }
 
+        let quitApp = WebApps.shared.install(
+            URL(string: "https://quit.selftest.example/")!, name: "SelfTest Quit App",
+            from: manager.currentSpace, icon: nil)
+        var editedQuitApp = quitApp
+        editedQuitApp.floats = true
+        WebApps.shared.update(editedQuitApp)
+        WebApps.shared.saveNow()
+        let persistedApps = AppStorageLocation.loadDurable([WebApp].self, from: AppStorageLocation.file("apps.json"))
+        record(
+            "durable: WebApps saveNow flushes debounced edits synchronously",
+            persistedApps?.first(where: { $0.id == quitApp.id })?.floats == true)
+        WebApps.shared.remove(quitApp)
+        WebApps.shared.saveNow()
+
         try? FileManager.default.removeItem(at: url)
         try? FileManager.default.removeItem(at: backup)
 
@@ -7763,6 +7777,18 @@ enum SelfTest {
                 refused?.isBlocked == true && manager.permissionQueue.isEmpty,
                 refused.map { "\($0.state)" } ?? "nothing")
             while manager.currentPermissionRequest != nil { manager.answerPermission(.deny, remember: false) }
+
+            let wkDownload = await tab.webView.startDownload(using: URLRequest(url: URL(string: site + "/file")!))
+            let cancelled = DownloadItem(download: wkDownload, filename: "cancel.txt")
+            cancelled.cancel()
+            cancelled.download(
+                wkDownload,
+                didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
+                resumeData: nil)
+            record(
+                "downloads: a failure delivered after cancel keeps the download cancelled",
+                cancelled.state == .cancelled && cancelled.errorText == nil,
+                "\(cancelled.state) \(cancelled.errorText ?? "nil")")
         } else {
             record("downloads: a local server for the click checks", false)
         }
@@ -9302,6 +9328,21 @@ enum SelfTest {
         record(
             "tabstate: an immediate save lands before it returns",
             TabStateStore.load(id) == Data("now".utf8))
+
+        // a queued async save must never resurrect a removed tab or overwrite a newer immediate save
+        let raceID = UUID()
+        TabStateStore.save(Data("stale".utf8), for: raceID, immediately: false)
+        TabStateStore.remove(raceID)
+        try? await Task.sleep(for: .milliseconds(100))
+        record("tabstate: a queued save never resurrects a removed tab", TabStateStore.load(raceID) == nil)
+
+        TabStateStore.save(Data("stale".utf8), for: raceID, immediately: false)
+        TabStateStore.save(Data("fresh".utf8), for: raceID, immediately: true)
+        try? await Task.sleep(for: .milliseconds(100))
+        record(
+            "tabstate: a queued save never overwrites a newer immediate save",
+            TabStateStore.load(raceID) == Data("fresh".utf8))
+        TabStateStore.remove(raceID)
 
         // an oversized blob is dropped rather than written; the tab still comes back at its url
         TabStateStore.save(Data(repeating: 0x41, count: 600 * 1024), for: id)
@@ -12498,6 +12539,42 @@ enum SelfTest {
         record(
             "fulltext: and leaves none of their text in the database or its log",
             !bytes.isEmpty && !bytes.contains { $0.range(of: Data("alcitrine".utf8)) != nil })
+
+        // a failed open must not brick later opens once the directory exists
+        let scratchRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-fts-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+        let scratchFile = scratchRoot.appendingPathComponent("index.sqlite")
+        let scratch = FullTextIndex(fileURL: scratchFile)
+        await scratch.record(url: alpha, title: "Too Early", body: "unwritable initial attempt")
+        let earlyCount = await scratch.count()
+        try? FileManager.default.createDirectory(at: scratchRoot, withIntermediateDirectories: true)
+        await scratch.record(url: alpha, title: "Initial", body: "recoverytext original entry")
+        let recoveredCount = await scratch.count()
+        let recoveredHits = await scratch.search("recoverytext")
+        record(
+            "fulltext: recovers after an initial failed open",
+            earlyCount == 0 && recoveredCount == 1 && !recoveredHits.isEmpty)
+
+        // a mid-transaction write failure must roll back cleanly without desyncing pages and urls
+        var rawDB: OpaquePointer?
+        var rolledBack = false
+        if sqlite3_open_v2(scratchFile.path, &rawDB, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let rawDB {
+            sqlite3_exec(rawDB, "PRAGMA busy_timeout = 3000;", nil, nil, nil)
+            let triggerSQL = "CREATE TRIGGER fail_urls BEFORE INSERT ON urls BEGIN SELECT RAISE(ABORT, 'selftest'); END;"
+            if sqlite3_exec(rawDB, triggerSQL, nil, nil, nil) == SQLITE_OK {
+                await scratch.record(url: alpha, title: "Broken", body: "brokenreplacement should rollback")
+                let keptOld = !(await scratch.search("recoverytext")).isEmpty
+                let droppedNew = (await scratch.search("brokenreplacement")).isEmpty
+                sqlite3_exec(rawDB, "DROP TRIGGER fail_urls;", nil, nil, nil)
+                await scratch.record(url: beta, title: "After", body: "postrollback write succeeds")
+                let wroteAfter = !(await scratch.search("postrollback")).isEmpty
+                rolledBack = keptOld && droppedNew && wroteAfter
+            }
+            sqlite3_close_v2(rawDB)
+        }
+        await scratch.close()
+        record("fulltext: a mid-transaction error rolls back cleanly", rolledBack)
     }
 
     /// the other half: does a real page's text actually reach the index?
@@ -13732,14 +13809,25 @@ enum SelfTest {
                 && address.merging(SavedAddress(city: "Islington")).givenName == "Ada")
 
         let quitFile = FileManager.default.temporaryDirectory.appendingPathComponent("autofill-quit-\(UUID().uuidString).json")
-        let noNumbers = CardVault(put: { _, _ in true }, read: { _ in nil }, delete: { _ in })
-        let quitting = AutofillStore(file: quitFile, vault: noNumbers)
+        let deletedKeys = OSAllocatedUnfairLock(initialState: Set<String>())
+        let trackedVault = CardVault(
+            put: { _, _ in true },
+            read: { _ in nil },
+            delete: { key in
+                Thread.sleep(forTimeInterval: 0.05)
+                deletedKeys.withLock { $0.insert(key) }
+            })
+        let quitting = AutofillStore(file: quitFile, vault: trackedVault)
         let late = SavedAddress(givenName: "Late", street: "9 Quit Street")
         quitting.save(late)
+        let doomedCard = SavedCard(holder: "Late", expiryMonth: 4, expiryYear: 2029, brand: .visa, last4: "4242")
+        quitting.save(doomedCard, number: "4242424242424242")
+        quitting.delete(doomedCard)
         quitting.saveNow()
         record(
-            "autofill: a change flushed by the quit save is on disk when it returns",
-            AutofillStore(file: quitFile, vault: noNumbers).addresses.contains { $0.id == late.id })
+            "autofill: a change flushed by the quit save is on disk and vault deletes are drained when it returns",
+            AutofillStore(file: quitFile, vault: trackedVault).addresses.contains { $0.id == late.id }
+                && deletedKeys.withLock { $0.contains(doomedCard.id.uuidString) })
         for suffix in ["", ".bak"] { try? FileManager.default.removeItem(atPath: quitFile.path + suffix) }
 
         try? await Task.sleep(for: .milliseconds(300))
@@ -30751,6 +30839,27 @@ extension SelfTest {
         record(
             "addons: a server that stalls is given up on at the deadline, and fails cleanly",
             failedCleanly() && Date().timeIntervalSince(began) < 3, "\(Date().timeIntervalSince(began)) s")
+
+        var refusedByLength = false
+        if case .failure(.refused) = await AddonDownload.load(
+            URL(string: "http://127.0.0.1:\(server.port)\(served(v2))")!, cap: 2, within: .seconds(5))
+        {
+            refusedByLength = true
+        }
+        var streamOverflow = false
+        if let stream = LiveLoopback(reply: { _, _ in
+            Data("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".utf8) + Data(repeating: 0x61, count: 1024)
+        }) {
+            defer { stream.close() }
+            if case .failure(.refused) = await AddonDownload.load(
+                URL(string: "http://127.0.0.1:\(stream.port)/big")!, cap: 16, within: .seconds(5))
+            {
+                streamOverflow = true
+            }
+        }
+        record(
+            "addons: chunked download refuses responses larger than the cap",
+            refusedByLength && streamOverflow)
 
         point(at: server)
         async let first: Void = addons.install(.boosts)
