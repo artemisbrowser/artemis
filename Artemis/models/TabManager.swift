@@ -581,6 +581,7 @@ final class TabManager {
             EditingFocusReporter.install(into: ucc)
             ScrollReporter.install(into: ucc)
             HomeEgg.install(into: ucc)
+            AgentPage.install(into: ucc)
         }
         mediaStateReporter = media
 
@@ -1703,7 +1704,7 @@ final class TabManager {
         }
         if let tab, let task = AgentBridge.shared.task(of: tab.id), task.isWorking, task.turnTabs.contains(tab.id) {
             let what = permissions.map(\.request).formatted(.list(type: .and))
-            Task { decide(await task.permit(what, from: origin) ? .allow : .deny) }
+            Task { decide(await task.permit(what, from: origin, tabID: tab.id) ? .allow : .deny) }
             return
         }
         if let waiting = permissionQueue.first(where: {
@@ -1764,6 +1765,7 @@ final class TabManager {
         let doomed = permissionQueue.filter { $0.tabID == tab.id }
         permissionQueue.removeAll { $0.tabID == tab.id }
         for request in doomed { request.abandon() }
+        AgentBridge.shared.task(of: tab.id)?.denyPermissions(for: tab.id)
     }
 
     // MARK: - Peek / Glance

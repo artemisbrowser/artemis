@@ -96,6 +96,8 @@ final class AgentTask: Identifiable {
         let choices: [String]
         /// a page's permission request: Allow or Don't Allow, answered by the user alone
         let permission: Bool
+        /// the tab that asked, when `permission` is true
+        let tabID: BrowserTab.ID?
         fileprivate let answer: (Answer) -> Void
     }
 
@@ -170,8 +172,13 @@ final class AgentTask: Identifiable {
     /// whether Claude Code's auto-mode classifier judges its calls; nil until Claude Code answers
     @ObservationIgnored private(set) var classifies: Bool?
     @ObservationIgnored private var input: FileHandle?
+    @ObservationIgnored private var stdoutHandle: FileHandle?
+    @ObservationIgnored private var stderrHandle: FileHandle?
     @ObservationIgnored private var output = Data()
     @ObservationIgnored private var complaints = Data()
+
+    private static let maxOutputBytes = 16 << 20
+    private static let maxComplaintBytes = 16 << 10
 
     /// nil in a locked space, and in a window that isn't a browser window. A reopened chat starts in Manual
     init?(in manager: TabManager, throwaway: Bool = false, reopening chat: AgentChat? = nil) {
@@ -266,12 +273,15 @@ final class AgentTask: Identifiable {
         host.count > 60 ? "…" + host.suffix(60) : host
     }
 
-    func ask(_ title: String, _ detail: String = "", always: Bool = false, choices: [String] = [], permission: Bool = false) async -> Answer {
+    func ask(
+        _ title: String, _ detail: String = "", always: Bool = false, choices: [String] = [],
+        permission: Bool = false, tabID: BrowserTab.ID? = nil
+    ) async -> Answer {
         await withCheckedContinuation { waiting in
             let detail = detail.split(separator: "\n", omittingEmptySubsequences: false).map { Self.plain(String($0)) }
             let question = Question(
                 title: String(Self.plain(title).prefix(240)), detail: detail.joined(separator: "\n"), always: always,
-                choices: choices.map(Self.plain), permission: permission
+                choices: choices.map(Self.plain), permission: permission, tabID: tabID
             ) { waiting.resume(returning: $0) }
             if let answers { question.answer(answers(question)) } else {
                 questions.append(question)
@@ -282,14 +292,27 @@ final class AgentTask: Identifiable {
 
     /// a page in one of its tabs asks to `what`: the user answers in the panel while the task's calls wait,
     /// and the agent hears only whether it was allowed
-    func permit(_ what: String, from origin: String) async -> Bool {
+    func permit(_ what: String, from origin: String, tabID: BrowserTab.ID? = nil) async -> Bool {
         let site = origin.replacing(/^https?:\/\//, with: "")
         permitting += 1
-        let allowed = await ask("\(site) wants to \(what)", permission: true) == .once
+        let allowed = await ask("\(site) wants to \(what)", permission: true, tabID: tabID) == .once
         permitting -= 1
         note(.step, "\(allowed ? "Allowed" : "Didn't allow") \(site) to \(what)", act: "permission")
         told += "[\(site) asked to \(what). The user \(allowed ? "allowed" : "denied") it.]\n"
         return allowed
+    }
+
+    /// denies any unanswered permission questions for a tab that navigated or closed
+    func denyPermissions(for tabID: BrowserTab.ID) {
+        let doomed = questions.filter { $0.permission && $0.tabID == tabID }
+        guard !doomed.isEmpty else { return }
+        questions.removeAll { $0.permission && $0.tabID == tabID }
+        for question in doomed { question.answer(.refuse) }
+    }
+
+    /// the first unanswered permission prompt waiting on `tabID`, if any
+    func pendingPermission(for tabID: BrowserTab.ID) -> Question? {
+        questions.first { $0.permission && $0.tabID == tabID }
     }
 
     /// waits while a page's permission request is with the user, then hands over what was answered
@@ -517,6 +540,10 @@ final class AgentTask: Identifiable {
     func close() {
         isClosed = true
         stop()
+        stdoutHandle?.readabilityHandler = nil
+        stderrHandle?.readabilityHandler = nil
+        stdoutHandle = nil
+        stderrHandle = nil
         process?.terminate()
         AgentBridge.shared.end(self)
         try? FileManager.default.removeItem(at: folder)
@@ -551,11 +578,19 @@ final class AgentTask: Identifiable {
         process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(data) } }
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.complaints.append(data) } }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.receivedComplaint(data) } }
         }
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended() } }
@@ -567,6 +602,8 @@ final class AgentTask: Identifiable {
             try JSONSerialization.data(withJSONObject: servers).write(to: config)
             try process.run()
         } catch {
+            stdout.fileHandleForReading.readabilityHandler = nil
+            stderr.fileHandleForReading.readabilityHandler = nil
             AgentBridge.shared.end(self)
             note(.problem, "Claude Code couldn't start: \(error.localizedDescription)")
             return false
@@ -574,6 +611,8 @@ final class AgentTask: Identifiable {
         // a write after the CLI quit must fail, not kill the app
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         input = stdin.fileHandleForWriting
+        stdoutHandle = stdout.fileHandleForReading
+        stderrHandle = stderr.fileHandleForReading
         self.process = process
         sentMode = "default"
         launched = chosen
@@ -617,8 +656,20 @@ final class AgentTask: Identifiable {
         try? input?.write(contentsOf: AgentSocket.line(object))
     }
 
+    private func receivedComplaint(_ data: Data) {
+        complaints.append(data)
+        if complaints.count > Self.maxComplaintBytes {
+            complaints = Data(complaints.suffix(Self.maxComplaintBytes))
+        }
+    }
+
     private func received(_ data: Data) {
         output.append(data)
+        if output.count > Self.maxOutputBytes {
+            debugLog("agent task output exceeded \(Self.maxOutputBytes) bytes without newline; dropping buffer")
+            output.removeAll(keepingCapacity: false)
+            return
+        }
         for line in output.takeLines() {
             guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
             switch event["type"] as? String {
@@ -656,6 +707,10 @@ final class AgentTask: Identifiable {
     }
 
     private func ended() {
+        stdoutHandle?.readabilityHandler = nil
+        stderrHandle?.readabilityHandler = nil
+        stdoutHandle = nil
+        stderrHandle = nil
         if isWorking {
             let said = String(decoding: complaints.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             note(.problem, said.isEmpty ? "Claude Code stopped." : "Claude Code stopped: \(said)")

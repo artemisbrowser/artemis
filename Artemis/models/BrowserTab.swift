@@ -182,6 +182,48 @@ final class BrowserTab: NSObject, Identifiable {
     /// started it; false cancels it
     var agentGate: ((WKNavigationAction, Date?) -> Bool)?
 
+    struct AgentArmedUpload {
+        let urls: [URL]
+        let consumed: (Result<[URL], AgentFailure>) -> Void
+    }
+
+    struct AgentDialogPolicy {
+        var accept: Bool
+        var promptText: String
+        var once: Bool
+    }
+
+    struct AgentDialogRecord {
+        let kind: String
+        let message: String
+        let host: String
+        let handled: Bool
+        let accepted: Bool?
+        let timestamp: Date
+    }
+
+    @ObservationIgnored var agentArmedUpload: AgentArmedUpload?
+    @ObservationIgnored var agentDialogPolicy: AgentDialogPolicy?
+    @ObservationIgnored private(set) var recentAgentDialogs: [AgentDialogRecord] = []
+    @ObservationIgnored private(set) var agentNetworkLog: [[String: Any]] = []
+
+    func clearAgentHooks() {
+        agentArmedUpload = nil
+        agentDialogPolicy = nil
+    }
+
+    func clearAgentNetworkLog() {
+        agentNetworkLog.removeAll()
+    }
+
+    private func recordAgentNetwork(_ entry: [String: Any]) {
+        guard agentName != nil else { return }
+        agentNetworkLog.append(entry)
+        if agentNetworkLog.count > 200 {
+            agentNetworkLog.removeFirst(agentNetworkLog.count - 200)
+        }
+    }
+
     /// set through `navigator.setAppBadge`, and dropped once the tab leaves `appBadgeOrigin`
     private(set) var appBadge: AppBadge?
     @ObservationIgnored private var appBadgeOrigin: String?
@@ -795,6 +837,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// a page being dropped: cut off from this tab and silent at once, closed once any fade
     /// over it has landed, so nothing that still holds the view can keep it playing
     func retire() {
+        clearAgentHooks()
         guard let webView = madeWebView else { return }
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
@@ -1480,9 +1523,9 @@ final class BrowserTab: NSObject, Identifiable {
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 
-    /// the whole document, not just the viewport, capped at 6000×24000pt and 1600pt wide
+    /// the whole document, not just the viewport, capped at 6000x24000pt and `maxWidth` pt wide
     @MainActor
-    private func fullPageSnapshot() async -> NSImage? {
+    func fullPageSnapshot(maxWidth: Double = 1600) async -> NSImage? {
         let size = try? await webView.evaluateJavaScript("""
             [Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0, innerWidth),
              Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0, innerHeight)]
@@ -1490,7 +1533,7 @@ final class BrowserTab: NSObject, Identifiable {
         guard let size, size.count == 2 else { return nil }
         let config = WKSnapshotConfiguration()
         config.rect = CGRect(x: 0, y: 0, width: min(size[0], 6000), height: min(size[1], 24000))
-        config.snapshotWidth = NSNumber(value: min(size[0], 1600))
+        config.snapshotWidth = NSNumber(value: min(size[0], max(100, min(maxWidth, 4096))))
         config.afterScreenUpdates = true
         return try? await webView.takeSnapshot(configuration: config)
     }
@@ -1897,6 +1940,14 @@ extension BrowserTab: WKNavigationDelegate {
         wakeStill = nil
         traceLoad("didFailProvisional \((error as NSError).code)", navigation, ended: true)
         if navigation === requestedNavigation { endRequestedLoad() }
+        recordAgentNetwork([
+            "kind": "navigation",
+            "url": (webView.url ?? lastAttemptedURL)?.absoluteString ?? "",
+            "status": 0,
+            "ok": false,
+            "error": error.localizedDescription,
+            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
+        ])
         if let navigation, navigationDecisions.object(forKey: navigation)?.intValue == userAgentAllowed {
             matchUserAgent()
         }
@@ -1913,6 +1964,14 @@ extension BrowserTab: WKNavigationDelegate {
         wakeStill = nil
         traceLoad("didFail \((error as NSError).code)", navigation, ended: true)
         endLoad(after: navigation)
+        recordAgentNetwork([
+            "kind": "navigation",
+            "url": (webView.url ?? lastAttemptedURL)?.absoluteString ?? "",
+            "status": 0,
+            "ok": false,
+            "error": error.localizedDescription,
+            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
+        ])
         handleLoadError(error)
     }
 
@@ -2237,6 +2296,14 @@ extension BrowserTab: WKNavigationDelegate {
                 + "canShow=\(navigationResponse.canShowMIMEType)")
         let http = response as? HTTPURLResponse
         if navigationResponse.isForMainFrame { mainHTTPResponse = http?.url }
+        recordAgentNetwork([
+            "kind": navigationResponse.isForMainFrame ? "document" : "subframe",
+            "url": response.url?.absoluteString ?? "",
+            "status": http?.statusCode ?? 0,
+            "ok": (http?.statusCode ?? 200) < 400,
+            "mimeType": response.mimeType ?? "",
+            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
+        ])
         if let http, let host = response.url?.host(), response.url?.scheme == "https",
             let header = http.value(forHTTPHeaderField: "Strict-Transport-Security"),
             let certificateTrust, !certificateTrust.hasException(for: host, ephemeral: isPrivate)
@@ -2304,6 +2371,7 @@ extension BrowserTab: WKNavigationDelegate {
             return false
         }
         if appStarted { return true }
+        if DownloadManager.shared.hasAgentWaiter(for: id) { return true }
         let crossOrigin = initiator.map { $0 != site && $0 != openerOrigin } ?? false
         if let press, userInitiated || !crossOrigin {
             spentDownloadGesture = press
@@ -2339,7 +2407,7 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationAction didBecome download")
         traceLoad("action became download")
-        DownloadManager.shared.register(download)
+        DownloadManager.shared.register(download, tabID: id)
     }
 
     func webView(
@@ -2349,7 +2417,7 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationResponse didBecome download")
         traceLoad("response became download")
-        DownloadManager.shared.register(download)
+        DownloadManager.shared.register(download, tabID: id)
     }
 
     /// hand the page's declared icon to the shared store, which fetches and caches it by host
@@ -2430,6 +2498,24 @@ extension BrowserTab: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping ([URL]?) -> Void
     ) {
+        if let armed = agentArmedUpload {
+            agentArmedUpload = nil
+            if armed.urls.count > 1, !parameters.allowsMultipleSelection {
+                completionHandler(nil)
+                armed.consumed(.failure(AgentFailure("This file input accepts only one file.")))
+                return
+            }
+            if !parameters.allowsDirectories, armed.urls.contains(where: {
+                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            }) {
+                completionHandler(nil)
+                armed.consumed(.failure(AgentFailure("This file input does not accept directories.")))
+                return
+            }
+            completionHandler(armed.urls)
+            armed.consumed(.success(armed.urls))
+            return
+        }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = parameters.allowsDirectories
@@ -2532,6 +2618,27 @@ extension BrowserTab: WKUIDelegate {
         _ kind: PageDialogRequest.Kind, message: String, frame: WKFrameInfo,
         respond: @escaping (PageDialogRequest.Answer) -> Void
     ) {
+        let kindName = switch kind {
+        case .alert: "alert"
+        case .confirm: "confirm"
+        case .prompt: "prompt"
+        case .leaveConfirm: "beforeunload"
+        case .openExternal: "openExternal"
+        case .httpAuth: "httpAuth"
+        }
+        if let policy = agentDialogPolicy {
+            if policy.once { agentDialogPolicy = nil }
+            recentAgentDialogs.append(AgentDialogRecord(
+                kind: kindName, message: message, host: frame.securityOrigin.host,
+                handled: true, accepted: policy.accept, timestamp: Date()))
+            if recentAgentDialogs.count > 50 { recentAgentDialogs.removeFirst(recentAgentDialogs.count - 50) }
+            respond(.init(confirmed: policy.accept, text: policy.promptText))
+            return
+        }
+        recentAgentDialogs.append(AgentDialogRecord(
+            kind: kindName, message: message, host: frame.securityOrigin.host,
+            handled: false, accepted: nil, timestamp: Date()))
+        if recentAgentDialogs.count > 50 { recentAgentDialogs.removeFirst(recentAgentDialogs.count - 50) }
         guard !suppressesDialogs, pendingDialog == nil else {
             // a refused `beforeunload` means the navigation goes ahead
             return respond(.init(confirmed: kind == .leaveConfirm))
