@@ -51,11 +51,14 @@ struct UrlField: View {
                 .accessibilityValue(tab?.url?.absoluteString ?? "")
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { tabManager.editAddress() }
-            if !inToolbar, let tab {
-                ReaderButton(tab: tab)
-                PageTranslationButton(tab: tab)
-                PasswordKeyButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
-                AutofillOfferButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+            if !inToolbar {
+                if let tab {
+                    ReaderButton(tab: tab)
+                    PageTranslationButton(tab: tab)
+                    PasswordKeyButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+                    AutofillOfferButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+                }
+                CardVaultButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
             }
             PinnedExtensionsBar()
             if !inToolbar {
@@ -166,6 +169,7 @@ struct PageActions: View {
                 PasswordKeyButton(tab: tab)
                 AutofillOfferButton(tab: tab)
             }
+            CardVaultButton(tab: tab)
             SiteSettingsButton(tab: tab)
         }
         .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)

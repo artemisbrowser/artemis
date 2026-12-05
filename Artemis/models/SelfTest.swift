@@ -13423,6 +13423,22 @@ enum SelfTest {
         } else {
             record("autofill: an http page is never offered or filled a card", false, "no fields reported")
         }
+        let insecureVault = await Autofill.shared.fillCard(card, in: tab)
+        record("autofill: vault fillCard rejects an http page", insecureVault == .insecurePage, "\(insecureVault)")
+
+        let cardWithCVC = SavedCard(
+            nickname: "Work Visa", holder: "Ada Lovelace", expiryMonth: 4, expiryYear: 2029, brand: .other, last4: "",
+            profileID: profile)
+        store.saveCard(cardWithCVC, number: "4242 4242 4242 4242", nickname: "Work Visa", securityCode: "737")
+        let savedWithCVC = store.cards(in: tab.loginProfile).first { $0.id == cardWithCVC.id } ?? cardWithCVC
+        await show(autofillCardForm)
+        let vaultResult = await Autofill.shared.fillCard(savedWithCVC, in: tab)
+        let withCVCValues = await read("return [cn, p1, em, ey, cvc].map(e => e.value).join('|')")
+        record(
+            "autofill: vault fillCard fills optional stored security code on https checkout forms",
+            vaultResult == .filled && withCVCValues == "Ada Lovelace|4242|04|2029|737",
+            "\(vaultResult) / \(withCVCValues)")
+        store.delete(savedWithCVC)
 
         await loadAutofill(tab, """
             <html><body><form><input id=holder autocomplete=cc-name></form>
@@ -13777,6 +13793,82 @@ enum SelfTest {
         Autofill.shared.learn(body, origin: "http://shop.autofill.example", in: tab)
         record("autofill: an http submit never offers its card", tab.autofillOffer?.card == nil)
         manager.close(tab)
+
+        // legacy JSON without nickname or hasSecurityCode decodes with defaults
+        let legacyJSON = Data("""
+            {"id":"\(UUID().uuidString)","holder":"Ada","expiryMonth":5,"expiryYear":2030,"brand":"visa","last4":"4242","created":0,"updated":0}
+            """.utf8)
+        let legacyCard = try? JSONDecoder().decode(SavedCard.self, from: legacyJSON)
+        record(
+            "autofill: legacy SavedCard JSON without nickname or hasSecurityCode decodes cleanly",
+            legacyCard?.holder == "Ada" && legacyCard?.nickname == "" && legacyCard?.hasSecurityCode == false)
+
+        // nickname and optional Keychain CVC stay out of autofill.json and delete cleanly on card removal
+        final class VaultMemory: @unchecked Sendable { var items: [String: Data] = [:] }
+        let vaultMem = VaultMemory()
+        let vaultFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("autofill-vault-\(UUID().uuidString).json")
+        defer {
+            for suffix in ["", ".bak"] { try? FileManager.default.removeItem(atPath: vaultFile.path + suffix) }
+        }
+        let vaultStore = AutofillStore(
+            file: vaultFile,
+            vault: CardVault(
+                put: { vaultMem.items[$0] = $1; return true },
+                read: { vaultMem.items[$0] },
+                delete: { vaultMem.items[$0] = nil }))
+        let fixedID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let vaultCard = SavedCard(
+            id: fixedID, holder: "Grace Hopper", expiryMonth: 8, expiryYear: 2030, brand: .other, last4: "",
+            created: Date(timeIntervalSinceReferenceDate: 1000), updated: Date(timeIntervalSinceReferenceDate: 1000),
+            profileID: PasswordStore.stored(Profile.defaultID))
+        let savedVault = vaultStore.saveCard(
+            vaultCard, number: "4242 4242 4242 4242", nickname: "Personal Visa", securityCode: "7391")
+        let storedVault = vaultStore.cards(in: Profile.defaultID).first { $0.id == vaultCard.id }
+        vaultStore.saveNow(keepsBackup: false)
+        let vaultJSON = (try? Data(contentsOf: vaultFile)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        record(
+            "autofill: card nickname persists and optional CVC stays in Keychain, never in autofill.json",
+            savedVault && storedVault?.nickname == "Personal Visa" && storedVault?.label == "Personal Visa •••• 4242"
+                && storedVault?.hasSecurityCode == true && vaultStore.securityCode(for: vaultCard) == "7391"
+                && vaultJSON.contains("\"nickname\":\"Personal Visa\"")
+                && vaultJSON.contains("\"hasSecurityCode\":true")
+                && !vaultJSON.contains("4242424242424242") && !vaultJSON.contains("7391"))
+
+        if let storedVault {
+            _ = vaultStore.saveCard(storedVault, number: nil, nickname: "Personal Visa", securityCode: nil)
+            let cleared = vaultStore.cards(in: Profile.defaultID).first { $0.id == vaultCard.id }
+            record(
+                "autofill: clearing a card's optional CVC removes it from Keychain",
+                cleared?.hasSecurityCode == false && vaultStore.securityCode(for: vaultCard) == nil)
+            _ = vaultStore.saveCard(storedVault, number: nil, nickname: "Personal Visa", securityCode: "8482")
+            vaultStore.delete(storedVault)
+            vaultStore.saveNow(keepsBackup: false)
+            record(
+                "autofill: deleting a card removes both its number and security code from Keychain",
+                vaultStore.number(for: vaultCard) == nil && vaultStore.securityCode(for: vaultCard) == nil)
+        }
+
+        // CardClipboard writes concealed + transient markers and clears only when changeCount still matches
+        let clipBoard = NSPasteboard(name: .init("Artemis.SelfTest.CardClipboard"))
+        CardClipboard.copy("4242424242424242", to: clipBoard, clearAfter: .milliseconds(150))
+        let marked = clipBoard.string(forType: .string) == "4242424242424242"
+            && clipBoard.types?.contains(.concealed) == true && clipBoard.types?.contains(.transient) == true
+        try? await Task.sleep(for: .milliseconds(250))
+        let autoCleared = clipBoard.string(forType: .string) == nil
+        record(
+            "autofill: CardClipboard marks concealed/transient and auto-clears when unchanged",
+            marked && autoCleared, "marked=\(marked) cleared=\(autoCleared)")
+
+        CardClipboard.copy("737", to: clipBoard, clearAfter: .milliseconds(150))
+        clipBoard.clearContents()
+        clipBoard.setString("keep-later-copy", forType: .string)
+        try? await Task.sleep(for: .milliseconds(250))
+        record(
+            "autofill: CardClipboard preserves newer clipboard entries when changeCount changed",
+            clipBoard.string(forType: .string) == "keep-later-copy",
+            clipBoard.string(forType: .string) ?? "nil")
+        clipBoard.clearContents()
     }
 
     private static func testPasswordPages(manager: TabManager) async {
