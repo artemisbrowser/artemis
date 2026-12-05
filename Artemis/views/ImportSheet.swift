@@ -301,7 +301,7 @@ struct ImportSheet: View {
         }
     }
 
-    /// a browser whose passwords leave only as an exported CSV
+    /// a browser whose passwords leave only as an exported file
     private var passwordFile: some View {
         let hint = model.chosen.lazy.compactMap { if case .csvOnly(let hint) = $0.logins { hint } else { nil } }.first
         return HStack(spacing: 6) {
@@ -310,7 +310,7 @@ struct ImportSheet: View {
                 .foregroundStyle(.primary.opacity(0.5))
                 .frame(width: 14)
             Text("Passwords").font(.system(size: 13, weight: .medium))
-            InfoButton((hint.map { $0 + " " } ?? "") + "Bitwarden and 1Password CSVs work too.")
+            InfoButton((hint.map { $0 + " " } ?? "") + "CSV, FIDO CXF JSON, and ZIP exports work.")
                 .font(.system(size: 11))
             Spacer()
             if let file = model.passwordFile {
@@ -319,8 +319,13 @@ struct ImportSheet: View {
                     .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
                     .truncationMode(.middle)
+            } else if model.browser?.family == .safari, ApplePasswordsImport.passwordsAppURL != nil {
+                Button("Open Passwords") {
+                    Task { _ = await ApplePasswordsImport.openPasswordsApp() }
+                }
+                .controlSize(.small)
             }
-            Button(model.passwordFile == nil ? "Choose CSV…" : "Change…") { model.choosePasswordFile() }
+            Button(model.passwordFile == nil ? "Choose File…" : "Change…") { model.choosePasswordFile() }
                 .controlSize(.small)
         }
         .padding(.vertical, 6)
