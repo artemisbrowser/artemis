@@ -70,10 +70,12 @@ nonisolated enum ExtensionInstaller {
 
         do {
             if isDir.boolValue {
+                guard !ExtensionCompat.holdsLink(source) else { throw InstallError.holdsLink }
                 let entries = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil)
                 for entry in entries {
                     try fm.copyItem(at: entry, to: dest.appendingPathComponent(entry.lastPathComponent))
                 }
+                guard !ExtensionCompat.holdsLink(dest) else { throw InstallError.holdsLink }
                 // the origin sidecar is the installer's to write; the volume may match its name in any case
                 try? fm.removeItem(at: dest.appendingPathComponent(packageOriginFile))
                 guard let root = manifestRoot(under: dest) else { throw InstallError.noManifest }
@@ -146,13 +148,19 @@ nonisolated enum ExtensionInstaller {
     /// the directory holding manifest.json, at `dir` or inside a chain of single wrapping folders
     static func manifestRoot(under dir: URL) -> URL? {
         let fm = FileManager.default
-        if fm.fileExists(atPath: dir.appendingPathComponent("manifest.json").path) {
+        if (try? dir.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { return nil }
+        let manifest = dir.appendingPathComponent("manifest.json")
+        if fm.fileExists(atPath: manifest.path) {
+            guard (try? manifest.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return nil }
             return dir
         }
         guard let entries = try? fm.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.isDirectoryKey])
+            at: dir, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
         else { return nil }
-        let subdirs = entries.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        let subdirs = entries.filter { entry in
+            guard let values = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]) else { return false }
+            return values.isDirectory == true && values.isSymbolicLink != true
+        }
         if subdirs.count == 1 {
             return manifestRoot(under: subdirs[0])
         }

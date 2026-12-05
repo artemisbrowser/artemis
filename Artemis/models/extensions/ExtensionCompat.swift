@@ -71,7 +71,8 @@ nonisolated enum ExtensionCompat {
         }
         let unpacked = dir.appendingPathComponent("unpacked", isDirectory: true)
         try? fm.removeItem(at: unpacked)
-        guard await ZipArchive.extract(zip, to: unpacked), let root = ExtensionInstaller.manifestRoot(under: unpacked),
+        guard await ZipArchive.extract(zip, to: unpacked), !holdsLink(unpacked),
+            let root = ExtensionInstaller.manifestRoot(under: unpacked),
             (try? stripPatchKeys(packageRoot: root)) != nil
         else {
             debugLog("compat: unzip failed for \(id)")
@@ -109,11 +110,12 @@ nonisolated enum ExtensionCompat {
     }
 
     /// WebKit serves a package's files through a link in it, and the patch would write through one
-    private static func holdsLink(_ dir: URL) -> Bool {
+    static func holdsLink(_ dir: URL) -> Bool {
         let key = URLResourceKey.isSymbolicLinkKey
+        if (try? dir.resourceValues(forKeys: [key]))?.isSymbolicLink == true { return true }
         let walker = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [key])
         return walker?.contains { (try? ($0 as? URL)?.resourceValues(forKeys: [key]))?.isSymbolicLink == true }
-            ?? false
+            ?? true
     }
 
     /// a manifest-named file, nil when `..` takes it out of `root`. lexical: `standardizedFileURL`

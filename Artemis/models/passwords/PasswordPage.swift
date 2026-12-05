@@ -460,7 +460,56 @@ enum PasswordPage {
         return r - l >= minimum && bottom - t >= minimum;
       }
 
+      const zeroClip = /inset\\(\\s*(50|100)%|circle\\(\\s*0|ellipse\\(\\s*0/;
+      function frameVisible(el, minimum) {
+        if (el.closest("[hidden],[inert],[aria-hidden=true]")) return false;
+        if (!(el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ?? true)) return false;
+        const b = el.getBoundingClientRect(), view = el.ownerDocument.defaultView;
+        let l = Math.max(b.left, 0), t = Math.max(b.top, 0);
+        let r = Math.min(b.right, view.innerWidth), bottom = Math.min(b.bottom, view.innerHeight);
+        if (r - l < minimum || bottom - t < minimum) return false;
+        let opacity = 1;
+        for (let n = el; n instanceof view.Element; n = n.parentElement) {
+          const cs = view.getComputedStyle(n);
+          opacity *= +cs.opacity;
+          if (opacity < 0.05 || zeroClip.test(cs.clipPath) || cs.clip === "rect(0px, 0px, 0px, 0px)") return false;
+          if (n !== el && /hidden|clip/.test(cs.overflowX + cs.overflowY)) {
+            const c = n.getBoundingClientRect();
+            l = Math.max(l, c.left); t = Math.max(t, c.top); r = Math.min(r, c.right); bottom = Math.min(bottom, c.bottom);
+            if (r - l < minimum || bottom - t < minimum) return false;
+          }
+        }
+        return true;
+      }
+
+      // the window that first posted each frame nonce here; the page learns a nonce only from that post
+      const posters = new Map(), waiters = new Map();
+      addEventListener("message", e => {
+        const nonce = typeof e.data === "string" && /^artemis-pw-frame:([\\w-]{36})$/.exec(e.data)?.[1];
+        if (!e.isTrusted || !nonce || posters.has(nonce)) return;
+        if (posters.size > 64) posters.delete(posters.keys().next().value);
+        posters.set(nonce, e.source);
+        waiters.get(nonce)?.();
+      }, true);
+
       Object.defineProperty(globalThis, "__artemisPasswords", { value: Object.freeze({
+        async frameShown(nonce, minimum) {
+          if (!posters.has(nonce)) {
+            await new Promise(done => { waiters.set(nonce, done); setTimeout(done, 1000); });
+            waiters.delete(nonce);
+          }
+          let w = posters.get(nonce);
+          posters.delete(nonce);
+          if (!w || w === window) return false;
+          for (; w !== window; w = w.parent) {
+            if (w.parent === w) return false;
+            let doc;
+            try { doc = w.parent.document; } catch (e) { return false; }
+            const el = [...doc.querySelectorAll("iframe, frame")].find(f => f.contentWindow === w);
+            if (!el || !frameVisible(el, minimum)) return false;
+          }
+          return true;
+        },
         fill(origin, user, password, generated, minimum) {
           if (window.origin !== origin) return false;
           const anchor = field?.isConnected ? field : passwords(document)[0] ?? username(document.body, null);

@@ -218,7 +218,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
         username: String, password: String, generated: Bool = false, into target: LoginTarget, in tab: BrowserTab
     ) async -> Bool {
         guard tab.offersCredentials(to: target.origin) else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(target.origin, in: tab) {
+        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
             return false
         }
         let result = try? await tab.webView.callAsyncJavaScript(
@@ -247,7 +247,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             stillWanted(),
             let code = store.oneTimeCode(for: login)?.code()
         else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(target.origin, in: tab) {
+        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
             return false
         }
         let result = try? await tab.webView.callAsyncJavaScript(
@@ -268,17 +268,17 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
         return kind as? String == "username"
     }
 
-    /// whether an iframe on `origin` shows in the top document; true when none can be found there
-    func frameIsShown(_ origin: String, in tab: BrowserTab) async -> Bool {
-        let script = """
-            const boxes = [...document.querySelectorAll("iframe")].filter(f => {
-              try { return new URL(f.src || location.href, location.href).origin === origin; } catch (e) { return false; }
-            }).map(f => f.getBoundingClientRect());
-            return !boxes.length || boxes.some(b => Math.min(b.right, innerWidth) - Math.max(b.left, 0) >= minimum
-              && Math.min(b.bottom, innerHeight) - Math.max(b.top, 0) >= minimum);
-            """
+    /// whether the top document shows `frame` through each iframe between them; the frame names itself
+    /// to the top by a trusted postMessage, so no other frame on its origin can stand in for it
+    func frameIsShown(_ frame: WKFrameInfo, in tab: BrowserTab) async -> Bool {
+        let nonce = UUID().uuidString
+        _ = try? await tab.webView.callAsyncJavaScript(
+            "top.postMessage('artemis-pw-frame:' + nonce, '*')", arguments: ["nonce": nonce], in: frame,
+            contentWorld: PasswordPage.world)
         let shown = try? await tab.webView.callAsyncJavaScript(
-            script, arguments: ["origin": origin, "minimum": PasswordPage.minimumShown], in: nil, contentWorld: PasswordPage.world)
+            "return await globalThis.__artemisPasswords?.frameShown(nonce, minimum) ?? false",
+            arguments: ["nonce": nonce, "minimum": PasswordPage.minimumShown],
+            in: nil, contentWorld: PasswordPage.world)
         return shown as? Bool == true
     }
 
