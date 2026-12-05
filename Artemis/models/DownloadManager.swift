@@ -43,15 +43,14 @@ final class DownloadItem: NSObject, Identifiable {
         super.init()
         download.delegate = self
         // whole percents only: every view showing progress redraws per update
-        var sent = -1.0
         progressObservation = download.progress.observe(
             \.fractionCompleted, options: [.initial, .new]
         ) { [weak self] progress, _ in
             let fraction = progress.fractionCompleted
-            guard fraction - sent >= 0.01 || fraction >= 1 else { return }
-            sent = fraction
             DispatchQueue.main.async {
-                self?.fractionCompleted = fraction
+                guard let self, self.state == .downloading else { return }
+                guard fraction - self.fractionCompleted >= 0.01 || (fraction >= 1 && self.fractionCompleted < 1) else { return }
+                self.fractionCompleted = fraction
             }
         }
     }
@@ -79,10 +78,18 @@ final class DownloadItem: NSObject, Identifiable {
     }
 
     func cancel() {
-        download?.cancel()
+        let active = download
         state = .cancelled
+        finishLifecycle()
+        active?.cancel()
         discardPartial()
         DownloadManager.shared.changed(self)
+    }
+
+    private func finishLifecycle() {
+        progressObservation?.invalidate()
+        progressObservation = nil
+        download = nil
     }
 
     func open() {
@@ -154,7 +161,7 @@ extension DownloadItem: WKDownloadDelegate {
     ) {
         Self.chooseDestination(for: preferredFilename ?? suggestedFilename, in: download.webView?.window) {
             [weak self] url, picked in
-            guard let self, let url else { return completionHandler(nil) }
+            guard let self, state != .cancelled, let url else { return completionHandler(nil) }
             replacesDestination = picked
             start(at: url, download, completionHandler)
         }
@@ -202,15 +209,18 @@ extension DownloadItem: WKDownloadDelegate {
                 let target = try Self.place(partial, at: destination, replacing: replacesDestination)
                 self.destination = target
                 filename = target.lastPathComponent
-                Self.quarantine(target, from: isPrivate ? nil : download.originalRequest?.url)
             } catch {
                 self.destination = partial
                 filename = partial.lastPathComponent
                 debugLog("download rename failed: \(error)")
             }
+            if let final = self.destination {
+                Self.quarantine(final, from: isPrivate ? nil : download.originalRequest?.url)
+            }
             self.partial = nil
         }
         state = .finished
+        finishLifecycle()
         DownloadManager.shared.changed(self)
         debugLog("download finished: \(filename)")
     }
@@ -218,9 +228,12 @@ extension DownloadItem: WKDownloadDelegate {
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         debugLog("download FAILED: \(error as NSError) userInfo: \((error as NSError).userInfo)")
         discardPartial()
+        finishLifecycle()
+
+        if state == .cancelled { return }
 
         // a -999 we didn't ask for is WebKit dropping a duplicate of another download
-        if (error as NSError).code == NSURLErrorCancelled, state != .cancelled {
+        if (error as NSError).code == NSURLErrorCancelled {
             DownloadManager.shared.remove(self)
             return
         }
@@ -233,7 +246,7 @@ extension DownloadItem: WKDownloadDelegate {
             area: "downloads",
             message: "download failed: \((error as NSError).domain) \((error as NSError).code)",
             level: .warning,
-            inPrivate: download.webView.map { !$0.configuration.websiteDataStore.isPersistent } ?? false)
+            inPrivate: isPrivate)
     }
 }
 

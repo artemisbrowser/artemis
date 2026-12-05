@@ -38,17 +38,19 @@ actor FullTextIndex {
 
     private func open() -> OpaquePointer? {
         if isOpen { return db }
-        isOpen = true
         var handle: OpaquePointer?
         guard sqlite3_open_v2(
             fileURL.path, &handle,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK
         else {
+            if let handle { sqlite3_close_v2(handle) }
             debugLog("fulltext: could not open the index")
             db = nil
             return nil
         }
         db = handle
+        isOpen = true
+        exec("PRAGMA busy_timeout = 3000;")
         exec("PRAGMA journal_mode = WAL;")
         exec("PRAGMA synchronous = NORMAL;")
         exec("PRAGMA secure_delete = ON;")
@@ -96,13 +98,17 @@ actor FullTextIndex {
         let trimmed = String(body.prefix(200_000))
         guard !trimmed.isEmpty else { return }
         let key = url.absoluteString
-        exec("BEGIN;")
-        run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", key)
-        run(
-            "INSERT INTO pages(url, title, body, visited) VALUES(?1, ?2, ?3, ?4);",
-            key, title, trimmed, String(Date().timeIntervalSince1970))
-        run("INSERT OR REPLACE INTO urls(url, id) VALUES(?1, last_insert_rowid());", key)
-        exec("COMMIT;")
+        guard exec("BEGIN;") else { return }
+        let ok = run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", key)
+            && run(
+                "INSERT INTO pages(url, title, body, visited) VALUES(?1, ?2, ?3, ?4);",
+                key, title, trimmed, String(Date().timeIntervalSince1970))
+            && run("INSERT OR REPLACE INTO urls(url, id) VALUES(?1, last_insert_rowid());", key)
+            && exec("COMMIT;")
+        if !ok {
+            exec("ROLLBACK;")
+            return
+        }
         pruneIfNeeded()
     }
 
@@ -111,13 +117,15 @@ actor FullTextIndex {
     private func pruneIfNeeded() {
         let excess = count() - Self.pageLimit
         guard excess > 0 else { return }
-        exec(
+        guard exec("BEGIN;") else { return }
+        let ok = exec(
             """
             DELETE FROM pages WHERE rowid IN (
                 SELECT id FROM pages_docsize ORDER BY id LIMIT \(excess + Self.pageLimit / 20)
             );
             DELETE FROM urls WHERE id NOT IN (SELECT id FROM pages_docsize);
-            """)
+            """) && exec("COMMIT;")
+        if !ok { exec("ROLLBACK;") }
     }
 
     // MARK: - Reading
@@ -205,12 +213,21 @@ actor FullTextIndex {
     }
 
     /// one statement, its `?N` parameters bound in order
-    private func run(_ sql: String, _ values: String...) {
+    @discardableResult
+    private func run(_ sql: String, _ values: String...) -> Bool {
+        guard let db else { return false }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            debugLog("fulltext: \(String(cString: sqlite3_errmsg(db)))")
+            return false
+        }
         defer { sqlite3_finalize(statement) }
         for (index, value) in values.enumerated() { bind(statement, Int32(index + 1), value) }
-        sqlite3_step(statement)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            debugLog("fulltext: \(String(cString: sqlite3_errmsg(db)))")
+            return false
+        }
+        return true
     }
 
     /// the first column of a one-row query, or 0

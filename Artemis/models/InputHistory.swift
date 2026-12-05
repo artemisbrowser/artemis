@@ -106,12 +106,12 @@ final class InputHistory {
 
     private func scheduleSave() {
         saveTask?.cancel()
-        let snapshot = Snapshot(counts: counts, lastDecay: lastDecay)
-        let takenAt = AppStorageLocation.snapshotTime()
         let url = fileURL
-        saveTask = Task {
+        saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = Snapshot(counts: self.counts, lastDecay: self.lastDecay)
+            let takenAt = AppStorageLocation.snapshotTime()
             await Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }
                 AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)

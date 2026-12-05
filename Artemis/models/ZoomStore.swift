@@ -76,12 +76,12 @@ final class ZoomStore {
 
     private func scheduleSave() {
         saveTask?.cancel()
-        let snapshot = levels
-        let takenAt = AppStorageLocation.snapshotTime()
         let url = fileURL
-        saveTask = Task {
+        saveTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = self.levels
+            let takenAt = AppStorageLocation.snapshotTime()
             await Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }
                 AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)

@@ -795,6 +795,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// a page being dropped: cut off from this tab and silent at once, closed once any fade
     /// over it has landed, so nothing that still holds the view can keep it playing
     func retire() {
+        endPageTranslation()
         guard let webView = madeWebView else { return }
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
@@ -1153,6 +1154,7 @@ final class BrowserTab: NSObject, Identifiable {
         endRequestedLoad()
         loadError = nil
         if pristine {
+            endPageTranslation()
             adoptCommittedURL()
             stillFrame = nil
             hasUnsavedState = true

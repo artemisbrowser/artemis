@@ -290,6 +290,14 @@ final class WebApps {
         return true
     }
 
+    /// write synchronously, for app termination, where a debounced or queued write dies with the process
+    func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let data = try? JSONEncoder().encode(apps) else { return }
+        AppStorageLocation.writeDurableNow(data, to: fileURL)
+    }
+
     private func save() {
         saveTask?.cancel()
         saveTask = nil
@@ -307,11 +315,6 @@ final class WebApps {
                 return
             }
             self.attach()
-        }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                if self.saveTask != nil { self.save() }
-            }
         }
         if Addons.shared.installed.contains(.webApps) { attach() }
     }
