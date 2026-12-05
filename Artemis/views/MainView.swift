@@ -98,7 +98,9 @@ struct MainView: View {
         BrowserShell(
             sidebar: hosted(sidebarRig),
             content: hosted(cardArea),
-            panel: hosted(agentPanel),
+            panel: hosted(AgentPanelHost(
+                isFloating: isAgentPanelFloating, width: agentPanelWidth,
+                windowWidth: windowSize.width, sidebarOnRight: sidebarOnRight)),
             placement: shellPlacement,
             cause: .init(
                 collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
@@ -148,15 +150,9 @@ struct MainView: View {
         }
         .overlay(alignment: .bottomLeading) {
             // the sidebar's download pill is off-screen with it, so downloads show over the page's corner
-            if isSidebarCollapsed, !isSidebarOverlayVisible {
-                DownloadPill(isLanding: true)
-                    .frame(width: 240)
-                    .padding(.leading, max(edgeInset, 0) + 12)
-                    .padding(.bottom, max(edgeInset, 0) + 12)
-                    .environment(\.chromeInk, tabManager.blendedInk)
-            }
+            CollapsedDownloadOverlay(
+                visible: isSidebarCollapsed && !isSidebarOverlayVisible, edgeInset: edgeInset)
         }
-        .animation(Motion.pop, value: isSidebarCollapsed && DownloadManager.shared.shelf.isEmpty)
         .overlay(alignment: .leading) {
             // collapsed with the rig away: hover the window edge to peek it back
             if isSidebarCollapsed, !isSidebarOverlayVisible {
@@ -325,6 +321,22 @@ struct MainView: View {
         .overlay { TooltipLayer() }
         .frame(minWidth: max(440, isSidebarCollapsed ? 0 : pinnedFootprint), minHeight: 280)
         .onAppear { SettingsView.openSettingsAction = openSettings }
+        .onDisappear {
+            stopContentDragMonitor()
+            stopRearrangeMonitor()
+            edgeHoverTask?.cancel()
+            edgeHoverTask = nil
+            overlayDismissTask?.cancel()
+            overlayDismissTask = nil
+            collapseDismissTask?.cancel()
+            collapseDismissTask = nil
+            overlayEnterTask?.cancel()
+            overlayEnterTask = nil
+            overlayPanelMount?.cancel()
+            overlayPanelMount = nil
+            pinSlide?.cancel()
+            pinSlide = nil
+        }
         .task {
             // a window opening on an empty space or a blank page shows the ⌘T bar
             if tabManager.selectedTab?.isBlank ?? true, !SpaceLock.shared.isLocked(tabManager.currentSpace) {
@@ -692,23 +704,6 @@ struct MainView: View {
         windowSize.width - contentX - agentPanelWidth - rim < Self.narrowestPageBesidePanel
     }
 
-    /// on the window edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass
-    private var agentPanel: some View {
-        ZStack {
-            AgentPanel().allowsHitTesting(!tabManager.isBoostPanelVisible)
-            BoostPanel().allowsHitTesting(tabManager.isBoostPanelVisible)
-        }
-            .background {
-                if isAgentPanelFloating {
-                    OverlayPanelBackground(width: agentPanelWidth, windowWidth: windowSize.width)
-                        .environment(\.layoutDirection, sidebarOnRight ? .leftToRight : .rightToLeft)
-                }
-            }
-            .environment(\.chromeInk, tabManager.blendedInk)
-            .environment(\.colorScheme, RGBA(tabManager.blendedInk).brightness < 0.5 ? .light : .dark)
-            .environment(\.layoutDirection, .leftToRight)
-    }
-
     /// a modal over the window takes the pointer from everything under it
     private var isModalOverlayUp: Bool {
         tabManager.peekTab != nil || tabManager.isSpaceCreatorVisible
@@ -935,6 +930,54 @@ struct MainView: View {
             let action = rearrange.commitAction()
         else { return }
         withAnimation(Motion.pop) { tabManager.rearrangeSplit(group, action) }
+    }
+}
+
+/// on the edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass.
+/// isolated in its own view so `blendedInk` updates invalidate only the panel host
+private struct AgentPanelHost: View {
+    @Environment(TabManager.self) private var tabManager
+    let isFloating: Bool
+    let width: CGFloat
+    let windowWidth: CGFloat
+    let sidebarOnRight: Bool
+
+    var body: some View {
+        let ink = tabManager.blendedInk
+        ZStack {
+            AgentPanel().allowsHitTesting(!tabManager.isBoostPanelVisible)
+            BoostPanel().allowsHitTesting(tabManager.isBoostPanelVisible)
+        }
+        .background {
+            if isFloating {
+                OverlayPanelBackground(width: width, windowWidth: windowWidth)
+                    .environment(\.layoutDirection, sidebarOnRight ? .leftToRight : .rightToLeft)
+            }
+        }
+        .environment(\.chromeInk, ink)
+        .environment(\.colorScheme, RGBA(ink).brightness < 0.5 ? .light : .dark)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+}
+
+/// the collapsed sidebar's download pill, in a leaf view so `blendedInk` and shelf changes
+/// invalidate only this corner rather than `MainView`
+private struct CollapsedDownloadOverlay: View {
+    @Environment(TabManager.self) private var tabManager
+    let visible: Bool
+    let edgeInset: Double
+
+    var body: some View {
+        ZStack {
+            if visible {
+                DownloadPill(isLanding: true)
+                    .frame(width: 240)
+                    .padding(.leading, max(edgeInset, 0) + 12)
+                    .padding(.bottom, max(edgeInset, 0) + 12)
+                    .environment(\.chromeInk, tabManager.blendedInk)
+            }
+        }
+        .animation(Motion.pop, value: visible && DownloadManager.shared.shelf.isEmpty)
     }
 }
 

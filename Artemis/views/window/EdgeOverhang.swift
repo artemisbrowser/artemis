@@ -63,16 +63,17 @@ struct EdgeOverhang: NSViewRepresentable {
     /// whether the pointer, in screen points, is in the band past `window`'s sidebar edge,
     /// over nothing but the desktop: another window there keeps the pointer
     static func contains(_ window: NSWindow?) -> Bool {
-        guard let window, let depth = depth(in: window) else { return false }
-        return depth < 0 && depth >= -width
+        guard let window else { return false }
+        let p = NSEvent.mouseLocation
+        guard let depth = EdgeApproach.depth(of: p, in: window.frame, onRight: WindowChrome.isSidebarOnRight),
+            depth < 0, depth >= -width
+        else { return false }
+        return visibleDepth(depth, at: p, in: window) != nil
     }
 
-    /// the pointer's depth while `window` or, past its edge, the desktop is what it is over
-    fileprivate static func depth(in window: NSWindow) -> CGFloat? {
-        let p = NSEvent.mouseLocation
-        guard let depth = EdgeApproach.depth(of: p, in: window.frame, onRight: WindowChrome.isSidebarOnRight)
-        else { return nil }
-        let hit = NSWindow.windowNumber(at: p, belowWindowWithWindowNumber: 0)
+    /// `depth` when `window` or, past its edge, the desktop is what lies under `point`
+    fileprivate static func visibleDepth(_ depth: CGFloat, at point: NSPoint, in window: NSWindow) -> CGFloat? {
+        let hit = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
         if hit == window.windowNumber { return depth }
         guard depth < 0 else { return nil }
         guard hit != 0 else { return depth }
@@ -94,7 +95,10 @@ struct EdgeOverhang: NSViewRepresentable {
         private var inside = false
         private var rest: DispatchWorkItem?
 
-        deinit { monitors.forEach(NSEvent.removeMonitor) }
+        deinit {
+            rest?.cancel()
+            monitors.forEach(NSEvent.removeMonitor)
+        }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -117,10 +121,31 @@ struct EdgeOverhang: NSViewRepresentable {
 
         private func moved() {
             rest?.cancel()
-            var depth = window.flatMap(EdgeOverhang.depth)
-            // past the edge only the key window listens; on it, any window of the active app
-            if let d = depth, !(d < 0 ? window?.isKeyWindow == true : NSApp.isActive) { depth = nil }
-            let now = approach.reveals(depth: depth, at: ProcessInfo.processInfo.systemUptime)
+            let uptime = ProcessInfo.processInfo.systemUptime
+            guard let window, NSApp.isActive else {
+                _ = approach.reveals(depth: nil, at: uptime)
+                if inside {
+                    inside = false
+                    onHover?(false, false)
+                }
+                return
+            }
+            let p = NSEvent.mouseLocation
+            let rawDepth = EdgeApproach.depth(of: p, in: window.frame, onRight: WindowChrome.isSidebarOnRight)
+            let depth: CGFloat?
+            if let rawDepth, rawDepth >= -EdgeOverhang.width, rawDepth <= window.frame.width {
+                if rawDepth <= approach.strip {
+                    // past the edge only the key window listens; on it, any window of the active app
+                    depth = (rawDepth >= 0 || window.isKeyWindow)
+                        ? EdgeOverhang.visibleDepth(rawDepth, at: p, in: window) : nil
+                } else {
+                    depth = NSWindow.windowNumber(at: p, belowWindowWithWindowNumber: 0) == window.windowNumber
+                        ? rawDepth : nil
+                }
+            } else {
+                depth = nil
+            }
+            let now = approach.reveals(depth: depth, at: uptime)
             if !now, let depth, depth >= -EdgeOverhang.width, depth <= approach.strip {
                 // a pointer at rest sends no moves
                 let again = DispatchWorkItem { [weak self] in self?.moved() }

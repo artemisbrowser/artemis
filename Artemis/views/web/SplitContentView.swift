@@ -473,22 +473,29 @@ struct SplitDivider: NSViewRepresentable {
         private var monitor: Any?
         private var claimed = false
 
+        deinit {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+        }
+
         /// the pages under a zero gap set their cursor after any view's, so moves over the divider never reach them
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             monitor.map(NSEvent.removeMonitor)
-            monitor = window.map { window in
-                NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                    guard let self, event.window === window else { return event }
-                    let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
-                    defer { claimed = inside }
-                    guard inside else {
-                        if claimed { NSCursor.arrow.set() }
-                        return event
-                    }
-                    (orientation == .columns ? NSCursor.resizeLeftRight : .resizeUpDown).set()
-                    return nil
+            monitor = nil
+            guard window != nil else {
+                claimed = false
+                return
+            }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                guard let self, let window = self.window, event.window === window else { return event }
+                let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
+                defer { claimed = inside }
+                guard inside else {
+                    if claimed { NSCursor.arrow.set() }
+                    return event
                 }
+                (orientation == .columns ? NSCursor.resizeLeftRight : .resizeUpDown).set()
+                return nil
             }
         }
 

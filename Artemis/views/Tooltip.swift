@@ -424,14 +424,34 @@ private final class TooltipPresenter {
     /// nothing left alive to take it down
     nonisolated(unsafe) private var panel: NSPanel?
 
-    deinit {
-        panel?.orderOut(nil)
-    }
-
     /// one hosting view for the life of the panel: the bubble follows the pointer,
     /// so this is re-rooted on every move, and a fresh view each time would restart
     /// the keycap tracker as fast as the mouse reports
-    private var host: NSHostingView<TooltipBubble>?
+    nonisolated(unsafe) private var host: NSHostingView<PresentedBubble>?
+
+    deinit {
+        guard panel != nil || host != nil else { return }
+        MainActor.assumeIsolated {
+            if host?.rootView.active != nil {
+                host?.rootView = PresentedBubble()
+                host?.layoutSubtreeIfNeeded()
+            }
+            panel?.orderOut(nil)
+        }
+    }
+
+    private struct PresentedBubble: View {
+        var active: TooltipState.Active?
+        var accent: Color = .white
+        var flipped = false
+        var light = false
+
+        var body: some View {
+            if let active {
+                TooltipBubble(active: active, accent: accent, flipped: flipped, light: light)
+            }
+        }
+    }
 
     /// gap above a `.centered` bubble's control
     private nonisolated static let gap: CGFloat = 6
@@ -443,7 +463,12 @@ private final class TooltipPresenter {
 
     func update(_ active: TooltipState.Active?, accent: Color, light: Bool) {
         guard let active else {
-            panel?.orderOut(nil)
+            measuredKey = nil
+            if host?.rootView.active != nil {
+                host?.rootView = PresentedBubble()
+                host?.layoutSubtreeIfNeeded()
+            }
+            if panel?.isVisible == true { panel?.orderOut(nil) }
             return
         }
         let panel = panel ?? makePanel()
@@ -531,19 +556,19 @@ private final class TooltipPresenter {
             text: active.text, keys: active.keys, accent: accent, light: light, flipped: flipped)
         guard key != measuredKey else { return measuredSize }
         measuredSize = fit(
-            TooltipBubble(active: active, accent: accent, flipped: flipped, light: light), in: panel)
+            PresentedBubble(active: active, accent: accent, flipped: flipped, light: light), in: panel)
         measuredKey = key
         return measuredSize
     }
 
     /// re-root the bubble and size the panel to it
-    private func fit(_ bubble: TooltipBubble, in panel: NSPanel) -> CGSize {
-        let view: NSHostingView<TooltipBubble>
+    private func fit(_ content: PresentedBubble, in panel: NSPanel) -> CGSize {
+        let view: NSHostingView<PresentedBubble>
         if let host {
-            host.rootView = bubble
+            host.rootView = content
             view = host
         } else {
-            view = NSHostingView(rootView: bubble)
+            view = NSHostingView(rootView: content)
             host = view
             panel.contentView = view
         }
@@ -579,9 +604,14 @@ private final class KeycapPressTracker {
     /// the keycaps currently shown as pressed
     private(set) var pressed: Set<String> = []
 
-    private var keys: [String] = []
-    private var monitor: Any?
-    private var releases: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var keys: [String] = []
+    @ObservationIgnored private var monitor: Any?
+    @ObservationIgnored private var releases: [String: Task<Void, Never>] = [:]
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        releases.values.forEach { $0.cancel() }
+    }
 
     /// glyph → modifier flag, for the caps that track held state continuously
     private static let mods: [(String, NSEvent.ModifierFlags)] = [
@@ -591,21 +621,28 @@ private final class KeycapPressTracker {
 
     func start(keys: [String]) {
         self.keys = keys
-        if monitor == nil {
-            monitor = NSEvent.addLocalMonitorForEvents(
-                matching: [.flagsChanged, .keyDown, .keyUp]
-            ) { [weak self] event in
-                self?.handle(event)
-                return event
-            }
+        guard !keys.isEmpty else {
+            stop()
+            return
         }
+        installMonitorIfNeeded()
         syncModifiers(NSEvent.modifierFlags)
     }
 
-    /// the shown tooltip changed — adopt its keys, drop stale presses, reseed mods
+    /// the shown tooltip changed - adopt its keys, drop stale presses, reseed mods
     func update(_ keys: [String]) {
         self.keys = keys
-        pressed = pressed.intersection(Set(keys))
+        guard !keys.isEmpty else {
+            stop()
+            return
+        }
+        installMonitorIfNeeded()
+        for key in Array(releases.keys) where !keys.contains(key) {
+            releases.removeValue(forKey: key)?.cancel()
+        }
+        let allowed = Set(keys)
+        let kept = pressed.intersection(allowed)
+        if kept != pressed { pressed = kept }
         syncModifiers(NSEvent.modifierFlags)
     }
 
@@ -614,7 +651,17 @@ private final class KeycapPressTracker {
         monitor = nil
         releases.values.forEach { $0.cancel() }
         releases.removeAll()
-        pressed = []
+        if !pressed.isEmpty { pressed = [] }
+    }
+
+    private func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.flagsChanged, .keyDown, .keyUp]
+        ) { [weak self] event in
+            self?.handle(event)
+            return event
+        }
     }
 
     private func handle(_ event: NSEvent) {
