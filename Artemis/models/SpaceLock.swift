@@ -3,6 +3,7 @@
 
 import AppKit
 import SwiftUI
+import WebKit
 
 /// which spaces asking for Touch ID are open right now — incognito windows'
 /// included. Every one of them locks again the moment Artemis stops being the active app
@@ -35,7 +36,10 @@ final class SpaceLock {
                 for manager in BrowserWindows.shared.allManagers {
                     if manager.currentSpace.requiresUnlock { manager.closePeek() }
                     for space in manager.spaces + [manager.currentSpace] where space.requiresUnlock {
-                        for tab in space.tabs { tab.closeInspector() }
+                        for page in space.tabs.compactMap(\.madeWebView) {
+                            AddonPlugins.shared.locked(page)
+                            page.isInspectable = false
+                        }
                     }
                 }
                 BrowserWindows.shared.current?.offerHandoff()
@@ -131,7 +135,10 @@ struct LockedSpaceView: View {
         // arriving on the space in the key window asks at once; a cancel waits for a click.
         // a self-test locks spaces in place under a check that always passes
         .task(id: space.id) {
-            if activeState == .key, !SelfTest.isRequested { await SpaceLock.shared.unlock(space) }
+            #if ARTEMIS_LAB
+                if SelfTest.isRequested { return }
+            #endif
+            if activeState == .key { await SpaceLock.shared.unlock(space) }
         }
     }
 

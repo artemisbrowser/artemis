@@ -30,6 +30,7 @@ struct LinkHoverCapsule: View {
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRight ? .bottomTrailing : .bottomLeading)
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { card = $0 }
+        .allowsHitTesting(false)
         // part of the page, which is never mirrored
         .environment(\.layoutDirection, .leftToRight)
         .onChange(of: tabManager.hoveredLinkURL != nil) { _, hovering in
@@ -55,10 +56,13 @@ struct LinkHoverCapsule: View {
     }
 
     /// the page reports a link once, as the pointer enters it: this follows the pointer along it.
-    /// a moved event that names no window carries a screen point
+    /// a moved event that names no window carries a screen point. a modifier released unheard
+    /// (in another app, say) leaves `click` stale, so the keys held now are read here too
     private func startMoveMonitor() {
         stopMoveMonitor()
+        refreshClick(NSEvent.modifierFlags)
         moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
+            refreshClick(event.modifierFlags)
             if let window = BrowserWindows.shared.window(of: tabManager), event.window == nil || event.window === window {
                 let at = event.window == nil ? window.convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
                 let pointer = CGPoint(x: at.x, y: (window.contentView?.bounds.height ?? 0) - at.y)
@@ -123,11 +127,16 @@ struct LinkHoverCapsule: View {
     /// watch the modifiers directly — SwiftUI doesn't see them change over a WKWebView
     private func startFlagsMonitor() {
         stopFlagsMonitor()
-        click = LinkClick.route(NSEvent.modifierFlags)
+        refreshClick(NSEvent.modifierFlags)
         flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            click = LinkClick.route(event.modifierFlags)
+            refreshClick(event.modifierFlags)
             return event
         }
+    }
+
+    private func refreshClick(_ flags: NSEvent.ModifierFlags) {
+        let now = LinkClick.route(flags)
+        if click != now { click = now }
     }
 
     private func stopFlagsMonitor() {

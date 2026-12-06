@@ -84,6 +84,38 @@
 				<string>public.image</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Artemis Boost</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>app.artemisbrowser.boost</string>
+			</array>
+		</dict>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>app.artemisbrowser.boost</string>
+			<key>UTTypeDescription</key>
+			<string>Artemis Boost</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.json</string>
+			</array>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>artemisboost</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 	<!-- Register Artemis as a web browser: declaring the http/https schemes makes
 	     macOS list it under System Settings → Desktop & Dock → Default web browser.

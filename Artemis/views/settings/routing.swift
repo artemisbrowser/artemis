@@ -12,36 +12,48 @@ struct LinksSettings: View {
     @AppStorage(PeekControlsCorner.storageKey) private var peekControlsCornerRaw = PeekControlsCorner.topTrailing.rawValue
     @State private var routing = RoutingStore.shared
     @State private var webApps = WebApps.shared
+    @State private var addons = Addons.shared
     @State private var draftPattern = ""
     @State private var draftSpaceID: UUID?
     @State private var sentence = ""
     @State private var proposal: RoutingProposal?
     @State private var thinking = false
     @State private var declined: String?
+    /// the rule a dragged rule would take the slot of
+    @State private var dropTarget: UUID?
 
     var body: some View {
-        Form {
-            Section {
+        SettingsPage {
+            SettingsCard(
+                title: "Rules",
+                info: "Patterns match the host and path, so *.github.com covers every subdomain. Logins differ only between spaces in different profiles. Drag a rule onto another to take its place."
+            ) {
                 if routing.rules.isEmpty {
                     Text("No rules yet. A rule sends a site to a space, and a space signs in as its profile, so the same site can be two different logins.")
-                        .font(.callout)
                         .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 ForEach(routing.rules) { rule in
+                    let slot = routing.rules.firstIndex(of: rule) ?? 0
                     ruleRow(rule)
+                        .contentShape(.rect)
+                        .background(Color.accentColor.opacity(dropTarget == rule.id ? 0.18 : 0), in: .rect(cornerRadius: 6))
+                        .draggable(rule.id.uuidString)
+                        .dropDestination(for: String.self) { ids, _ in
+                            guard let id = ids.first.flatMap(UUID.init(uuidString:)) else { return false }
+                            return routing.move(id, to: slot)
+                        } isTargeted: { dropTarget = $0 ? rule.id : dropTarget == rule.id ? nil : dropTarget }
+                        .accessibilityAction(named: "Move up") { routing.move(rule.id, to: slot - 1) }
+                        .accessibilityAction(named: "Move down") { routing.move(rule.id, to: slot + 1) }
                 }
-                .onMove { routing.move(fromOffsets: $0, toOffset: $1) }
                 addRow.settingsAnchor(.routingRules)
-            } header: {
-                InfoLabel(
-                    "Rules",
-                    info: "Patterns match the host and path, so *.github.com covers every subdomain. Logins differ only between spaces in different profiles.")
             }
 
-            Section {
+            SettingsCard(
+                title: "Describe a rule",
+                info: "Write a sentence and Artemis drafts a rule from it on this Mac. Nothing is added until you approve it."
+            ) {
                 HStack(spacing: 10) {
-                    // in a Form a TextField's title becomes a leading label,
-                    // so the example goes in the prompt instead
                     TextField(
                         "", text: $sentence,
                         prompt: Text("Keep my work GitHub in the Work space"))
@@ -59,68 +71,63 @@ struct LinksSettings: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let declined {
                     Label(declined, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .labelStyle(.titleAndIcon)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let proposal { proposalView(proposal) }
-            } header: {
-                InfoLabel(
-                    "Describe a rule",
-                    info: "Write a sentence and Artemis drafts a rule from it on this Mac. Nothing is added until you approve it.")
             }
 
-            Section("Links from other apps") {
-                Picker(selection: $externalRaw.undoable("Links from Other Apps")) {
-                    ForEach(ExternalLinkRouting.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
+            SettingsCard(title: "Links from other apps") {
+                SettingsPopUp(
+                    title: "A link that matches a rule",
+                    info: "Links that match no rule always open in Scout.",
+                    selection: $externalRaw.undoable("Links from Other Apps"),
+                    options: ExternalLinkRouting.allCases.map { (value: $0.rawValue, label: $0.title) })
+                    .settingsAnchor(.externalLinks)
+            }
+
+            if addons.installed.contains(.webApps) {
+                SettingsCard(
+                    title: "Apps",
+                    info: "An app signs in as the space it was installed from, and opens links to other sites here. Drag its launcher from Applications › Artemis Apps to the Dock to keep it there."
+                ) {
+                    if webApps.apps.isEmpty {
+                        Text("No apps yet. File › Install as App… gives the site you're on a window of its own.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .settingsAnchor(.webApps)
                     }
-                } label: {
-                    InfoLabel(
-                        "A link that matches a rule",
-                        info: "Links that match no rule always open in Scout.")
-                }
-                .pickerStyle(.radioGroup)
-                .settingsAnchor(.externalLinks)
-            }
-
-            Section {
-                if webApps.apps.isEmpty {
-                    Text("No apps yet. File › Install as App… gives the site you're on a window of its own.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .settingsAnchor(.webApps)
-                }
-                ForEach(webApps.apps) { app in
-                    appRow(app).settingsAnchor(app.id == webApps.apps.first?.id ? .webApps : nil)
-                }
-            } header: {
-                InfoLabel(
-                    "Apps",
-                    info: "An app signs in as the space it was installed from, and opens links to other sites here. Drag its launcher from Applications › Artemis Apps to the Dock to keep it there.")
-            }
-
-            Section("Peek") {
-                Picker(selection: $peekControlsCornerRaw.undoable("Peek Controls Corner")) {
-                    ForEach(PeekControlsCorner.allCases) { corner in
-                        Text(corner.label).tag(corner.rawValue)
+                    ForEach(webApps.apps) { app in
+                        appRow(app).settingsAnchor(app.id == webApps.apps.first?.id ? .webApps : nil)
                     }
-                } label: {
-                    InfoLabel(
-                        "Controls corner",
-                        info: "The corner that holds Peek's buttons. ⇧-click a link to open it in Peek.")
                 }
-                .settingsAnchor(.peekCorner)
             }
 
-            Section("Scout") {
+            SettingsCard(title: "Peek") {
+                SettingsTiles(
+                    title: "Controls corner",
+                    info: "The corner that holds Peek's buttons. ⇧-click a link to open it in Peek.",
+                    selection: $peekControlsCornerRaw.undoable("Peek Controls Corner"),
+                    options: PeekControlsCorner.allCases.map { (value: $0.rawValue, label: $0.label) }
+                ) { option in
+                    Capsule()
+                        .frame(width: 14, height: 5)
+                        .frame(width: 44, height: 26, alignment: PeekControlsCorner(rawValue: option)?.alignment ?? .topTrailing)
+                        .background(.primary.opacity(0.1), in: .rect(cornerRadius: 3, style: .continuous))
+                }
+                    .settingsAnchor(.peekCorner)
+            }
+
+            SettingsCard(title: "Scout") {
                 ScoutBarSetting().settingsAnchor(.scoutFrame)
             }
         }
-        .formStyle(.grouped)
     }
 
     /// what the model drafted, with the outcome of checking it; a rule that fails
@@ -131,7 +138,7 @@ struct LinksSettings: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(proposal.pattern)
-                    .font(.system(.body, design: .monospaced))
+                    .font(.system(size: 13, design: .monospaced))
                 Text("→ \(proposal.spaceName)")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -165,6 +172,7 @@ struct LinksSettings: View {
                 Button("Discard") { self.proposal = nil }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func ask() {
@@ -196,7 +204,7 @@ struct LinksSettings: View {
         let destination = tabManager.spaces.first { $0.id == rule.spaceID }
         HStack(spacing: 10) {
             Text(rule.pattern)
-                .font(.system(.body, design: .monospaced))
+                .font(.system(size: 13, design: .monospaced))
                 .lineLimit(1)
             Spacer(minLength: 8)
             if let destination {
@@ -270,7 +278,7 @@ struct LinksSettings: View {
         HStack(spacing: 10) {
             TextField("*.example.com/path/*", text: $draftPattern)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(.body, design: .monospaced))
+                .font(.system(size: 13, design: .monospaced))
                 .onSubmit(commit)
             Picker("Space", selection: $draftSpaceID) {
                 Text("Choose a space").tag(UUID?.none)
@@ -290,5 +298,15 @@ struct LinksSettings: View {
         guard let spaceID = draftSpaceID, !draftPattern.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         routing.add(pattern: draftPattern, spaceID: spaceID)
         draftPattern = ""
+    }
+}
+
+extension RoutingStore {
+    /// puts the rule in `slot`, counted in the order as it stands; false when it is there already or the slot is out of range
+    @discardableResult
+    func move(_ id: UUID, to slot: Int) -> Bool {
+        guard let from = rules.firstIndex(where: { $0.id == id }), rules.indices.contains(slot), from != slot else { return false }
+        move(fromOffsets: [from], toOffset: slot > from ? slot + 1 : slot)
+        return true
     }
 }

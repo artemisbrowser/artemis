@@ -40,6 +40,7 @@ final class RearrangeDragState {
 
     /// begin rearranging an existing pane within its split
     func begin(_ group: SplitGroup, pane: BrowserTab.ID, at p: CGPoint) {
+        DragCursor.hold()
         self.group = group
         draggedID = pane
         incoming = false

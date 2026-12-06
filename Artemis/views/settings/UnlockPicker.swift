@@ -4,15 +4,6 @@
 import AppKit
 import SwiftUI
 
-/// the section title over the unlock pickers, named for what this Mac's sheet asks for
-struct UnlockHeader: View {
-    var body: some View {
-        InfoLabel(
-            "Ask for \(OwnerUnlock.method)",
-            info: "Locking, sleeping or switching user always asks again. These apply to every profile.")
-    }
-}
-
 /// how often `kind` asks the device owner; a looser choice needs a check first, and Never a confirm
 struct UnlockPicker: View {
     let kind: OwnerUnlock.Kind
@@ -26,14 +17,10 @@ struct UnlockPicker: View {
     }
 
     var body: some View {
-        Picker(selection: Binding(get: { shown }, set: { choice in Task { await choose(choice) } })) {
-            ForEach(options) { option in
-                if option == .minute || option == .untilQuit { Divider() }
-                Text(option.title).tag(option)
-            }
-        } label: {
-            InfoLabel(kind.rawValue.capitalized, info: info)
-        }
+        SettingsPopUp(
+            title: kind.rawValue.capitalized, info: info,
+            selection: Binding(get: { shown }, set: { choice in Task<Void, Never> { await choose(choice) } }),
+            options: options.map { ($0, $0.title) })
     }
 
     private var shown: UnlockPolicy { policy }

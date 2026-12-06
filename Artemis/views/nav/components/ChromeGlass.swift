@@ -15,9 +15,11 @@ struct ChromeButtonFace: ViewModifier {
     var boxSize: CGFloat = 28
     /// sits in the url bar: highlights with `UrlBarHighlight`
     var inUrlBar = false
+    /// colours the glyph in place of the ink
+    var tint: Color?
 
     func body(content: Content) -> some View {
-        let glyph = ink.opacity(enabled ? (isHovering ? 1 : 0.8) : 0.3)
+        let glyph = tint ?? ink.opacity(enabled ? (isHovering ? 1 : 0.8) : 0.3)
         let fill = ink.opacity(isHovering && enabled ? 0.13 : 0)
         if standalone {
             content

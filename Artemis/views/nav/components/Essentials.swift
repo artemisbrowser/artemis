@@ -82,7 +82,7 @@ struct EssentialsGrid: View {
             entries.append(.button("Make This the Favourite's Page", "star.circle") { tabManager.rehome(tab, at: here) })
         }
         entries.append(
-            .button("Remove from Favourites", "star.slash", role: .destructive) { tabManager.removeEssential(tab) })
+            .button("Delete Favourite", "star.slash", role: .destructive) { tabManager.removeEssential(tab) })
         return entries
     }
 

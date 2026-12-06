@@ -28,6 +28,14 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
         /// how far the panel's host is in from the trailing edge, and its width
         var panelInset: CGFloat = 0
         var panelWidth: CGFloat = 0
+        /// set while a mask on the sidebar's host draws the rig's page-side edge; a change springs it
+        var edge: PanelEdge?
+    }
+
+    struct PanelEdge: Equatable {
+        /// from the sidebar host's leading edge
+        var x: CGFloat
+        var shadow: Double
     }
 
     /// the state whose changes pick the motion: pinning, peeking, and the agent panel
@@ -92,6 +100,10 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
     private var panelInset = Glide()
     private var panelWidth: CGFloat = 0
     private var link: CADisplayLink?
+    private var edge: BrowserShell<Sidebar, Content, Panel>.PanelEdge?
+    /// the edge's shadow, under the masked host and moved with it
+    private let edgeShadow = InertView()
+    private var edgeSlides = 0
 
     init(sidebar: Sidebar, content: Content, panel: Panel) {
         sidebarHost = PassthroughHostingView(rootView: sidebar)
@@ -108,6 +120,8 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
         panelHost.safeAreaRegions = []
         addSubview(contentHost)
         addSubview(panelHost)
+        edgeShadow.wantsLayer = true
+        addSubview(edgeShadow)
         addSubview(sidebarHost)
     }
 
@@ -139,7 +153,10 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
         self.mirrored = mirrored
         sidebarHost.passLeading = mirrored ? placement.sidebarPassTrailing : placement.sidebarPassLeading
         sidebarHost.passTrailing = mirrored ? placement.sidebarPassLeading : placement.sidebarPassTrailing
+        let from = edge?.x
+        edge = placement.edge
         place(at: now)
+        if let from, let to = edge?.x, from != to { slideEdge(by: from - to) }
         if !isSettled(at: now), link == nil {
             let link = displayLink(target: self, selector: #selector(step))
             link.add(to: .main, forMode: .common)
@@ -193,9 +210,63 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
         if sidebarHost.frame != sidebar { sidebarHost.frame = sidebar }
         if contentHost.frame != content { contentHost.frame = content }
         if panelHost.frame != panel { panelHost.frame = panel }
+        if edgeShadow.frame != sidebar { edgeShadow.frame = sidebar }
         // after the frames: a frame change can reset the layer's transform
         sidebarHost.layer?.setAffineTransform(CGAffineTransform(translationX: slide, y: 0))
+        edgeShadow.layer?.setAffineTransform(CGAffineTransform(translationX: slide, y: 0))
+        placeEdge()
     }
+
+    /// the mask and shadow are one rounded slab ending at the edge; its far end lies off the host
+    private func placeEdge() {
+        guard let host = sidebarHost.layer, let under = edgeShadow.layer, edge != nil || host.mask != nil else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        guard let edge else {
+            host.mask = nil
+            under.sublayers = nil
+            return
+        }
+        let width = sidebarHost.bounds.width + 2 * OverlayPanel.corner
+        let slab = CGRect(
+            x: mirrored ? sidebarHost.bounds.width - edge.x : edge.x - width, y: 0, width: width,
+            height: sidebarHost.bounds.height)
+        let mask = host.mask ?? CALayer()
+        if host.mask == nil {
+            mask.backgroundColor = .black
+            mask.cornerRadius = OverlayPanel.corner
+            mask.cornerCurve = .continuous
+            host.mask = mask
+        }
+        mask.frame = slab
+        let shadow = under.sublayers?.first ?? CALayer()
+        if shadow.superlayer == nil {
+            shadow.shadowColor = .black
+            shadow.shadowRadius = OverlayPanel.shadowRadius
+            under.addSublayer(shadow)
+        }
+        shadow.frame = slab
+        shadow.shadowPath = CGPath(
+            roundedRect: CGRect(origin: .zero, size: slab.size), cornerWidth: OverlayPanel.corner,
+            cornerHeight: OverlayPanel.corner, transform: nil)
+        shadow.shadowOffset = CGSize(width: mirrored ? -OverlayPanel.shadowX : OverlayPanel.shadowX, height: 0)
+        shadow.shadowOpacity = Float(edge.shadow)
+    }
+
+    private func slideEdge(by gap: CGFloat) {
+        guard let mask = sidebarHost.layer?.mask, let shadow = edgeShadow.layer?.sublayers?.first else { return }
+        edgeSlides += 1
+        let gap = mirrored ? -gap : gap
+        for layer in [mask, shadow] {
+            layer.addSlide("position.x", gap: gap, curve: CASpringAnimation(Motion.panelSpring), key: "edge\(edgeSlides)")
+        }
+    }
+}
+
+/// draws, never hit-tests
+private final class InertView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// A hosting view whose edge strips track hover but let clicks reach what's below.

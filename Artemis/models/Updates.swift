@@ -69,7 +69,7 @@ final class Updates: NSObject {
     /// "beta" adds the beta channel, "nightly" adds beta and nightly; anything else is release only
     static let channelKey = "updateChannel"
     /// the channel tools/release.sh built this for; nil for a local build
-    static let buildChannel = (Bundle.main.object(forInfoDictionaryKey: "ArtemisChannel") as? String)
+    nonisolated static let buildChannel = (Bundle.main.object(forInfoDictionaryKey: "ArtemisChannel") as? String)
         .flatMap { ["release", "beta", "nightly"].contains($0) ? $0 : nil }
     /// the commit this was built from, without deploy.sh's "-dirty"
     static let buildCommit: String? = {

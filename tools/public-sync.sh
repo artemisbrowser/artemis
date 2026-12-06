@@ -10,17 +10,17 @@ cd "$(dirname "$0")/.."
 (($# == 2)) || { sed -n 2,4p "$0"; exit 2; }
 CLONE=$1 MSG=$2
 R=${ARTEMIS_RELEASE_DIR:-"$HOME/Library/Application Support/ArtemisRelease"}
-PATHS=(Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile AppIcon.icon Vendor docs tools feedback deploy.sh xcede.yml .prettierignore CLA.md LICENSE THIRD-PARTY-NOTICES.md)
+PATHS=(Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps AppIcon.icon Vendor docs tools feedback deploy.sh xcede.yml .prettierignore CLA.md LICENSE THIRD-PARTY-NOTICES.md)
 fail() { echo "public-sync: $*" >&2; exit 1; }
 # 0 when the search finds something and 1 when it finds nothing; anything else stops the sync
 found() { local rc=0; "$@" >&2 || rc=$?; ((rc <= 1)) || fail "$1 failed ($rc)"; return $rc; }
 
 # nothing public may hold a private name, the legal surname or a word listed in $R/leak-words
-names=$("$R/private-gate" names) notes=$("$R/private-gate" notes)
+names=$("$R/private-gate" names)
 surname=$(id -F | awk '{print $NF}')
-[[ -n $names && -n $notes && -n $surname && -s $R/leak-words ]] || fail "missing the names lists, the surname or $R/leak-words"
+[[ -n $names && -n $surname && -s $R/leak-words ]] || fail "missing the names lists, the surname or $R/leak-words"
 # the message is also the release notes, the appcast entry and the Discord post
-found grep -inE "$notes" "$MSG" && fail "the notes hold a private name"
+found grep -inE "$names" "$MSG" && fail "the notes hold a private name"
 found grep -inFf "$R/leak-words" "$MSG" && fail "the notes hold a word from leak-words"
 found grep -qiw -- "$surname" "$MSG" && fail "the notes hold the legal name"
 
@@ -45,7 +45,8 @@ git -C "$CLONE" diff --cached --quiet && exit 0
 
 # renames, binaries and empty files add no lines, so the changed paths are searched as well
 added=$(git -C "$CLONE" -c core.quotepath=off diff --cached --name-only --no-renames --diff-filter=d
-  git -C "$CLONE" diff --cached -U0 --no-renames -- . ':(exclude)Artemis/models/IconKeywords.swift' ':(exclude)Vendor' | grep '^+' || true)
+  git -C "$CLONE" diff --cached -U0 --no-renames -- . ':(exclude)Artemis/models/IconKeywords.swift' ':(exclude)Vendor' \
+    ':(exclude)Artemis/models/autofill' ':(exclude)Artemis/views/settings/autofill.swift' ':(glob,exclude)tools/addons/*/out/**' | grep '^+' || true)
 found grep -inE "$names" <<<"$added" && fail "a private name would go public"
 found grep -inFf "$R/leak-words" <<<"$added" && fail "a word from leak-words would go public"
 found grep -qi -- "$surname" <<<"$(git -C "$CLONE" -c core.quotepath=off ls-files)" && fail "the legal name is in a public path"

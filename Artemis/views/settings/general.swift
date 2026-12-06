@@ -32,6 +32,7 @@ struct GeneralSettings: View {
     @AppStorage(TabManager.swipeNavigationKey) private var swipeNavigation = true
     /// bumped after the default-browser prompt, so the section reads the new answer
     @State private var defaultBrowserCheck = 0
+    @AppStorage(AppIconChoice.storageKey) private var iconRaw = AppIconChoice.bundled.rawValue
 
     private func chooseDownloadsFolder() {
         let panel = NSOpenPanel()
@@ -52,74 +53,84 @@ struct GeneralSettings: View {
     }
 
     var body: some View {
-        Form {
-            Section("Default Browser") {
+        SettingsPage {
+            SettingsCard(title: "Default Browser") {
                 let _ = defaultBrowserCheck
                 Group {
                     if DefaultBrowser.isArtemis {
-                        Label("Artemis opens links from other apps.", systemImage: "checkmark.circle")
-                            .foregroundStyle(.green)
+                        HStack(spacing: 10) {
+                            // a hand-drawn sheen, so the heart keeps its colour in an inactive window
+                            let tint = (AppIconChoice(rawValue: iconRaw) ?? .bundled).glyph
+                            ZStack {
+                                Image(systemName: "heart.fill")
+                                    .foregroundStyle(LinearGradient(colors: [tint.light, tint.base], startPoint: .top, endPoint: .bottom))
+                                Image(systemName: "heart.fill")
+                                    .foregroundStyle(LinearGradient(colors: [.white.opacity(0.5), .clear], startPoint: .top, endPoint: .center))
+                                Image(systemName: "heart")
+                                    .foregroundStyle(.white.opacity(0.45))
+                            }
+                            .font(.system(size: 24, weight: .ultraLight))
+                            .shadow(color: tint.base.opacity(0.45), radius: 3, y: 1)
+                            Text("We're the default, and we love you for it.")
+                                .font(.system(size: 13))
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
                     } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(currentBrowserLine)
-                            Button("Make Artemis Your Default Browser") {
+                        SettingsPlainRow(title: currentBrowserLine) {
+                            Button("Make Default") {
                                 Task {
                                     await DefaultBrowser.makeArtemis()
                                     defaultBrowserCheck += 1
                                 }
                             }
+                            .buttonStyle(.borderedProminent)
                         }
                     }
                 }
                 .settingsAnchor(.defaultBrowser)
-            }
 
-            Section {
-                LabeledContent {
+                SettingsPlainRow(
+                    title: "Import from another browser",
+                    info: "Brings bookmarks, history, spaces and passwords into the profile you choose."
+                ) {
                     Button("Import…") {
                         ImportModel.open(in: tabManager)
                         BrowserWindows.shared.window(of: tabManager)?.makeKeyAndOrderFront(nil)
                     }
-                } label: {
-                    InfoLabel(
-                        "Import from another browser",
-                        info: "Brings bookmarks, history, spaces and passwords into the profile you choose.")
                 }
                 .settingsAnchor(.importBrowser)
             }
 
-            Section("Navigation") {
-                Toggle(isOn: Binding(
-                    get: { swipeNavigation },
-                    set: { on in
-                        swipeNavigation = on
-                        for manager in BrowserWindows.shared.allManagers {
-                            for tab in manager.allTabs { tab.madeWebView?.allowsBackForwardNavigationGestures = on }
+            SettingsCard(title: "Navigation") {
+                SettingsToggle(
+                    title: "Swipe between pages",
+                    info: "Swipe left or right with two fingers to go back or forward.",
+                    isOn: Binding(
+                        get: { swipeNavigation },
+                        set: { on in
+                            swipeNavigation = on
+                            for manager in BrowserWindows.shared.allManagers {
+                                for tab in manager.allTabs { tab.madeWebView?.allowsBackForwardNavigationGestures = on }
+                            }
                         }
-                    }
-                ).undoable("Swipe Navigation")) {
-                    InfoLabel("Swipe between pages", info: "Swipe left or right with two fingers to go back or forward.")
-                }
+                    ).undoable("Swipe Navigation"))
                 .settingsAnchor(.swipeNavigation)
             }
 
-            Section("Downloads") {
-                LabeledContent {
-                    HStack {
-                        Text(downloadsFolder.isEmpty ? "Downloads" : DownloadManager.folder.lastPathComponent)
-                            .foregroundStyle(.secondary)
-                        Button("Choose…") { chooseDownloadsFolder() }
-                    }
-                } label: {
-                    InfoLabel("Save downloads to", info: "Where files you download go.")
+            SettingsCard(title: "Downloads") {
+                SettingsPlainRow(title: "Save downloads to") {
+                    Text((DownloadManager.folder.path as NSString).abbreviatingWithTildeInPath)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Button("Choose…") { chooseDownloadsFolder() }
                 }
                 .settingsAnchor(.downloadsFolder)
-                Toggle(isOn: $downloadsAsk.undoable("Download Prompt")) {
-                    InfoLabel("Ask where to save each file", info: "Pick a folder and name for every download.")
-                }
+                SettingsToggle(
+                    title: "Ask where to save each file",
+                    isOn: $downloadsAsk.undoable("Download Prompt"))
                 .settingsAnchor(.downloadsAsk)
             }
         }
-        .formStyle(.grouped)
     }
 }

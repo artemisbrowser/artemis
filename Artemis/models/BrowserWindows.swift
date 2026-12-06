@@ -149,6 +149,9 @@ extension BrowserWindows {
     func nextManager(startingOn space: Space.ID?) -> TabManager {
         if let seed {
             self.seed = nil
+            // pages slept while no window showed them wake in this one
+            let shown = seed.onScreenTabIDs
+            if seed.allTabs.contains(where: { $0.isHibernated && shown.contains($0.id) }) { seed.prepareCurrentSpace() }
             return seed
         }
         return TabManager(kind: .main, startingOn: space)

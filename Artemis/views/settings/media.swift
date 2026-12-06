@@ -11,33 +11,29 @@ struct MediaSettings: View {
     @AppStorage(NowPlayingCard.enabledKey) private var showsNowPlaying = true
 
     var body: some View {
-        Form {
-            Section("Mini-Player") {
-                Toggle(isOn: $autoPictureInPicture.undoable("Auto Picture in Picture")) {
-                    InfoLabel(
-                        "Auto-enter when another app covers the window",
-                        info: "A playing video moves to a mini-player when another app hides it, and returns when you come back. ⌘⇧P toggles it any time.")
+        SettingsPage {
+            SettingsCard(title: "Mini-Player") {
+                SettingsStage(height: 190) { _ in
+                    MiniPlayerPreview(radius: pipCornerRadius, skip: pipSkipSeconds)
+                        .scaleEffect(0.58)
+                        .frame(width: 480 * 0.58, height: 270 * 0.58)
+                        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
                 }
+                SettingsToggle(
+                    title: "Auto-enter when covered",
+                    info: "A playing video moves to a mini-player when another app hides it, and returns when you come back. ⌘⇧P toggles it any time.",
+                    isOn: $autoPictureInPicture.undoable("Auto Picture in Picture"))
                 .settingsAnchor(.autoPictureInPicture)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        InfoLabel(
-                            "Corner rounding",
-                            info: "How rounded the mini-player's corners are, from 0 for square up to 28.")
-                        Spacer()
-                        Text("\(Int(pipCornerRadius)) pt")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    Slider(value: $pipCornerRadius.undoable("Mini-Player Corners"), in: 0...28, step: 1)
-                        .accessibilityLabel("Corner rounding")
-                }
+                SettingsSliderRow(
+                    title: "Corner rounding",
+                    info: "How rounded the mini-player's corners are, from 0 for square up to 28.",
+                    chip: "\(Int(pipCornerRadius)) pt",
+                    value: $pipCornerRadius.undoable("Mini-Player Corners"),
+                    range: 0...28, step: 1, standard: MiniPlayer.defaultCornerRadius, ends: ("Square", "Round"))
                 .settingsAnchor(.miniPlayerCorners)
 
-                HStack {
-                    InfoLabel("Skip buttons jump", info: "How far the skip buttons either side of play jump.")
-                    Spacer()
+                SettingsPlainRow(title: "Skip buttons jump", info: "How far the skip buttons either side of play jump.") {
                     TextField("", value: $pipSkipSeconds, format: .number)
                         .accessibilityLabel("Skip buttons jump")
                         .frame(width: 56)
@@ -49,24 +45,21 @@ struct MediaSettings: View {
                 .settingsAnchor(.miniPlayerSkip)
             }
 
-            Section {
+            SettingsCard(
+                title: "Site Buttons",
+                info: "Artemis lists the buttons a site shows while the mini-player is open. Tick one to add it to the mini-player as a pill."
+            ) {
                 PiPSiteButtonsList()
-            } header: {
-                InfoLabel(
-                    "Mini-Player Site Buttons",
-                    info: "Artemis lists the buttons a site shows while the mini-player is open. Tick one to add it to the mini-player as a pill.")
             }
 
-            Section("Sidebar") {
-                Toggle(isOn: $showsNowPlaying.undoable("Now Playing")) {
-                    InfoLabel(
-                        "Show Now Playing",
-                        info: "Shows media controls above the spaces when a background tab plays audio or video.")
-                }
+            SettingsCard(title: "Sidebar") {
+                SettingsToggle(
+                    title: "Now Playing",
+                    info: "Shows media controls above the spaces when a background tab plays audio or video.",
+                    isOn: $showsNowPlaying.undoable("Now Playing"))
                 .settingsAnchor(.nowPlaying)
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -79,7 +72,9 @@ private struct PiPSiteButtonsList: View {
         Group {
             if catalog.isEmpty {
                 Text("Nothing yet. Open the mini-player on a site and its buttons show up here.")
+                    .font(.system(size: 13))
                     .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .settingsAnchor(.miniPlayerSiteButtons)
             } else {
                 ForEach(catalog.keys.sorted(), id: \.self) { host in

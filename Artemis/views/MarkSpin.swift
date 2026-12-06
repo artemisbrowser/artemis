@@ -32,7 +32,7 @@ final class MarkSpin {
     private var ticked = 0.0, tickedAt = -Double.infinity
 
     /// coasting friction: `drag` per second of speed plus a constant `rub`, in rad/s²
-    private static let drag = 1.35, rub = 2.0
+    private static let drag = 2.5, rub = 3.7
     /// the speed a coast arrives upright at, which the detent catches with one small overshoot
     private static let arrival = 0.5
     /// the least share of friction a coast brakes on to land
@@ -218,18 +218,21 @@ struct MarkFace: View {
     let side: CGFloat
     let icon: AppIconChoice
     let dark: Bool
+    @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
         let tint = icon.markTint(dark: dark), trail = trail
         let a = MarkPart(isComet: false, angle: pose.angle, trail: trail, gap: 0)
         let comet = MarkPart(isComet: true, angle: pose.angle, trail: trail)
         let crossing = MarkPart(isComet: false, angle: pose.angle, trail: trail, crossing: true)
+        // an inactive window's glass drops its tint, so there the colours fill the glass instead
         // not in a GlassEffectContainer, which smears the parts together where they meet
         ZStack {
             crossing.fill(tint.feet.opacity(0.7))
             a.fill(LinearGradient(colors: [tint.top.opacity(0.35), .clear], startPoint: unit(256), endPoint: unit(819)))
-                .glassEffect(.regular.tint(tint.feet), in: a)
-            Color.clear.glassEffect(.regular.tint(tint.comet), in: comet)
+                .background(appearsActive ? .clear : tint.feet, in: a)
+                .glassEffect(.regular.tint(appearsActive ? tint.feet : nil), in: a)
+            comet.fill(appearsActive ? .clear : tint.comet).glassEffect(.regular.tint(appearsActive ? tint.comet : nil), in: comet)
             crossing.fill(tint.feet.opacity(0.45))
         }
         .scaleEffect(pose.scale)

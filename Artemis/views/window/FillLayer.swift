@@ -10,7 +10,9 @@ struct FillLayer: View {
     var appearance: SpaceAppearance
 
     var body: some View {
-        let _ = Bench.tick("FillLayer")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("FillLayer")
+        #endif
         ZStack {
             fill
             // glass never takes grain, though a stale value can survive a fill change

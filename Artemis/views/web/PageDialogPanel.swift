@@ -73,7 +73,7 @@ struct PageDialogPanel: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.28)
+            (request.hidesPage ? Color(nsColor: .windowBackgroundColor) : Color.black.opacity(0.28))
                 .contentShape(Rectangle())
                 .onTapGesture {}
 

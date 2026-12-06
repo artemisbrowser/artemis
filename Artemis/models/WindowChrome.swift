@@ -11,6 +11,13 @@ enum WindowChrome {
     static let edgeInsetKey = "windowEdgeInset"
     static let sidebarOnRightKey = "sidebarOnRight"
     static var isSidebarOnRight: Bool { UserDefaults.standard.bool(forKey: sidebarOnRightKey) }
+    static let tabsOnTopKey = "tabsOnTop"
+    /// the Top layout is parked: never offered, and a stored Top lays out a sidebar. self-tests turn it on
+    nonisolated(unsafe) static var offersTop = false
+    static func allowsTop(_ stored: Bool) -> Bool { stored && offersTop }
+    static var tabLayout: TabLayout {
+        TabLayout(onTop: UserDefaults.standard.bool(forKey: tabsOnTopKey), onRight: isSidebarOnRight)
+    }
     static let defaultEdgeInset: Double = 10
     /// 0 = full bleed; past ~16 the card starts looking lost on its backdrop
     static let range: ClosedRange<Double> = 0...16
@@ -35,6 +42,9 @@ enum WindowChrome {
         return outerWindowRadius * (1 - min(inset, squaringInset) / squaringInset)
     }
 
+    /// the corner the card shows: a flush card wears the window's own
+    static func visibleRadius(inset: Double) -> Double { inset > 0 ? cardRadius(inset: inset) : outerWindowRadius }
+
     /// pulls a stored rim back inside `range`
     static func clampStoredEdgeInset() {
         guard let stored = UserDefaults.standard.object(forKey: edgeInsetKey) as? Double,
@@ -47,5 +57,25 @@ enum WindowChrome {
     /// current value, for code outside a `View` (which uses `@AppStorage`)
     static var edgeInset: Double {
         UserDefaults.standard.object(forKey: edgeInsetKey) as? Double ?? defaultEdgeInset
+    }
+}
+
+/// Top keeps `sidebarOnRight`, which then names the side the sidebar drawer opens from
+enum TabLayout: String, CaseIterable {
+    case left, right, top
+
+    init(onTop: Bool, onRight: Bool) { self = WindowChrome.allowsTop(onTop) ? .top : onRight ? .right : .left }
+
+    static var offered: [TabLayout] { WindowChrome.offersTop ? allCases : [.left, .right] }
+
+    var title: String { rawValue.capitalized }
+
+    static func binding(onTop: Binding<Bool>, onRight: Binding<Bool>) -> Binding<TabLayout> {
+        Binding(
+            get: { TabLayout(onTop: onTop.wrappedValue, onRight: onRight.wrappedValue) },
+            set: { layout in
+                onTop.wrappedValue = layout == .top
+                if layout != .top { onRight.wrappedValue = layout == .right }
+            })
     }
 }

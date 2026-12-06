@@ -38,7 +38,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case miniPlayerSkip
     case miniPlayerSiteButtons
     case edgeThickness
-    case sidebarPosition
+    case tabLayout
     case nowPlaying
     case folderSecondLine
     case folderTabCount
@@ -106,6 +106,10 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case tabPreviews
     case previewSites
     case splitDirection
+    case splitGapMatchesEdge
+    case splitGap
+    case paneHold
+    case splitInnerCorners
     case autoResizePanes
     case dimInactivePanes
     case linkedSplits
@@ -120,6 +124,14 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case indexPageText
     case eraseIndex
     case extensionsEnabled
+    case boostsAddon
+    case devToolsAddon
+    case webAppsAddon
+    case intelligenceAddon
+    case agentAddon
+    case boostsEnabled
+    case boostIndicator
+    case boosts
     case installedExtensions
     case extensionStore
     case suggestedExtensions
@@ -253,11 +265,11 @@ nonisolated extension SettingID {
                 keywords: ["save as", "download prompt", "choose location"])
         case .tabSleep:
             SettingsEntry(
-                pane: .tabs, title: "Sleep background tabs after", section: "Memory",
+                pane: .tabs, title: "Sleep tabs after", section: "Memory",
                 keywords: ["hibernate", "memory saver", "discard tabs", "tab suspender", "ram"])
         case .autoPictureInPicture:
             SettingsEntry(
-                pane: .media, title: "Auto-enter when another app covers the window", section: "Mini-Player",
+                pane: .media, title: "Auto-enter when covered", section: "Mini-Player",
                 keywords: ["pip", "picture in picture", "floating video", "auto pip"])
         case .miniPlayerCorners:
             SettingsEntry(
@@ -269,19 +281,20 @@ nonisolated extension SettingID {
                 keywords: ["picture in picture", "seek", "skip seconds", "rewind"])
         case .miniPlayerSiteButtons:
             SettingsEntry(
-                pane: .media, title: "Mini-Player Site Buttons", section: "Mini-Player Site Buttons",
-                keywords: ["pip buttons", "pills", "media controls"])
+                pane: .media, title: "Site Buttons", section: "Site Buttons",
+                keywords: ["mini-player buttons", "pip buttons", "pills", "media controls"])
         case .edgeThickness:
             SettingsEntry(
                 pane: .appearance, title: "Edge thickness", section: "Window",
                 keywords: ["border", "padding", "inset", "frame", "margin"])
-        case .sidebarPosition:
+        case .tabLayout:
             SettingsEntry(
-                pane: .sidebar, title: "Position", section: "Layout",
-                keywords: ["sidebar on the right", "right side", "left side", "flip", "swap"])
+                pane: .sidebar, title: "Tabs", section: "Layout",
+                keywords: ["sidebar position", "sidebar on the right", "right side", "left side", "flip", "swap", "vertical tabs"]
+                    + (WindowChrome.offersTop ? ["tab bar", "horizontal tabs", "tabs on top"] : []))
         case .nowPlaying:
             SettingsEntry(
-                pane: .media, title: "Show Now Playing", section: "Sidebar",
+                pane: .media, title: "Now Playing", section: "Sidebar",
                 keywords: ["media controls", "music", "audio", "playback"])
         case .folderSecondLine:
             SettingsEntry(
@@ -361,15 +374,15 @@ nonisolated extension SettingID {
                 keywords: ["export passwords", "import passwords", "1password", "bitwarden", "backup"])
         case .addresses:
             SettingsEntry(
-                pane: .profiles, page: .autofill, title: "Add Address…", section: "Addresses",
-                keywords: ["saved addresses", "shipping address", "home address", "contact info"])
+                pane: .profiles, page: .autofill, title: "Add Details…", section: "Your Details",
+                keywords: ["saved addresses", "shipping address", "home address", "contact info", "telephone number", "mobile number", "email"])
         case .cards:
             SettingsEntry(
                 pane: .profiles, page: .autofill, title: "Add Card…", section: "Cards",
                 keywords: ["credit card", "debit card", "payment methods", "saved cards"])
         case .fillAddresses:
             SettingsEntry(
-                pane: .profiles, page: .autofill, title: "Fill addresses", section: "Options",
+                pane: .profiles, page: .autofill, title: "Fill details", section: "Options",
                 keywords: ["autofill address", "form fill"])
         case .fillCards:
             SettingsEntry(
@@ -437,7 +450,7 @@ nonisolated extension SettingID {
                 keywords: ["clear browsing data", "delete data", "wipe", "erase history"])
         case .blockAds:
             SettingsEntry(
-                pane: .privacy, title: "Block Ads & Trackers", section: "Content Blocking",
+                pane: .privacy, title: "Block ads & trackers", section: "Content Blocking",
                 keywords: ["adblock", "ublock", "advertising", "tracking sites", "filter lists"])
         case .hideCookies:
             SettingsEntry(
@@ -449,7 +462,7 @@ nonisolated extension SettingID {
                 keywords: ["annoyances", "newsletter", "social widgets", "share buttons", "notification prompts", "fanboy"])
         case .adultHistory:
             SettingsEntry(
-                pane: .privacy, title: "Keep Adult Sites Out of History", section: "Incognito and Your Data",
+                pane: .privacy, title: "Keep adult sites out of history", section: "Incognito and Your Data",
                 keywords: ["nsfw", "porn", "private history", "suggestions"])
         case .updateBlocklists:
             SettingsEntry(
@@ -457,11 +470,11 @@ nonisolated extension SettingID {
                 keywords: ["refresh filters", "download lists"])
         case .incognitoTouchID:
             SettingsEntry(
-                pane: .privacy, title: "Always require Touch ID for incognito windows", section: "Incognito and Your Data",
+                pane: .privacy, title: "Touch ID for incognito windows", section: "Incognito and Your Data",
                 keywords: ["private browsing", "lock incognito", "private window", "biometric"])
         case .fingerprintDefence:
             SettingsEntry(
-                pane: .privacy, title: "Randomise fingerprintable readings", section: "Fingerprint Defence",
+                pane: .privacy, title: "Randomise device readings", section: "Fingerprint Defence",
                 keywords: ["fingerprinting", "canvas", "anonymity", "fonts"])
         case .siteBlocking:
             SettingsEntry(
@@ -477,15 +490,15 @@ nonisolated extension SettingID {
                 keywords: ["reset permissions", "clear permissions", "revoke"])
         case .appleEventsJavaScript:
             SettingsEntry(
-                pane: .privacy, title: "Allow JavaScript from Apple Events", section: "Automation",
+                pane: .privacy, title: "JavaScript from Apple Events", section: "Automation",
                 keywords: ["applescript", "shortcuts", "osascript", "scripting"])
         case .incognitoAppleScript:
             SettingsEntry(
-                pane: .privacy, title: "Incognito tabs visible in AppleScript", section: "Automation",
+                pane: .privacy, title: "Incognito tabs in AppleScript", section: "Automation",
                 keywords: ["scripting", "private windows", "apple events"])
         case .spotlight:
             SettingsEntry(
-                pane: .privacy, title: "Show spaces and tabs in Spotlight", section: "Automation",
+                pane: .privacy, title: "Spaces and tabs in Spotlight", section: "Automation",
                 keywords: ["siri", "system search", "shortcuts", "core spotlight"])
         case .errorReports:
             SettingsEntry(
@@ -517,7 +530,7 @@ nonisolated extension SettingID {
                 keywords: ["space animation", "transition", "swipe spaces"])
         case .newTabPage:
             SettingsEntry(
-                pane: .tabs, title: "Open new tabs as a page", section: "New Tabs",
+                pane: .tabs, title: "New tabs open a page", section: "New Tabs",
                 keywords: ["blank tab", "new tab page", "search bar", "command bar", "new tab extension", "homepage"])
         case .backgroundTabLoading:
             SettingsEntry(
@@ -549,8 +562,24 @@ nonisolated extension SettingID {
                 keywords: ["split screen", "columns", "rows", "side by side", "tiling"])
         case .autoResizePanes:
             SettingsEntry(
-                pane: .tabs, title: "Auto-resize panes on drag", section: "Split View",
+                pane: .tabs, title: "Auto-resize panes", section: "Split View",
                 keywords: ["equal sizes", "split sizes", "rearrange"])
+        case .splitGapMatchesEdge:
+            SettingsEntry(
+                pane: .tabs, title: "Match edge thickness", section: "Split View",
+                keywords: ["gap", "pane spacing", "separation", "edge width"])
+        case .splitGap:
+            SettingsEntry(
+                pane: .tabs, title: "Pane gap", section: "Split View",
+                keywords: ["gap", "pane spacing", "separation", "touching"])
+        case .splitInnerCorners:
+            SettingsEntry(
+                pane: .tabs, title: "Round inner corners", section: "Split View",
+                keywords: ["flat", "corners", "seam", "rounded panes"])
+        case .paneHold:
+            SettingsEntry(
+                pane: .tabs, title: "Hold to move a pane", section: "Split View",
+                keywords: ["rearrange", "drag pane", "pick up", "long press", "move split"])
         case .dimInactivePanes:
             SettingsEntry(
                 pane: .tabs, title: "Dim inactive panes", section: "Split View",
@@ -561,7 +590,7 @@ nonisolated extension SettingID {
                 keywords: ["linked", "linked splits", "link panes"])
         case .dropGuides:
             SettingsEntry(
-                pane: .tabs, title: "Show drop guides while dragging", section: "Split View",
+                pane: .tabs, title: "Drop guides", section: "Split View",
                 keywords: ["drag targets", "drop zones", "split overlay"])
         case .routingRules:
             SettingsEntry(
@@ -593,16 +622,48 @@ nonisolated extension SettingID {
                 keywords: ["!bang", "duckduckgo bangs", "custom bangs", "search shortcuts", "keywords"])
         case .indexPageText:
             SettingsEntry(
-                pane: .search, title: "Index the text of pages I visit", section: "Search Page Contents",
+                pane: .search, title: "Index pages I visit", section: "Page Contents",
                 keywords: ["full text", "history search", "page index", "content search"])
         case .eraseIndex:
             SettingsEntry(
-                pane: .search, title: "Erase Index", section: "Search Page Contents",
+                pane: .search, title: "Erase Index", section: "Page Contents",
                 keywords: ["delete index", "clear page text", "full text"])
         case .extensionsEnabled:
             SettingsEntry(
                 pane: .extensions, title: "Enable extensions",
                 keywords: ["add-ons", "plugins", "webextensions", "disable all"])
+        case .boostsAddon:
+            SettingsEntry(
+                pane: .addons, title: "Boosts",
+                keywords: ["add-ons", "addons", "install", "custom css", "user styles", "userscripts"])
+        case .devToolsAddon:
+            SettingsEntry(
+                pane: .addons, title: "Developer tools",
+                keywords: ["add-ons", "addons", "install", "web inspector", "devtools", "console", "debug"])
+        case .webAppsAddon:
+            SettingsEntry(
+                pane: .addons, title: "Web apps",
+                keywords: ["add-ons", "addons", "install", "install as app", "pwa", "dock", "site as app"])
+        case .intelligenceAddon:
+            SettingsEntry(
+                pane: .addons, title: "Intelligence",
+                keywords: ["add-ons", "addons", "install", "ai", "apple intelligence", "ask about this page", "llm"])
+        case .agentAddon:
+            SettingsEntry(
+                pane: .addons, title: "Agent",
+                keywords: ["add-ons", "addons", "install", "ai agent", "claude code", "mcp", "coding agents"])
+        case .boostsEnabled:
+            SettingsEntry(
+                pane: .extensions, title: "Enable Boosts", section: "Boosts",
+                keywords: ["custom css", "user styles", "userscripts", "site styles"])
+        case .boostIndicator:
+            SettingsEntry(
+                pane: .extensions, title: "Indicator", section: "Boosts",
+                keywords: ["boost indicator", "address bar", "dot", "bolt", "tint", "boosted site"])
+        case .boosts:
+            SettingsEntry(
+                pane: .extensions, title: "Add Boost", section: "Boosts",
+                keywords: ["custom css", "user styles", "userscripts", "site styles", "javascript", "restyle"])
         case .installedExtensions:
             SettingsEntry(
                 pane: .extensions, title: "Installed", section: "Installed",
@@ -695,9 +756,16 @@ nonisolated extension SettingID {
         case .updateBlocklists: ContentBlocker.shared.isActive
         case .forgetAllSites: BrowserWindows.shared.browserScope?.currentProfile.sitePermissions.sorted.isEmpty == false
         case .previewSites: TabPreviewCard.isEnabled
-        case .agentSetup, .agentSpaces, .agentScripts, .approvedAgents, .connectedAgents: AgentBridge.shared.isEnabled
+        case .splitGap: UserDefaults.standard.object(forKey: SplitGap.matchesEdgeKey) as? Bool == false
+        case .boostsAddon: BoostInjection.offered
+        case .boostsEnabled, .boostIndicator, .boosts: BoostInjection.isAvailable
+        case .webApps: Addons.shared.installed.contains(.webApps)
+        case .builtInAgent, .agentFillsSaved, .agentsEnabled: Addons.shared.installed.contains(.agent)
+        case .agentSetup, .agentSpaces, .agentScripts, .approvedAgents, .connectedAgents:
+            Addons.shared.installed.contains(.agent) && AgentBridge.shared.isEnabled
+        case .onDeviceModel, .addEngine: Addons.shared.installed.contains(.intelligence)
         case .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .rulesFromWords:
-            Intelligence.isReady || !IntelligenceEngine.all.isEmpty
+            Addons.shared.installed.contains(.intelligence) && (Intelligence.isReady || !IntelligenceEngine.all.isEmpty)
         default: true
         }
     }

@@ -45,6 +45,8 @@ final class PageDialogRequest: Identifiable {
     let checkbox: Checkbox?
     /// the address a sign-in is for, which the pill shows while it is up
     let url: URL?
+    /// the asker is a load that hasn't committed: the panel covers the page still on screen
+    let hidesPage: Bool
     /// when it went up; an app it offers can't be opened within `PermissionPrompt.armDelay` of this
     let asked = Date()
     private var respond: ((Answer) -> Void)?
@@ -58,13 +60,14 @@ final class PageDialogRequest: Identifiable {
 
     init(
         kind: Kind, message: String, host: String, checkbox: Checkbox? = nil, url: URL? = nil,
-        respond: @escaping (Answer) -> Void
+        hidesPage: Bool = false, respond: @escaping (Answer) -> Void
     ) {
         self.kind = kind
         self.message = message
         self.host = host
         self.checkbox = checkbox
         self.url = url
+        self.hidesPage = hidesPage
         self.respond = respond
     }
 

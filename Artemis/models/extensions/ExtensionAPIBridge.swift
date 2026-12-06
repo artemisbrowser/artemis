@@ -17,6 +17,10 @@ final class ExtensionAPIBridge {
     private var sidePanelObservers: [String: any NSObjectProtocol] = [:]
     private var pushPorts: [String: [WKWebExtension.MessagePort]] = [:]
     private var liveNotifications: [String: Set<String>] = [:]
+    /// per instance: the session rule ids set since it loaded
+    private var liveSessionRules: [String: Set<Int>] = [:]
+    /// per instance: rule updates sent to WebKit and not yet answered
+    private var rulesWriting: [String: Int] = [:]
     /// per instance: the shim's tab id → the tab its capture plays into, once access was checked
     private var capturedTabs: [String: NSMapTable<NSNumber, BrowserTab>] = [:]
     private var panelSettings: [String: PanelSettings] =
@@ -61,6 +65,17 @@ final class ExtensionAPIBridge {
 
         case "background.wake":
             await withCheckedContinuation { done in context.loadBackgroundContent { _ in done.resume() } }
+            return ["ok": true]
+
+        case "sessionRules.live":
+            var live = liveSessionRules[id] ?? []
+            live.subtract(message["remove"] as? [Int] ?? [])
+            live.formUnion(message["add"] as? [Int] ?? [])
+            liveSessionRules[id] = live
+            return ["live": Array(live)]
+
+        case "rules.writing":
+            rulesWriting[id, default: 0] += message["add"] as? Int ?? 0
             return ["ok": true]
 
         case "runtime.installedNow":
@@ -125,9 +140,11 @@ final class ExtensionAPIBridge {
             return ["isOnToolbar": ext?.isPinned ?? false]
 
         case "management.uninstallSelf":
-            // the lab must never put a dialog in front of anyone; it keeps the extension
-            guard !ExtensionLab.isRequested, let ext = ExtensionManager.shared.owner(of: context)
-            else { return ["ok": false] }
+            #if ARTEMIS_LAB
+                // the lab must never put a dialog in front of anyone; it keeps the extension
+                if ExtensionLab.isRequested { return ["ok": false] }
+            #endif
+            guard let ext = ExtensionManager.shared.owner(of: context) else { return ["ok": false] }
             let alert = NSAlert()
             alert.messageText = "“\(ext.name)” wants to remove itself."
             alert.informativeText = "Its settings and data are deleted with it."
@@ -320,8 +337,10 @@ final class ExtensionAPIBridge {
             let tab = ExtensionManager.shared.currentTab
             return context.hasPermission(.declarativeNetRequestFeedback)
                 || tab?.url.map { context.hasAccess(to: $0, in: tab) } == true
-        case "probe":
-            return SelfTest.isRequested
+        #if ARTEMIS_LAB
+            case "probe":
+                return SelfTest.isRequested
+        #endif
         default:
             return true
         }
@@ -377,12 +396,21 @@ final class ExtensionAPIBridge {
 
     // MARK: - Lifecycle
 
+    func writesRules(_ context: WKWebExtensionContext) -> Bool { rulesWriting[Self.key(of: context)] ?? 0 > 0 }
+
+    /// once WebKit has answered the rule updates `context` sent, or after 30 s
+    func rulesWritten(_ context: WKWebExtensionContext) async {
+        for _ in 0..<300 where writesRules(context) { try? await Task.sleep(for: .milliseconds(100)) }
+    }
+
     /// the extension stopped running: its offscreen page, panel and ports go too
     func tearDown(_ context: WKWebExtensionContext) {
         let id = Self.key(of: context)
         offscreenDocuments[id] = nil
         sidePanels[id]?.close()
         pushPorts[id] = nil
+        liveSessionRules[id] = nil
+        rulesWriting[id] = nil
         UserScriptWorld.stop(id)
         if let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:)) {
             ExtensionProxyBridge.shared.release(owner: context.uniqueIdentifier, in: profile)
@@ -502,7 +530,9 @@ final class ExtensionAPIBridge {
         guard let data = Data(base64Encoded: encoded) else { return ["error": "Download failed."] }
         let destination: URL
         if message["saveAs"] as? Bool == true {
-            guard !ExtensionLab.isRequested else { return ["error": "Download canceled."] }
+            #if ARTEMIS_LAB
+                if ExtensionLab.isRequested { return ["error": "Download canceled."] }
+            #endif
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
             panel.nameFieldStringValue = name ?? "download"

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
+import ArtemisKit
 import SwiftUI
 import UserNotifications
 
@@ -30,9 +31,14 @@ struct ArtemisApp: App {
     @State private var focusedManager: TabManager?
     /// the Edit menu's Undo and Redo, which `UndoRoute` names and routes
     @State private var undoRoute = UndoRoute.shared
+    @State private var plugins = AddonPlugins.shared
+    @State private var addons = Addons.shared
     /// which pinned extension ⌘E reaches next
     @State private var extensionCycleIndex = 0
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbar = false
+    @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
+    private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
+    @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     // owns external links, so the WindowGroup never spawns a window per URL
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
@@ -61,7 +67,9 @@ struct ArtemisApp: App {
     static let browserWindowID = "browser"
 
     init() {
-        Bench.mark("ArtemisApp.init")
+        #if ARTEMIS_LAB
+            Bench.mark("ArtemisApp.init")
+        #endif
         // before anything saves a session, which would read as an existing install
         _ = Onboarding.isDue
         Intelligence.adoptSwitches()
@@ -74,7 +82,9 @@ struct ArtemisApp: App {
     }
 
     var body: some Scene {
-        let _ = Bench.markOnce("ArtemisApp: body")
+        #if ARTEMIS_LAB
+            let _ = Bench.markOnce("ArtemisApp: body")
+        #endif
         // menu items track app state only while they hang off a group with a window
         WindowGroup(id: Self.browserWindowID) {
             BrowserWindowRoot()
@@ -94,7 +104,9 @@ struct ArtemisApp: App {
         .windowToolbarStyle(.unifiedCompact)
         .windowResizability(.contentMinSize)
         .commands {
-            let _ = Bench.markOnce("ArtemisApp: commands")
+            #if ARTEMIS_LAB
+                let _ = Bench.markOnce("ArtemisApp: commands")
+            #endif
             // the standard Close (⌘W) item would race our Close Tab — remove it
             CommandGroup(replacing: .saveItem) {}
 
@@ -119,6 +131,11 @@ struct ArtemisApp: App {
                     openWindow(id: Self.browserWindowID)
                 }
                 .keyboardShortcut("n")
+
+                Button("New Incognito Window") {
+                    IncognitoWindow.open(openWindow)
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Button(strip == nil ? "Close Window" : "Close Tab") {
                     handleCloseShortcut()
@@ -206,17 +223,21 @@ struct ArtemisApp: App {
                 .disabled(!tabManager.isFindBarVisible)
 
                 Button("Ask About This Page…") {
+                    guard addons.installed.contains(.intelligence) else { return tabManager.card = .addon(.intelligence) }
                     tabManager.opensFindBarAsking = true
                     tabManager.isFindBarVisible = true
                 }
                 .keyboardShortcut("f", modifiers: [.command, .option])
                 .disabled(
-                    tabManager.unlockedContentTab?.url == nil
-                        || !Intelligence.canRun(Intelligence.askPageKey))
+                    addons.installed.contains(.intelligence)
+                        && (tabManager.unlockedContentTab?.url == nil || !Intelligence.canRun(Intelligence.askPageKey)))
 
-                Button(tabManager.isAgentPanelVisible ? "Hide Agent" : "Ask Agent…") { strip?.toggleAgent() }
-                    .keyboardShortcut("a", modifiers: [.control, .command])
-                    .disabled(tabManager.kind != .main || SpaceLock.shared.isLocked(tabManager.currentSpace))
+                Button(tabManager.isAgentPanelVisible ? "Hide Agent" : "Ask Agent…") {
+                    guard addons.installed.contains(.agent) else { return tabManager.card = .addon(.agent) }
+                    strip?.toggleAgent()
+                }
+                .keyboardShortcut("a", modifiers: [.control, .command])
+                .disabled(tabManager.kind != .main || SpaceLock.shared.isLocked(tabManager.currentSpace))
 
                 Divider()
 
@@ -244,9 +265,10 @@ struct ArtemisApp: App {
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button("Install as App…") {
+                    guard addons.installed.contains(.webApps) else { return tabManager.card = .addon(.webApps) }
                     if let tab = tabManager.unlockedContentTab { WebApps.shared.askToInstall(tab) }
                 }
-                .disabled(!(tabManager.unlockedContentTab.map(WebApps.canInstall) ?? false))
+                .disabled(addons.installed.contains(.webApps) && !(tabManager.unlockedContentTab.map(WebApps.canInstall) ?? false))
             }
 
             CommandGroup(replacing: .undoRedo) {
@@ -326,8 +348,8 @@ struct ArtemisApp: App {
 
                 Divider()
 
-                Button((strip?.isSidebarCollapsed ?? false) ? "Show Sidebar" : "Hide Sidebar") {
-                    strip?.isSidebarCollapsed.toggle()
+                Button(strip?.sidebarToggleTitle ?? "Hide Sidebar") {
+                    strip?.toggleSidebar()
                 }
                 .keyboardShortcut("s")
                 .disabled(strip == nil)
@@ -335,7 +357,23 @@ struct ArtemisApp: App {
                 // Arc's key for it
                 Button(showsToolbar ? "Hide Toolbar" : "Show Toolbar") { showsToolbar.toggle() }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
-                    .disabled(strip == nil)
+                    .disabled(strip == nil || tabsOnTop)
+
+                if BoostInjection.isAvailable {
+                    Button(tabManager.isBoostPanelVisible ? "Hide Boost" : "Boost This Site") { strip?.toggleBoostPanel() }
+                        .keyboardShortcut("b", modifiers: [.command, .option])
+                        .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
+                    Button(tabManager.isZapping ? "Stop Hiding Elements" : "Hide Elements…") { strip?.zap() }
+                        .keyboardShortcut("z", modifiers: [.command, .option])
+                        .disabled(
+                            strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace)
+                                || BoostStore.site(of: tabManager.selectedTab?.url) == nil)
+                }
+
+                Picker("Tab Layout", selection: TabLayout.binding(onTop: $storedTabsOnTop, onRight: $sidebarOnRight)) {
+                    ForEach(TabLayout.offered, id: \.self) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
 
                 Divider()
 
@@ -396,21 +434,21 @@ struct ArtemisApp: App {
                 .keyboardShortcut("p", modifiers: [.command, .shift])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
-                Button(
-                    (tabManager.unlockedContentTab?.isInspectorVisible ?? false)
-                        ? "Close Web Inspector" : "Show Web Inspector"
-                ) {
-                    tabManager.unlockedContentTab?.toggleInspector()
+                ForEach(plugins.commands) { plugin in
+                    let page = tabManager.unlockedContentTab
+                    ForEach(Array(plugin.command.keys.enumerated()), id: \.offset) { index, key in
+                        // only the first key's item shows a title of its own
+                        Button(plugin.command.title(page?.madeWebView) + (index == 0 ? "" : " ")) {
+                            if let page { plugin.command.run(page.webView) }
+                        }
+                        .keyboardShortcut(KeyEquivalent(key.key), modifiers: EventModifiers(key.modifiers))
+                        .disabled(page?.url == nil)
+                    }
                 }
-                .keyboardShortcut("i", modifiers: [.command, .option])
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                // F12: AppKit sends function keys from U+F704 in the private use area
-                Button("Web Inspector ") {
-                    tabManager.unlockedContentTab?.toggleInspector()
+                if !addons.installed.contains(.devTools) {
+                    Button("Show Web Inspector") { tabManager.card = .addon(.devTools) }
+                        .keyboardShortcut("i", modifiers: [.command, .option])
                 }
-                .keyboardShortcut(KeyEquivalent(Character(UnicodeScalar(0xF70F)!)), modifiers: [])
-                .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Divider()
 
@@ -546,17 +584,14 @@ struct ArtemisApp: App {
 
             // spaces
             CommandMenu("Spaces") {
-                let _ = Bench.markOnce("ArtemisApp: last menu")
+                #if ARTEMIS_LAB
+                    let _ = Bench.markOnce("ArtemisApp: last menu")
+                #endif
                 Button("New Space…") {
                     shown(browser).isSpaceCreatorVisible = true
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(tabManager.kind != .main)
-
-                Button("New Incognito Window") {
-                    IncognitoWindow.open(openWindow)
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Divider()
 
@@ -724,7 +759,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// opens a window if neither a browser nor a Scout window was made well after a restore
     /// would have landed: restoration keys off the scene's view type, which a new build can change
     func applicationDidFinishLaunching(_ notification: Notification) {
-        Bench.mark("didFinishLaunching")
+        #if ARTEMIS_LAB
+            Bench.mark("didFinishLaunching")
+        #endif
         ScoutWindow.watchActivation()
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if Self.tiles(event) { return nil }
@@ -767,7 +804,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         iconAppearance = NSApp.observe(\.effectiveAppearance) { _, _ in
             Task { @MainActor in AppIconChoice.apply() }
         }
-        Bench.mark("didFinishLaunching end")
+        #if ARTEMIS_LAB
+            Bench.mark("didFinishLaunching end")
+        #endif
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if !BrowserWindows.shared.hasMainWindow, !ScoutWindow.isShowing { self.openBrowserWindow() }
         }
@@ -873,8 +912,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        // an app's launcher opens the app, other files get tabs, all in one window; a web link gets a Scout window
-        let files = urls.filter { $0.isFileURL && !WebApps.shared.open(launcher: $0) }
+        // an app's launcher opens the app, a Boost asks to import, other files get tabs, all in one window;
+        // a web link gets a Scout window
+        let boosts = urls.filter(BoostFile.claims)
+        let files = urls.filter { $0.isFileURL && !boosts.contains($0) && !WebApps.shared.open(launcher: $0) }
         if !files.isEmpty {
             Task {
                 await openInBrowser(files)
@@ -883,6 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         for url in urls where url.scheme == "http" || url.scheme == "https" { openScoutWindow(url) }
         if files.isEmpty { Lobby.settle() }
+        if !boosts.isEmpty { Task { for url in boosts { BoostFile.open(url) } } }
     }
 
     /// a tab per url in the front browser window, else in one opened for them, else in

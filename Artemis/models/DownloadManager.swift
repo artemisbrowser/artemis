@@ -170,7 +170,7 @@ extension DownloadItem: WKDownloadDelegate {
         let name = shown.isEmpty ? "Download" : shown
         // a test run's downloads never land in a folder the user picked
         let folder = AppStorageLocation.isTestRun ? DownloadManager.defaultFolder : DownloadManager.folder
-        guard DownloadManager.asksEachTime, !SelfTest.isRequested else {
+        guard DownloadManager.asksEachTime, !AppStorageLocation.isTestRun else {
             return chosen(uniqueURL(for: folder.appendingPathComponent(name)), false)
         }
         let panel = NSSavePanel()

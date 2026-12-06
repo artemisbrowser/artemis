@@ -10,101 +10,109 @@ struct IntelligenceSettings: View {
     @State private var readiness = Intelligence.readiness
     @State private var engines = IntelligenceEngine.all
     @State private var isAdding = false
+    @State private var addons = Addons.shared
     @AppStorage(AgentTask.enabledKey) private var agentIsOn = false
     @AppStorage(AgentTask.fillsSavedKey) private var agentFillsSaved = false
     private var isReady: Bool { readiness == .ready }
 
     var body: some View {
-        Form {
-            Section {
-                LabeledContent("Apple on-device model", value: isReady ? "Ready" : "Unavailable")
-                    .settingsAnchor(.onDeviceModel)
-                if !isReady {
-                    Label(readiness.explanation, systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Button("Open Apple Intelligence Settings") {
-                        if let url = URL(
-                            string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")
-                        {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
-                ForEach(engines) { engine in
-                    LabeledContent {
-                        Button("Remove", role: .destructive) { remove(engine) }
-                    } label: {
-                        Text(engine.name)
-                        Text("\(engine.model) · \(engine.isOnThisMac ? "this Mac" : engine.host)")
-                    }
-                }
-                Button("Add Engine…") { isAdding = true }
-                    .settingsAnchor(.addEngine)
-            } header: {
-                InfoLabel(
-                    "Engines",
+        SettingsPage {
+            SettingsHero(
+                symbol: SettingsPane.intelligence.symbol, title: "Intelligence",
+                sentence: "Help that reads the page you're on, on engines you choose.")
+            if addons.installed.contains(.intelligence) {
+                SettingsCard(
+                    title: "Engines",
                     info: "Apple's model is built into macOS and never leaves this Mac. Add a local server or your own API key to read longer pages."
-                )
-            }
-
-            Section("Features") {
-                FeatureRow(
-                    Intelligence.tidyTitlesKey, "Tidy tab names",
-                    info: "Gives pinned tabs and favourites short names. Tabs you named yourself are never changed.",
-                    sends: "page titles and descriptions", anchor: .tidyTabNames, engines: engines, isAppleReady: isReady
                 ) {
-                    // names you typed yourself are untouched
-                    TabNameStore.shared.clearAllGenerated()
-                    Task { await Intelligence.shared.reset() }
-                }
-                FeatureRow(
-                    Intelligence.askPageKey, "Ask about this page (⌘F)",
-                    info: "Adds a question mode to Find that answers only from the current page.",
-                    sends: "the page's text and your question", anchor: .askAboutPage, engines: engines,
-                    isAppleReady: isReady)
-                FeatureRow(
-                    Intelligence.iconIdeasKey, "Icon ideas",
-                    info: "Suggests icons for a space from its name, and for what you type in the icon picker.",
-                    sends: "what you type", anchor: .iconIdeas, engines: engines, isAppleReady: isReady)
-                FeatureRow(
-                    Intelligence.settingsSearchKey, "Ask in Settings search",
-                    info: "Finds a setting from a question when no name matches.",
-                    sends: "what you type", anchor: .askSettings, engines: engines, isAppleReady: isReady)
-                FeatureRow(
-                    Intelligence.routingRulesKey, "Link rules from a sentence",
-                    info: "Drafts a link rule from a sentence you write. Nothing is saved until you confirm it.",
-                    sends: "your sentence and space names", anchor: .rulesFromWords, engines: engines,
-                    isAppleReady: isReady)
-            }
-
-            Section("Built-in Agent") {
-                Toggle(isOn: Binding(get: { agentIsOn }, set: { AgentTask.isEnabled = $0 }).undoable("Built-in agent")) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        InfoLabel(
-                            "Built-in agent",
-                            info: "Works in your tabs when you ask, from File > Ask Agent. It runs on Claude Code on this Mac, "
-                                + "under your Claude account, and counts against that plan.")
-                        if agentIsOn {
-                            Text("Claude Code")
+                    SettingsPlainRow(title: "Apple on-device model") {
+                        Text(isReady ? "Ready" : "Unavailable").foregroundStyle(.secondary)
+                    }
+                    .settingsAnchor(.onDeviceModel)
+                    if !isReady {
+                        HStack {
+                            Label(readiness.explanation, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.orange)
+                            Spacer(minLength: 12)
+                            Button("Open Apple Intelligence Settings") {
+                                if let url = URL(
+                                    string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")
+                                {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
                         }
                     }
+                    ForEach(engines) { engine in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(engine.name)
+                                Text("\(engine.model) · \(engine.isOnThisMac ? "this Mac" : engine.host)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 12)
+                            Button("Remove", role: .destructive) { remove(engine) }
+                                .controlSize(.small)
+                        }
+                    }
+                    Button("Add Engine…") { isAdding = true }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .settingsAnchor(.addEngine)
                 }
-                .settingsAnchor(.builtInAgent)
-                Toggle(isOn: $agentFillsSaved) {
-                    InfoLabel(
-                        "Let the agent fill saved passwords and cards",
-                        info: "Artemis fills them itself and asks for \(OwnerUnlock.method) every time. The agent never sees them.")
+
+                SettingsCard(title: "Features") {
+                    FeatureRow(
+                        Intelligence.tidyTitlesKey, "Tidy tab names",
+                        info: "Gives pinned tabs and favourites short names. Tabs you named yourself are never changed.",
+                        sends: "page titles and descriptions", anchor: .tidyTabNames, engines: engines, isAppleReady: isReady
+                    ) {
+                        // names you typed yourself are untouched
+                        TabNameStore.shared.clearAllGenerated()
+                        Task { await Intelligence.shared.reset() }
+                    }
+                    FeatureRow(
+                        Intelligence.askPageKey, "Ask about this page (⌘F)",
+                        info: "Adds a question mode to Find that answers only from the current page.",
+                        sends: "the page's text and your question", anchor: .askAboutPage, engines: engines,
+                        isAppleReady: isReady)
+                    FeatureRow(
+                        Intelligence.iconIdeasKey, "Icon ideas",
+                        info: "Suggests icons for a space from its name, and for what you type in the icon picker.",
+                        sends: "what you type", anchor: .iconIdeas, engines: engines, isAppleReady: isReady)
+                    FeatureRow(
+                        Intelligence.settingsSearchKey, "Ask in Settings search",
+                        info: "Finds a setting from a question when no name matches.",
+                        sends: "what you type", anchor: .askSettings, engines: engines, isAppleReady: isReady)
+                    FeatureRow(
+                        Intelligence.routingRulesKey, "Link rules from a sentence",
+                        info: "Drafts a link rule from a sentence you write. Nothing is saved until you confirm it.",
+                        sends: "your sentence and space names", anchor: .rulesFromWords, engines: engines,
+                        isAppleReady: isReady)
                 }
-                .disabled(!agentIsOn)
-                .settingsAnchor(.agentFillsSaved)
             }
 
-            AgentSections()
+            if addons.installed.contains(.agent) {
+                SettingsCard(title: "Built-in Agent") {
+                    TaggedSwitchRow(
+                        title: "Built-in agent",
+                        info: "Works in your tabs when you ask, from File > Ask Agent. It runs on Claude Code on this Mac, "
+                            + "under your Claude account, and counts against that plan.",
+                        tag: "Claude Code",
+                        isOn: Binding(get: { agentIsOn }, set: { AgentTask.isEnabled = $0 }).undoable("Built-in agent"))
+                    .settingsAnchor(.builtInAgent)
+                    SettingsToggle(
+                        title: "Let the agent fill saved passwords and cards",
+                        info: "Artemis fills them itself and asks for \(OwnerUnlock.method) every time. The agent never sees them.",
+                        isOn: $agentFillsSaved)
+                    .disabled(!agentIsOn)
+                    .settingsAnchor(.agentFillsSaved)
+                }
+
+                AgentSections()
+            }
         }
-        .formStyle(.grouped)
         .onAppear(perform: refreshReadiness)
         // coming back from System Settings, where Apple Intelligence is switched on
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -166,27 +174,47 @@ private struct FeatureRow: View {
     var body: some View {
         let engine = engines.first { $0.id.uuidString == engineID }
         let remote = engine.flatMap { $0.isOnThisMac ? nil : $0 }
-        Toggle(isOn: $isOn.undoable(title)) {
-            // the row hangs its switch off the label's text baseline, so the tag shares the title's
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                InfoLabel(title, info: remote.map { "\(info) Sends \(sends) to \($0.host)." } ?? info)
-                if isOn {
-                    Text(remote?.host ?? "On this Mac")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-        }
-        // turning it off never needs a model
-        .disabled(engine == nil && !isAppleReady && !isOn)
+        TaggedSwitchRow(
+            title: title, info: remote.map { "\(info) Sends \(sends) to \($0.host)." } ?? info,
+            tag: remote?.host ?? "On this Mac", isOn: $isOn.undoable(title),
+            // turning it off never needs a model
+            isDisabled: engine == nil && !isAppleReady && !isOn)
         .settingsAnchor(anchor)
         .onChange(of: isOn) { if !isOn { turnedOff() } }
         if !engines.isEmpty {
-            Picker("Runs on", selection: $engineID) {
-                Text("Apple on-device model").tag("")
-                ForEach(engines) { Text("\($0.name) · \($0.model)").tag($0.id.uuidString) }
-            }
+            let options: [(value: String, label: String)] =
+                [("", "Apple on-device model")] + engines.map { ($0.id.uuidString, "\($0.name) · \($0.model)") }
+            SettingsPopUp(title: "Runs on", selection: $engineID, options: options)
         }
+    }
+}
+
+/// a switch row whose tag appears beside the title while it is on; the tag is shorter than the title's line
+private struct TaggedSwitchRow: View {
+    let title: String
+    let info: String
+    let tag: String
+    @Binding var isOn: Bool
+    var isDisabled = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title).layoutPriority(1)
+            InfoButton(info)
+            if isOn {
+                Text(tag)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 12)
+            Toggle(title, isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(isDisabled)
+        }
+        .frame(minHeight: 17)
     }
 }
 

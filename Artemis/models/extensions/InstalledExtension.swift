@@ -43,6 +43,9 @@ final class InstalledExtension: Identifiable {
     var allowsIncognito = false {
         didSet { for context in contexts.values { context.hasAccessToPrivateData = allowsIncognito } }
     }
+    /// the one answer about its content scripts' sites, for an extension installed before the
+    /// install sheet listed them; nil until asked
+    var scriptSitesAllowed: Bool?
     /// another profile's first instance starts as a copy of the default profile's storage
     @ObservationIgnored var seedsFromDefault = false
     /// bumped when WebKit reports a change to one of its actions, which aren't observable
@@ -111,9 +114,26 @@ final class InstalledExtension: Identifiable {
         return Set(webExtension.requestedPermissions.map(\.rawValue) + declared).subtracting(added).sorted()
     }
 
+    /// the sites its content scripts run on, which Chrome grants with the install
+    var scriptMatchPatterns: Set<WKWebExtension.MatchPattern> {
+        let matches = ((webExtension.manifest["content_scripts"] as? [[String: Any]]) ?? [])
+            .flatMap { ($0["matches"] as? [String]) ?? [] }
+        return Set(matches.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
+    }
+
+    /// the sites the user agreed to. patterns the manifest declared are granted
+    /// silently; an older install's content script sites still get asked about once
+    var consentedMatchPatterns: Set<WKWebExtension.MatchPattern> {
+        webExtension.allRequestedMatchPatterns.subtracting(scriptMatchPatterns)
+            .union(webExtension.requestedPermissionMatchPatterns)
+            .union(scriptSitesAllowed == true ? scriptMatchPatterns : [])
+    }
+
     /// host match patterns the extension wants to read/modify
     var requestedHostLabels: [String] {
-        webExtension.allRequestedMatchPatterns.union(webExtension.requestedPermissionMatchPatterns).map(\.string).sorted()
+        Set(webExtension.allRequestedMatchPatterns
+            .union(webExtension.requestedPermissionMatchPatterns)
+            .union(scriptMatchPatterns).map(\.string)).sorted()
     }
 
     /// what it will be able to do, in plain words, for the install consent
@@ -190,4 +210,5 @@ struct ExtensionRecord: Codable {
     var isPinned: Bool
     var profiles: [UUID]?
     var allowsIncognito: Bool?
+    var scriptSitesAllowed: Bool?
 }

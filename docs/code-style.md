@@ -36,3 +36,10 @@ Don't edit these by hand:
 
 - `Emojis.swift` and `SFSymbols.swift` are generated.
 - `compat.js` is matched by exact text from `ExtensionCompat.swift`.
+
+## Cursor
+
+- A drag the app tracks itself calls `DragCursor.hold()` once it starts moving: the closed hand for anything carried, `hold(.resizeLeftRight)` or `.resizeUpDown` for an edge or seam. It lasts until the button comes up.
+- New kinds of drag that go through `SidebarDragState` or `RearrangeDragState` get this already.
+- Sliders, scrubbers, scrollers and window drags keep the arrow, as macOS does.
+- A strip that shows a resize cursor on hover sets it from its own tracking area (`.cursorUpdate`, `.mouseMoved`), not cursor rects: the hosting view and web views override those.

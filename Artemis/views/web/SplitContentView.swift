@@ -10,13 +10,15 @@ struct SplitContentView: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(RearrangeDragState.self) private var rearrange
     @AppStorage("dimInactivePanes") private var dimInactive = false
+    @AppStorage(SplitGap.matchesEdgeKey) private var gapMatchesEdge = true
+    @AppStorage(SplitGap.customKey) private var customGap = SplitGap.defaultCustom
+    @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
+    @AppStorage(SplitGap.innerCornersKey) private var innerCorners = true
     let group: SplitGroup
 
     /// each pane's window-space frame, for hit-testing clicks to focus
     @State private var paneFrames: [BrowserTab.ID: CGRect] = [:]
     @State private var focusMonitor: Any?
-    /// the pane whose link button was tapped and is now choosing a target pane
-    @State private var linkingSource: BrowserTab.ID?
 
     private var accent: Color { tabManager.currentSpace.appearance.accent }
     private var cardBase: Color { tabManager.currentSpace.appearance.cardBase }
@@ -27,20 +29,18 @@ struct SplitContentView: View {
         GeometryReader { geo in
             let container = CGRect(origin: .zero, size: geo.size)
             let root = rearrange.previewRoot(for: group) ?? group.layoutRoot
-            let frames = root.paneFrames(in: container, gap: splitPaneGap)
-            let dividers = root.dividers(in: container, gap: splitPaneGap)
+            let gap = gapMatchesEdge ? edgeInset : customGap
+            let frames = root.paneFrames(in: container, gap: gap)
+            let dividers = root.dividers(in: container, gap: gap)
 
             ZStack(alignment: .topLeading) {
                 ForEach(frames.filter { $0.tab != RearrangeDragState.placeholderTab }) { pane in
                     if let t = tabManager.currentSpace.tabs.first(where: { $0.id == pane.tab }) {
                         SplitPane(
-                            tab: t, group: group, isFocused: t.id == tabManager.selectedTabID,
+                            tab: t, group: group, isFocused: t.id == tabManager.selectedTabID, origin: pane.rect.origin,
+                            corners: corners(of: pane.rect, in: container),
                             dimInactive: dimInactive, accent: accent, cardBase: cardBase,
-                            linkingSource: linkingSource,
-                            onFrameChange: { paneFrames[t.id] = $0 },
-                            onLinkButton: { linkButtonTapped(t.id) },
-                            onChooseTarget: { chooseLinkTarget(t.id) },
-                            onCancelLink: { linkingSource = nil }
+                            onFrameChange: { paneFrames[t.id] = $0 }
                         )
                         .frame(width: pane.rect.width, height: pane.rect.height)
                         .position(x: pane.rect.midX, y: pane.rect.midY)
@@ -54,8 +54,11 @@ struct SplitContentView: View {
                 }
 
                 ForEach(dividers) { d in
-                    SplitDividerView(info: d, group: group)
-                        .frame(width: d.rect.width, height: d.rect.height)
+                    let columns = d.axis == .columns
+                    SplitDividerView(info: d, group: group, showsGrip: gap >= SplitGap.gripMinimum)
+                        .frame(
+                            width: columns ? max(d.rect.width, SplitGap.grabMinimum) : d.rect.width,
+                            height: columns ? d.rect.height : max(d.rect.height, SplitGap.grabMinimum))
                         .position(x: d.rect.midX, y: d.rect.midY)
                 }
             }
@@ -72,25 +75,14 @@ struct SplitContentView: View {
         return tabManager.currentSpace.tabs.first { $0.id == id }
     }
 
-    // MARK: - Link target picker
-
-    /// the link chip on a pane was tapped: unlink if it's already the linked
-    /// source, cancel if it's mid-pick, otherwise start choosing a target
-    private func linkButtonTapped(_ id: BrowserTab.ID) {
-        if group.isLinked, group.linkSourceID == id {
-            tabManager.clearSplitLink(group)
-            linkingSource = nil
-        } else if linkingSource == id {
-            linkingSource = nil
-        } else {
-            linkingSource = id
-        }
-    }
-
-    /// a candidate pane was chosen as the link target
-    private func chooseLinkTarget(_ id: BrowserTab.ID) {
-        if let src = linkingSource { tabManager.setSplitLink(group, source: src, target: id) }
-        linkingSource = nil
+    /// the card's rounding; with inner corners off, only corners on the split's outline take it
+    private func corners(of rect: CGRect, in container: CGRect) -> RectangleCornerRadii {
+        let radius = WindowChrome.visibleRadius(inset: edgeInset)
+        let left = innerCorners || rect.minX <= container.minX + 1, right = innerCorners || rect.maxX >= container.maxX - 1
+        let top = innerCorners || rect.minY <= container.minY + 1, bottom = innerCorners || rect.maxY >= container.maxY - 1
+        func r(_ a: Bool, _ b: Bool) -> CGFloat { a && b ? radius : 0 }
+        return RectangleCornerRadii(
+            topLeading: r(top, left), bottomLeading: r(bottom, left), bottomTrailing: r(bottom, right), topTrailing: r(top, right))
     }
 
     // MARK: - Click-to-focus
@@ -124,8 +116,76 @@ struct SplitContentView: View {
     }
 }
 
-/// the gap between panes, which is also a divider's hit area
-let splitPaneGap: CGFloat = 10
+/// the gap between panes: the window's edge thickness, or a separation of its own
+enum SplitGap {
+    static let matchesEdgeKey = "splitGapMatchesEdge"
+    static let customKey = "splitPaneGap"
+    static let innerCornersKey = "splitInnerCorners"
+    static let defaultCustom = 10.0
+    static let range: ClosedRange<Double> = 0...16
+    /// a divider's hit area spreads over the panes' edges to at least this
+    static let grabMinimum: CGFloat = 10
+    /// narrower gaps hide the divider's capsule, which would sit on the pages
+    static let gripMinimum: CGFloat = 6
+}
+
+/// the gap between panes now, for code outside a `View`
+var splitPaneGap: CGFloat {
+    let defaults = UserDefaults.standard
+    return defaults.object(forKey: SplitGap.matchesEdgeKey) as? Bool ?? true
+        ? WindowChrome.edgeInset : defaults.object(forKey: SplitGap.customKey) as? Double ?? SplitGap.defaultCustom
+}
+
+/// a pane's top band: a quick drag moves the window, a still hold picks the pane up to re-tile the split.
+/// the pickup only starts the drag; MainView's monitor tracks and commits it
+struct PaneGrip: NSViewRepresentable {
+    static let holdKey = "splitPaneHold"
+    /// milliseconds
+    static let defaultHold = 400.0
+    static let holdRange: ClosedRange<Double> = 150...1000
+
+    /// the press point in the band, top-left origin
+    let onPickUp: (CGPoint) -> Void
+
+    func makeNSView(context: Context) -> GripView { GripView() }
+    func updateNSView(_ view: GripView, context: Context) { view.onPickUp = onPickUp }
+
+    final class GripView: NSView {
+        var onPickUp: ((CGPoint) -> Void)?
+        /// a released press is replayed to the page below, past this view
+        private var passing = false
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { passing ? nil : super.hitTest(point) }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window else { return }
+            let hold = UserDefaults.standard.object(forKey: PaneGrip.holdKey) as? Double ?? PaneGrip.defaultHold
+            let deadline = Date(timeIntervalSinceNow: hold / 1000)
+            let from = event.locationInWindow
+            while let next = window.nextEvent(
+                matching: [.leftMouseDragged, .leftMouseUp], until: deadline, inMode: .eventTracking, dequeue: true)
+            {
+                if next.type == .leftMouseUp {
+                    passing = true
+                    window.sendEvent(event)
+                    window.sendEvent(next)
+                    passing = false
+                    return
+                }
+                let to = next.locationInWindow
+                if max(abs(to.x - from.x), abs(to.y - from.y)) > PageDragBand.slop {
+                    WindowDragStrip.drag(window, with: next)
+                    return
+                }
+            }
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            onPickUp?(convert(from, from: nil))
+        }
+
+        override func mouseDragged(with event: NSEvent) {}
+    }
+}
 
 /// one resizable divider in a gap between panes; dragging adjusts the node and
 /// boundary it was computed for
@@ -133,6 +193,7 @@ private struct SplitDividerView: View {
     @Environment(TabManager.self) private var tabManager
     let info: SplitDividerInfo
     let group: SplitGroup
+    let showsGrip: Bool
 
     var body: some View {
         let isCols = info.axis == .columns
@@ -140,6 +201,7 @@ private struct SplitDividerView: View {
             Capsule()
                 .fill(tabManager.currentSpace.appearance.chromeInk.opacity(0.22))
                 .frame(width: isCols ? 3 : 28, height: isCols ? 28 : 3)
+                .opacity(showsGrip ? 1 : 0)
                 .accessibilityHidden(true)
             SplitDivider(
                 orientation: info.axis,
@@ -153,33 +215,28 @@ private struct SplitDividerView: View {
     }
 }
 
-/// one pane of a split: a tab's web view under a focus ring, with hover controls
-/// in its top-trailing corner
+/// one pane of a split: a tab's web view under a focus ring; linking and closing live in its page's context menu
 private struct SplitPane: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(RearrangeDragState.self) private var rearrange
     let tab: BrowserTab
     let group: SplitGroup
     let isFocused: Bool
+    /// the pane's top-left in `splitRearrangeSpace`
+    let origin: CGPoint
+    let corners: RectangleCornerRadii
     let dimInactive: Bool
     let accent: Color
     let cardBase: Color
-    /// the pane currently choosing a link target
-    let linkingSource: BrowserTab.ID?
     let onFrameChange: (CGRect) -> Void
-    let onLinkButton: () -> Void
-    let onChooseTarget: () -> Void
-    let onCancelLink: () -> Void
 
-    @State private var hovering = false
+    /// the accent ring shows briefly when focus arrives, then gives way to the hairline
+    @State private var flashing = false
 
-    private var ringWidth: CGFloat { isFocused ? 2 : 1 }
+    private var ringWidth: CGFloat { flashing ? 2 : 1 }
+    private var shape: UnevenRoundedRectangle { UnevenRoundedRectangle(cornerRadii: corners, style: .continuous) }
     private var isLinkSource: Bool { group.isLinked && group.linkSourceID == tab.id }
     private var isLinkTarget: Bool { group.isLinked && group.linkTargetID == tab.id }
-    /// this pane is the source of a pick underway
-    private var isPickingHere: Bool { linkingSource == tab.id }
-    /// a pick is underway and this pane is an eligible target
-    private var isCandidate: Bool { linkingSource != nil && linkingSource != tab.id }
 
     var body: some View {
         ZStack {
@@ -196,142 +253,51 @@ private struct SplitPane: View {
         .pageDialog(for: tab)
         .translateSelection(for: tab)
         .overlay(alignment: .top) {
-            PageLoadBar(tab: tab, accent: PageLoadBar.accent(for: tabManager.currentSpace.appearance))
+            PageLoadBar(
+                tab: tab, accent: PageLoadBar.accent(for: tabManager.currentSpace.appearance),
+                leadingCorner: corners.topLeading, trailingCorner: corners.topTrailing)
                 .padding(.top, ringWidth)
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(shape)
         .overlay {
             let spaceProfile = tabManager.currentSpace.profileID
             let isOverride = !tab.isPrivate && tab.profileID != nil && tab.profileID != spaceProfile
             let overrideColor = isOverride ? tabManager.core.profile(tab.profileID)?.displayColor : nil
-            let borderColor = overrideColor ?? (isFocused ? accent.opacity(0.9) : .white.opacity(0.08))
-            let width = (overrideColor != nil || isFocused) ? 2.0 : 1.0
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(borderColor, lineWidth: width)
+            shape
+                .strokeBorder(
+                    overrideColor ?? (flashing ? accent.opacity(0.9) : .white.opacity(0.08)),
+                    lineWidth: overrideColor != nil ? 2.0 : ringWidth)
                 .allowsHitTesting(false)
         }
+        .overlay(alignment: .top) {
+            PaneGrip { rearrange.begin(group, pane: tab.id, at: CGPoint(x: origin.x + $0.x, y: origin.y + $0.y)) }
+                .frame(height: PageDragBand.height)
+        }
         .overlay(alignment: .topLeading) { linkBadge }
-        .overlay(alignment: .topTrailing) { controls }
-        .overlay { linkPicker }
         .opacity(dimInactive && !isFocused ? 0.5 : 1)
         .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Split pane, \(tab.displayTitle)")
         .accessibilityActions {
-            Button(isLinkSource ? "Unlink This Pane" : "Open This Pane's Links in Another Pane", action: onLinkButton)
+            Button(group.isLinked ? "Unlink Panes" : "Open Links in the Next Pane") {
+                let ids = group.tabIDs
+                if group.isLinked {
+                    tabManager.clearSplitLink(group)
+                } else if let i = ids.firstIndex(of: tab.id) {
+                    tabManager.setSplitLink(group, source: tab.id, target: ids[(i + 1) % ids.count])
+                }
+            }
             Button("Close This Pane") { tabManager.removeFromSplit(tab) }
         }
         // for the click-to-focus monitor only; the drop hit-test uses the tree's frames
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { onFrameChange($0) }
-        .animation(Motion.fade, value: isFocused)
-        .animation(Motion.hover, value: hovering)
-        .animation(Motion.pop, value: linkingSource)
-    }
-
-    /// during a link pick, every other pane offers itself and the source offers a cancel
-    @ViewBuilder
-    private var linkPicker: some View {
-        if isCandidate {
-            Button(action: onChooseTarget) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(accent.opacity(0.2))
-                    Label("Link here", systemImage: "link")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 10)
-                        .background(accent, in: Capsule())
-                        .shadow(color: .black.opacity(0.3), radius: 6, y: 2)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .transition(.opacity)
-        } else if isPickingHere {
-            Button(action: onCancelLink) {
-                ZStack {
-                    Color.black.opacity(0.45)
-                    VStack(spacing: 6) {
-                        Image(systemName: "link.badge.plus").font(.system(size: 22, weight: .semibold))
-                        Text("Pick a pane to link to").font(.system(size: 13, weight: .semibold))
-                        Text("Click here to cancel").font(.caption)
-                            .foregroundStyle(.white.opacity(0.7))
-                    }
-                    .foregroundStyle(.white)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .transition(.opacity)
+        .task(id: isFocused) {
+            flashing = isFocused
+            guard isFocused else { return }
+            try? await Task.sleep(for: .milliseconds(900))
+            if !Task.isCancelled { flashing = false }
         }
-    }
-
-    /// the top-trailing hover region; hover is reliable here because the cursor is
-    /// over this SwiftUI overlay, not the web view
-    private var controls: some View {
-        HStack(spacing: 6) {
-            if hovering {
-                rearrangeHandle
-                paneButton(
-                    isLinkSource ? "link" : "link.badge.plus",
-                    tint: isLinkSource ? accent : nil,
-                    help: isLinkSource ? "Unlink this pane"
-                        : "Open this pane's links in another pane…"
-                ) {
-                    onLinkButton()
-                }
-                paneButton("xmark", help: "Close this pane") {
-                    tabManager.removeFromSplit(tab)
-                }
-            }
-        }
-        .padding(7)
-        .frame(width: 118, height: 38, alignment: .topTrailing)
-        // hovered below its top band, which stays the page's, so at rim 0 the window drags from there
-        .background(alignment: .bottom) {
-            Color.clear.frame(height: 38 - PageDragBand.height).contentShape(Rectangle())
-        }
-        .onHover { hovering = $0 }
-    }
-
-    /// picks the pane up to re-tile the split. it only starts the drag: MainView's
-    /// monitor tracks and commits it, since this handle unmounts once the pane leaves
-    private var rearrangeHandle: some View {
-        chip("arrow.up.and.down.and.arrow.left.and.right", tint: nil)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 3, coordinateSpace: .named(splitRearrangeSpace))
-                    .onChanged { value in
-                        if rearrange.draggedID == nil {
-                            rearrange.begin(group, pane: tab.id, at: value.location)
-                        } else {
-                            rearrange.cursor = value.location
-                        }
-                    })
-            .tooltip("Drag to rearrange the split")
-            .transition(Motion.grow(from: 0.85))
-    }
-
-    private func paneButton(
-        _ symbol: String, tint: Color? = nil, help: String, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            chip(symbol, tint: tint)
-        }
-        .buttonStyle(.plain)
-        .tooltip(help)
-        .transition(Motion.grow(from: 0.85))
-    }
-
-    /// the shared chip look for a pane control (a button or the drag handle)
-    private func chip(_ symbol: String, tint: Color?) -> some View {
-        Image(systemName: symbol)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(tint ?? .white.opacity(0.85))
-            .frame(width: 24, height: 24)
-            .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 0.5))
+        .animation(Motion.fade, value: flashing)
     }
 
     @ViewBuilder
@@ -504,8 +470,26 @@ struct SplitDivider: NSViewRepresentable {
         var onCommit: (() -> Void)?
         private var last: CGFloat = 0
 
-        override func resetCursorRects() {
-            addCursorRect(bounds, cursor: orientation == .columns ? .resizeLeftRight : .resizeUpDown)
+        private var monitor: Any?
+        private var claimed = false
+
+        /// the pages under a zero gap set their cursor after any view's, so moves over the divider never reach them
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            monitor.map(NSEvent.removeMonitor)
+            monitor = window.map { window in
+                NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                    guard let self, event.window === window else { return event }
+                    let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
+                    defer { claimed = inside }
+                    guard inside else {
+                        if claimed { NSCursor.arrow.set() }
+                        return event
+                    }
+                    (orientation == .columns ? NSCursor.resizeLeftRight : .resizeUpDown).set()
+                    return nil
+                }
+            }
         }
 
         private func axisValue(_ event: NSEvent) -> CGFloat {
@@ -513,6 +497,7 @@ struct SplitDivider: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
+            DragCursor.hold(orientation == .columns ? .resizeLeftRight : .resizeUpDown)
             last = axisValue(event)
         }
 

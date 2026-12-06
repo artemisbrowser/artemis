@@ -40,7 +40,7 @@ enum WhatsNew {
         arrived?.accent = accent(for: build)
         let fresh = pick(written: notes[version], arrived: arrived, isNewVersion: seenVersion != version, isNightly: isNightly)
         let isDue =
-            !SelfTest.isRequested && !AppStorageLocation.isExtensionLab
+            !AppStorageLocation.isTestRun
             && due(
                 seenBuild: seenBuild, isFresh: Onboarding.isDue,
                 isOn: defaults.object(forKey: enabledKey) as? Bool ?? true, hasNote: fresh != nil)

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+#if ARTEMIS_LAB
 import AppKit
+import os
 import QuartzCore
 import SwiftUI
 import WebKit
@@ -86,6 +88,8 @@ enum Bench {
         private(set) var frames = 0
         /// intervals longer than ~1.5 refresh periods: a dropped frame
         private(set) var longFrames = 0
+        private(set) var intervals: [CFTimeInterval] = []
+        var onTick: ((CFTimeInterval) -> Void)?
         private var budget: CFTimeInterval = 1.0 / 60.0 * 1.5
 
         func start(in view: NSView) {
@@ -102,6 +106,7 @@ enum Bench {
         func reset() {
             frames = 0
             longFrames = 0
+            intervals = []
             last = 0
         }
 
@@ -111,6 +116,7 @@ enum Bench {
                 let delta = now - last
                 if link.duration > 0 { budget = link.duration * 1.5 }
                 if delta > budget { longFrames += 1 }
+                intervals.append(delta)
             }
             last = now
             if stamps != nil {
@@ -118,6 +124,7 @@ enum Bench {
                 shown.append((Bench.stripShown?() ?? .nan, Bench.backdropShown?() ?? .nan))
             }
             frames += 1
+            onTick?(now)
         }
     }
 
@@ -655,8 +662,10 @@ enum Bench {
             manager.deleteSpace(stale)
         }
         let home = manager.currentSpace
-        let bench = manager.createSpace(name: "Bench", icon: "gauge", appearance: SpacePreset.all[1].appearance,
-            profileID: Profile.defaultID)
+        // ARTEMIS_BENCH_FILL=glass benches a glass space, whose peeked panel floats a lens
+        var look = SpacePreset.all[1].appearance
+        if ProcessInfo.processInfo.environment["ARTEMIS_BENCH_FILL"] == "glass" { look.fill = .glass }
+        let bench = manager.createSpace(name: "Bench", icon: "gauge", appearance: look, profileID: Profile.defaultID)
         manager.selectSpace(bench)
         try? await Task.sleep(for: .milliseconds(500))
 
@@ -682,6 +691,7 @@ enum Bench {
             let split = loop == "split" ? manager.createSplit(Array(tabs.prefix(2))) : nil
             try? await Task.sleep(for: .seconds(1))
             var newTabs: [BrowserTab] = []
+            var widenRuns: [String: [WidenRun]] = [:]
             var stepDirection = 1
             // the selected space's index; turns `stepDirection` around at either end
             @discardableResult func bounce() -> Int {
@@ -856,6 +866,36 @@ enum Bench {
                         manager.isSidebarCollapsed = !i.isMultiple(of: 2)
                     case "agent":
                         manager.isAgentPanelVisible = !i.isMultiple(of: 2)
+                    // one Library open and close, timed apart, alternately pinned and over a peeked sidebar
+                    case "libwiden":
+                        let collapsed = !(i / 4).isMultiple(of: 2)
+                        if manager.isSidebarCollapsed != collapsed {
+                            manager.isSidebarCollapsed = collapsed
+                            try? await Task.sleep(for: .seconds(1))
+                        }
+                        if collapsed {
+                            manager.sidebarPeekRequest += 1
+                            try? await Task.sleep(for: .milliseconds(600))
+                        }
+                        for open in [true, false] {
+                            let probe = FrameCounter(), busy = BusyMeter()
+                            let strip = SelfTest.mainWindow()?.contentView.flatMap(sidebarHost).flatMap(panelStrip)
+                            var trace: [(t: CFTimeInterval, edge: CGFloat)] = []
+                            probe.onTick = { t in trace.append((t, strip.map { $0.convert($0.bounds, to: nil).maxX } ?? -1)) }
+                            if let view = SelfTest.mainWindow()?.contentView { probe.start(in: view) }
+                            busy.start()
+                            let t0 = CACurrentMediaTime()
+                            libwidenSignposter.emitEvent("libwiden", "\(open ? "open" : "close")")
+                            manager.isLibraryOpen = open
+                            try? await Task.sleep(for: .milliseconds(900))
+                            busy.stop()
+                            probe.stop()
+                            widenRuns["\(collapsed ? "peeked" : "pinned") \(open ? "open" : "close")", default: []]
+                                .append(WidenRun(
+                                    busy: busy.busy * 1000, longest: busy.longest * 1000, frames: probe.frames,
+                                    long: probe.longFrames, intervals: probe.intervals, t0: t0, trace: trace))
+                            try? await Task.sleep(for: .milliseconds(200))
+                        }
                     case "library":
                         withAnimation(Motion.panel) { manager.isLibraryOpen = !manager.isLibraryOpen }
                     // the Library held open, flipping between its three lists
@@ -899,6 +939,23 @@ enum Bench {
             lines.append(String(
                 format: "main busy per step ms: %.2f  longest stall ms: %.1f  steps %d",
                 meter.busy * 1000 / Double(max(steps, 1)), meter.longest * 1000, steps))
+            let refresh = Double(SelfTest.mainWindow()?.screen?.maximumFramesPerSecond ?? 120)
+            for (name, runs) in widenRuns.sorted(by: { $0.key < $1.key }) {
+                func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+                let gaps = runs.flatMap { $0.intervals }.sorted()
+                lines.append(String(
+                    format: "libwiden %@: busy %.1f ms  awake max %.1f ms  missed %.0f  long %.0f  frame p95 %.1f ms  "
+                        + "first move %.0f ms  step max %.1f pt (worst %.1f)  back max %.1f pt  n %d",
+                    name as NSString, median(runs.map { $0.busy }), median(runs.map { $0.longest }),
+                    median(runs.map { max(0, 0.9 * refresh - Double($0.frames)) }), median(runs.map { Double($0.long) }),
+                    (gaps.isEmpty ? 0 : gaps[gaps.count * 95 / 100]) * 1000, median(runs.map { $0.firstMove }),
+                    median(runs.map { $0.maxStep }), runs.map { $0.maxStep }.max() ?? 0,
+                    runs.map { $0.maxBack }.max() ?? 0, runs.count))
+                if let worst = runs.max(by: { $0.maxStep < $1.maxStep }) {
+                    lines.append("  worst trace (ms, pt): " + worst.trace.prefix(60).map {
+                        String(format: "%.0f:%.0f", ($0.t - worst.t0) * 1000, $0.edge) }.joined(separator: " "))
+                }
+            }
             if barPhrases > 0 {
                 lines.append("bar phrases mangled: \(barMangled) of \(barPhrases) at \(keyGap) ms a key")
             }
@@ -1012,6 +1069,31 @@ enum Bench {
         NSApp.terminate(nil)
     }
 
+    /// one Library slide as the display link saw it: the panel's trailing edge at each frame
+    private struct WidenRun {
+        let busy: Double, longest: Double, frames: Int, long: Int, intervals: [CFTimeInterval]
+        let t0: CFTimeInterval, trace: [(t: CFTimeInterval, edge: CGFloat)]
+        private var steps: [CGFloat] { zip(trace.dropFirst(), trace).map { $0.edge - $1.edge } }
+        private var direction: CGFloat { (trace.last?.edge ?? 0) >= (trace.first?.edge ?? 0) ? 1 : -1 }
+        var maxStep: Double { Double(steps.map { abs($0) }.max() ?? 0) }
+        var maxBack: Double { Double(steps.map { -$0 * direction }.max() ?? 0) }
+        var firstMove: Double {
+            guard let start = trace.first?.edge, let moved = trace.first(where: { abs($0.edge - start) > 0.5 })
+            else { return -1 }
+            return (moved.t - t0) * 1000
+        }
+    }
+
+    private static func sidebarHost(in view: NSView) -> NSView? {
+        view is PassthroughHostingView<AnyView> ? view : view.subviews.lazy.compactMap { sidebarHost(in: $0) }.first
+    }
+
+    /// the sidebar's top-row drag strip, which spans the rig
+    private static func panelStrip(in host: NSView) -> NSView? {
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        return views(host).filter { "\(type(of: $0))".contains("DragView") }.max { $0.bounds.width < $1.bounds.width }
+    }
+
     private static func report() {
         if results.allSatisfy({ $0.frames == 0 }) {
             lines.append("WARNING: 0 frames delivered all run — the frame columns are NOT valid")
@@ -1051,3 +1133,6 @@ enum Bench {
         flush()
     }
 }
+
+private let libwidenSignposter = OSSignposter(subsystem: "app.artemis.bench", category: .pointsOfInterest)
+#endif

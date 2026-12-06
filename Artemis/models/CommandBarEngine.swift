@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
+import ArtemisKit
 import SwiftUI
 
 /// a runnable command surfaced in the bar, as opposed to somewhere to go
@@ -608,7 +609,7 @@ struct CommandBarEngine {
                 run: { IncognitoWindow.open() }),
             CommandAction(
                 id: "toggle-sidebar", title: "Toggle Sidebar", symbol: "sidebar.left",
-                keywords: ["hide", "collapse", "show"], run: { manager.isSidebarCollapsed.toggle() }),
+                keywords: ["hide", "collapse", "show"], run: { manager.toggleSidebar() }),
             CommandAction(
                 id: "library", title: "Library", symbol: "books.vertical",
                 keywords: ["archive", "downloads", "history"],
@@ -649,11 +650,37 @@ struct CommandBarEngine {
                 id: "passwords", title: "Passwords", symbol: "key",
                 keywords: ["logins", "passkeys", "keychain", "credentials", "accounts"],
                 run: { ProfilesNavigator.show(.passwords, for: manager.currentProfile.id) }),
-            CommandAction(
+        ]
+        if BoostInjection.isAvailable {
+            out.append(CommandAction(
+                id: "boosts", title: "Manage Boosts", symbol: "wand.and.stars",
+                keywords: ["boost", "styles", "css", "scripts", "import", "export"],
+                run: { SettingsSpotlight.shared.reveal(.boosts) }))
+        }
+        if BoostInjection.isAvailable, manager.kind != .scout, !SpaceLock.shared.isLocked(manager.currentSpace),
+            let site = BoostStore.site(of: manager.selectedTab?.url)
+        {
+            out.append(CommandAction(
+                id: "boost-site", title: "Boost This Site", symbol: "wand.and.stars",
+                keywords: ["style", "css", "theme", "font", "colour", "color", "dark", "customise", "customize"],
+                run: { manager.isBoostPanelVisible = true }))
+            out.append(CommandAction(
+                id: "boost-zap", title: "Hide Elements on This Page", symbol: "eye.slash",
+                keywords: ["zap", "remove", "block element", "boost"], run: { manager.zap() }))
+            if let boost = BoostStore.shared.covering(site) {
+                out.append(CommandAction(
+                    id: "boost-toggle", title: "Turn \(boost.isEnabled ? "Off" : "On") Boost for This Site",
+                    symbol: "power", keywords: ["disable", "enable", "style"],
+                    run: { BoostStore.shared.edit(boost) { $0.isEnabled.toggle() } }))
+            }
+        }
+        // with tabs on top the toolbar is the bar itself
+        if !manager.tabsOnTop {
+            out.append(CommandAction(
                 id: "toolbar", title: BrowserToolbar.isShown ? "Hide Toolbar" : "Show Toolbar",
                 symbol: "menubar.rectangle", keywords: ["address bar", "url", "top bar"],
-                run: { UserDefaults.standard.set(!BrowserToolbar.isShown, forKey: BrowserToolbar.shownKey) }),
-        ]
+                run: { UserDefaults.standard.set(!BrowserToolbar.isShown, forKey: BrowserToolbar.shownKey) }))
+        }
         // an incognito window has no spaces to add to and no way back out of the Library
         if manager.kind != .main {
             out.removeAll {
@@ -823,13 +850,19 @@ struct CommandBarEngine {
             CommandAction(
                 id: "keep-loaded", title: tab.keepsLoaded ? "Stop Keeping Tab Loaded" : "Keep Tab Loaded",
                 symbol: "lock", keywords: ["sleep", "hibernate", "memory"],
-                run: { tab.keepsLoaded.toggle(); manager.scheduleSave() }))
-        out.append(
-            CommandAction(
-                id: "inspector",
-                title: tab.isInspectorVisible ? "Close Web Inspector" : "Show Web Inspector",
-                symbol: "curlybraces", keywords: ["devtools", "developer", "debug", "console"],
-                run: { tab.toggleInspector() }))
+                run: { manager.toggleKeepsLoaded(tab) }))
+        for plugin in AddonPlugins.shared.commands {
+            out.append(
+                CommandAction(
+                    id: plugin.id, title: plugin.command.title(tab.madeWebView), symbol: plugin.command.symbol,
+                    keywords: plugin.command.keywords, run: { plugin.command.run(tab.webView) }))
+        }
+        if !Addons.shared.installed.contains(.devTools) {
+            out.append(
+                CommandAction(
+                    id: "add-devtools", title: "Add Developer Tools", symbol: "curlybraces",
+                    keywords: ["web inspector", "devtools", "debug", "console"], run: { manager.card = .addon(.devTools) }))
+        }
         out.append(
             CommandAction(
                 id: "close", title: "Close Tab", symbol: "xmark",

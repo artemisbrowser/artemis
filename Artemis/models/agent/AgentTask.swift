@@ -102,7 +102,7 @@ final class AgentTask: Identifiable {
     static let enabledKey = "agentEnabled"
     /// off until the user turns it on; no task exists while it is off, and turning it off ends them all
     static var isEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        get { UserDefaults.standard.bool(forKey: enabledKey) && Addons.shared.installed.contains(.agent) }
         set {
             UserDefaults.standard.set(newValue, forKey: enabledKey)
             if !newValue { for manager in BrowserWindows.shared.mainManagers { manager.endAgent() } }
@@ -584,7 +584,7 @@ final class AgentTask: Identifiable {
     static let unasked = ["take_snapshot", "screenshot", "list_tabs", "list_spaces", "scroll", "hover", "wait_for", "show_tab", "close_tab"]
         .map { "mcp__artemis__\($0)" }.joined(separator: ",")
     /// the Claude Code release whose auto mode, permission asks and denial limit Artemis was checked against
-    static let checkedRelease = "2.1.332"
+    static let checkedRelease = "2.1.334"
 
     /// Auto runs under Claude Code's auto mode, whose classifier sees the user's messages and the
     /// calls; Manual and Bypass under its default mode, where Artemis answers each permission ask

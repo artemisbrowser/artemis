@@ -45,7 +45,6 @@ struct SidebarResizeHandle: NSViewRepresentable {
         fileprivate var onDraggingChanged: ((Bool) -> Void)?
         fileprivate var scrollerThumb: () -> CGRect = { .zero }
         fileprivate weak var scroll: SidebarScroll?
-        private var watching = false
         /// window x and sidebar width at mouse-down: the drag moves the edge by the
         /// pointer's travel, wherever in the strip it was grabbed
         private var start: (x: CGFloat, width: Double)?
@@ -59,46 +58,33 @@ struct SidebarResizeHandle: NSViewRepresentable {
                 .intersection(bounds)
         }
 
-        /// `bounds` less `hole`: what lies below it, above it and to either side
-        static func around(_ hole: CGRect, in bounds: CGRect) -> [CGRect] {
-            guard !hole.isEmpty else { return [bounds] }
-            return [
-                CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: hole.minY - bounds.minY),
-                CGRect(x: bounds.minX, y: hole.maxY, width: bounds.width, height: bounds.maxY - hole.maxY),
-                CGRect(x: bounds.minX, y: hole.minY, width: hole.minX - bounds.minX, height: hole.height),
-                CGRect(x: hole.maxX, y: hole.minY, width: bounds.maxX - hole.maxX, height: hole.height),
-            ].filter { !$0.isEmpty }
+        /// the hosting view overrides cursor rects, so the strip claims the pointer through its own tracking area
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            for area in trackingAreas { removeTrackingArea(area) }
+            addTrackingArea(
+                NSTrackingArea(rect: .zero, options: [.cursorUpdate, .mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self))
         }
 
-        override func resetCursorRects() {
-            for rect in Self.around(hole, in: bounds) { addCursorRect(rect, cursor: .resizeLeftRight) }
+        override func cursorUpdate(with event: NSEvent) { pointer() }
+        override func mouseMoved(with event: NSEvent) { pointer() }
+
+        private func pointer() {
+            DragCursor.claim(.resizeLeftRight) { [weak self] in
+                guard let self, let window else { return false }
+                let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                return bounds.contains(point) && !hole.contains(point)
+            }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             hole.contains(convert(point, from: superview)) ? nil : super.hitTest(point)
         }
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if !watching { watchThumb() }
-        }
-
-        /// the cursor rects are cut round the thumb, so they are laid again each time it moves
-        private func watchThumb() {
-            watching = window != nil
-            guard watching else { return }
-            withObservationTracking { _ = scrollerThumb() } onChange: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.window?.invalidateCursorRects(for: self)
-                    self.watchThumb()
-                }
-            }
-        }
-
         override func scrollWheel(with event: NSEvent) { scroll?.wheel(event) }
 
         override func mouseDown(with event: NSEvent) {
+            DragCursor.hold(.resizeLeftRight)
             start = width.map { (event.locationInWindow.x, $0.wrappedValue) }
             onDraggingChanged?(true)
         }

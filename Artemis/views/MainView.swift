@@ -27,7 +27,10 @@ struct MainView: View {
     private var isSidebarCollapsed: Bool { tabManager.isSidebarCollapsed }
     /// the rim between the window edge and the web card; 0 makes the page the whole window
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
-    @AppStorage(BrowserToolbar.shownKey) private var showsToolbar = false
+    @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
+    @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
+    private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
+    private var showsToolbar: Bool { tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     /// ms the cursor dwells on the edge before the sidebar peeks
     @AppStorage("sidebarRevealDelay") private var sidebarRevealDelay = 100.0
@@ -46,6 +49,9 @@ struct MainView: View {
     /// the Library's panel is mounted: from its open until its slide out comes to rest
     @State private var isLibraryPanelUp = false
     @State private var librarySlides = 0
+    /// the shell's mask draws the Library's page-side edge from its open or close until rest, with the
+    /// frame held at the Library's width; never set for a floating glass lens, which slides in SwiftUI
+    @State private var isLibraryEdgeInLayer = false
     /// a context menu takes the cursor's hover for as long as it is open
     @State private var isMenuOpen = false
     /// the overlay is springing in; its overshoot uncovering the edge strip is not "mouse left"
@@ -74,12 +80,19 @@ struct MainView: View {
 
     /// the sidebar as drawn: the Library has its own width, the same in every space
     private var shownSidebarWidth: CGFloat {
+        isLibraryWide || isLibraryEdgeInLayer ? LibrarySidebar.width(over: sidebarWidth) : sidebarWidth
+    }
+
+    /// where the masked edge heads
+    private var libraryEdgeWidth: CGFloat {
         isLibraryWide ? LibrarySidebar.width(over: sidebarWidth) : sidebarWidth
     }
 
     var body: some View {
-        let _ = Bench.tick("MainView")
-        let _ = Bench.markOnce("MainView: first body")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("MainView")
+            let _ = Bench.markOnce("MainView: first body")
+        #endif
         // the sidebar floats over the card; both are AppKit-placed hosts. the
         // traffic lights live inside the sidebar, so they move with its view
         BrowserShell(
@@ -89,8 +102,9 @@ struct MainView: View {
             placement: shellPlacement,
             cause: .init(
                 collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
-                panelOpen: tabManager.isAgentPanelVisible),
+                panelOpen: isPanelVisible),
             revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll)
+        .onChange(of: tabsOnTop) { _, onTop in tabManager.tabsOnTop = onTop }
         .onChange(of: drag.isDragging) { _, dragging in
             if dragging { startContentDragMonitor() } else { stopContentDragMonitor() }
         }
@@ -123,7 +137,7 @@ struct MainView: View {
         .animation(Motion.panel, value: tabManager.isLibraryOpen)
         // the panel's edge, gripped as the sidebar's is: the whole rim when it is wide enough, else astride the seam
         .overlay(alignment: .trailing) {
-            if tabManager.isAgentPanelVisible {
+            if isPanelVisible {
                 let inRim = isAgentPanelDocked && rim >= WindowChrome.minGrabWidth
                 SidebarResizeHandle(width: $storedAgentPanelWidth, range: Self.agentPanelWidthRange)
                     // a drag away from the window's edge widens the panel
@@ -207,6 +221,7 @@ struct MainView: View {
         }
         .onChange(of: tabManager.isLibraryOpen, initial: true) { _, open in
             if open { isLibraryPanelUp = true }
+            isLibraryEdgeInLayer = open != isLibraryWide && !(isSidebarCollapsed && glassShare(tabManager) > 0)
             DispatchQueue.main.async(execute: slideLibrary)
         }
         .onChange(of: tabManager.sidebarPeekRequest) {
@@ -286,8 +301,8 @@ struct MainView: View {
                 .animation(Motion.fade, value: tabManager.liveFolderDraft == nil)
         }
         .overlay {
-            giftOverlay
-                .animation(Motion.pop, value: tabManager.isGiftVisible)
+            cardOverlay
+                .animation(Motion.pop, value: tabManager.card)
         }
         .background {
             // pinning from the peek swaps in place
@@ -321,59 +336,61 @@ struct MainView: View {
             if Intelligence.isOn(Intelligence.tidyTitlesKey) {
                 Task { await Intelligence.shared.prewarmChores() }
             }
-            // dev hook: ARTEMIS_DIAG=ext dumps extension runtime state
-            if SelfTest.isExtensionsDiagRequested {
-                Task { await SelfTest.runExtensionsDiag(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=popup reads what an extension's popup renders
-            if SelfTest.isPopupDiagRequested {
-                Task { await SelfTest.runPopupDiag(manager: tabManager) }
-            }
-            if ExtensionLab.isSweep {
-                Task { await ExtensionLab.run(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=ai checks the on-device model inside the sandbox
-            if SelfTest.isIntelligenceDiagRequested {
-                Task { await SelfTest.runIntelligenceDiag(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=capture checks a real getUserMedia grant
-            if SelfTest.isCaptureDiagRequested {
-                Task { await SelfTest.runCaptureDiag(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=pw installs/inspects Bitwarden end to end
-            if SelfTest.isPasswordDiagRequested {
-                Task { await SelfTest.runPasswordManagerDiag(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=names benches tab renaming (speed + stability)
-            if SelfTest.isNameBenchRequested {
-                Task { await SelfTest.runNameBench() }
-            }
-            // dev hook: ARTEMIS_DIAG=corpus records what real sites offer a tab namer
-            if SelfTest.isCorpusDiagRequested {
-                Task { await SelfTest.runCorpusDiag(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=corpus-clean takes that corpus back out of history
-            if SelfTest.isCorpusCleanRequested {
-                Task { await SelfTest.runCorpusClean(manager: tabManager) }
-            }
-            // dev hook: ARTEMIS_DIAG=sweep replays that corpus against every prompt × context depth
-            if SelfTest.isSweepDiagRequested {
-                Task { await SelfTest.runSweepDiag() }
-            }
-            // dev hook: ARTEMIS_BENCH=launch times the cold start and quits
-            if Bench.isLaunchRequested {
-                await Bench.reportLaunch()
-            }
-            // dev hook: ARTEMIS_BENCH drives the perf script and quits
-            if Bench.isRequested {
-                try? await Task.sleep(for: .seconds(1))
-                await Bench.run(manager: tabManager)
-            }
-            // dev hook: ARTEMIS_SELFTEST runs the end-to-end suite and quits
-            if SelfTest.isRequested {
-                try? await Task.sleep(for: .seconds(1))
-                await SelfTest.run(manager: tabManager)
-            }
+            #if ARTEMIS_LAB
+                // dev hook: ARTEMIS_DIAG=ext dumps extension runtime state
+                if SelfTest.isExtensionsDiagRequested {
+                    Task { await SelfTest.runExtensionsDiag(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=popup reads what an extension's popup renders
+                if SelfTest.isPopupDiagRequested {
+                    Task { await SelfTest.runPopupDiag(manager: tabManager) }
+                }
+                if ExtensionLab.isSweep {
+                    Task { await ExtensionLab.run(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=ai checks the on-device model inside the sandbox
+                if SelfTest.isIntelligenceDiagRequested {
+                    Task { await SelfTest.runIntelligenceDiag(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=capture checks a real getUserMedia grant
+                if SelfTest.isCaptureDiagRequested {
+                    Task { await SelfTest.runCaptureDiag(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=pw installs/inspects Bitwarden end to end
+                if SelfTest.isPasswordDiagRequested {
+                    Task { await SelfTest.runPasswordManagerDiag(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=names benches tab renaming (speed + stability)
+                if SelfTest.isNameBenchRequested {
+                    Task { await SelfTest.runNameBench() }
+                }
+                // dev hook: ARTEMIS_DIAG=corpus records what real sites offer a tab namer
+                if SelfTest.isCorpusDiagRequested {
+                    Task { await SelfTest.runCorpusDiag(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=corpus-clean takes that corpus back out of history
+                if SelfTest.isCorpusCleanRequested {
+                    Task { await SelfTest.runCorpusClean(manager: tabManager) }
+                }
+                // dev hook: ARTEMIS_DIAG=sweep replays that corpus against every prompt × context depth
+                if SelfTest.isSweepDiagRequested {
+                    Task { await SelfTest.runSweepDiag() }
+                }
+                // dev hook: ARTEMIS_BENCH=launch times the cold start and quits
+                if Bench.isLaunchRequested {
+                    await Bench.reportLaunch()
+                }
+                // dev hook: ARTEMIS_BENCH drives the perf script and quits
+                if Bench.isRequested {
+                    try? await Task.sleep(for: .seconds(1))
+                    await Bench.run(manager: tabManager)
+                }
+                // dev hook: ARTEMIS_SELFTEST runs the end-to-end suite and quits
+                if SelfTest.isRequested {
+                    try? await Task.sleep(for: .seconds(1))
+                    await SelfTest.run(manager: tabManager)
+                }
+            #endif
             // dev hook: ARTEMIS_TEST_URL loads a page once the UI is up
             if let raw = ProcessInfo.processInfo.environment["ARTEMIS_TEST_URL"],
                 let url = URL(string: raw)
@@ -446,17 +463,23 @@ struct MainView: View {
         }
     }
 
-    /// Gift Artemis to a Friend; the scrim closes it
-    private var giftOverlay: some View {
+    /// the card over the window; the scrim closes it
+    private var cardOverlay: some View {
         ZStack {
-            if tabManager.isGiftVisible {
+            if let card = tabManager.card {
                 Color.black.opacity(0.25)
                     .contentShape(Rectangle())
-                    .onTapGesture { tabManager.isGiftVisible = false }
+                    .onTapGesture { tabManager.card = nil }
                     .transition(.opacity)
-                GiftCard(manager: tabManager)
-                    .offset(y: -20)
-                    .transition(Motion.grow(from: 0.9))
+                Group {
+                    switch card {
+                    case .gift: GiftCard(manager: tabManager)
+                    case .homeIcon: HomeIconCard(manager: tabManager)
+                    case .addon(let id): AddonOfferCard(manager: tabManager, id: id)
+                    }
+                }
+                .offset(y: -20)
+                .transition(Motion.grow(from: 0.9))
             }
         }
     }
@@ -473,15 +496,18 @@ struct MainView: View {
         }
     }
 
-    /// the panel unmounts only once the latest slide, a slide out, has run to rest
+    /// the panel unmounts once the latest slide has run to rest with the Library shut;
+    /// an open undone before this ran starts no slide, and is checked a slide's length on all the same
     private func slideLibrary() {
-        guard isLibraryWide != tabManager.isLibraryOpen else { return }
-        librarySlides += 1
+        if isLibraryWide != tabManager.isLibraryOpen {
+            librarySlides += 1
+            isLibraryWide = tabManager.isLibraryOpen
+        }
         let slide = librarySlides
-        isLibraryWide = tabManager.isLibraryOpen
-        guard !isLibraryWide else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + Motion.panelSpring.settlingDuration) {
-            if slide == librarySlides, !tabManager.isLibraryOpen { isLibraryPanelUp = false }
+            guard slide == librarySlides else { return }
+            isLibraryEdgeInLayer = false
+            if !tabManager.isLibraryOpen { isLibraryPanelUp = false }
         }
     }
 
@@ -562,7 +588,7 @@ struct MainView: View {
     /// BrowserShell slides its host
     private var sidebarRig: some View {
         HStack(spacing: 0) {
-            Sidebar(width: sidebarWidth)
+            Sidebar(width: sidebarWidth, edgeWidth: isLibraryEdgeInLayer ? libraryEdgeWidth : nil)
                 .frame(width: shownSidebarWidth)
                 .frame(maxHeight: .infinity)
                 // empty sidebar areas over the page must not click through to it
@@ -579,6 +605,7 @@ struct MainView: View {
                             pinned: !isSidebarCollapsed, windowWidth: windowSize.width)
                     }
                 }
+                .transaction(value: shownSidebarWidth) { if isLibraryEdgeInLayer { $0.animation = nil } }
 
             if tabManager.isLibraryOpen {
                 Color.clear.frame(width: rigGripWidth).contentShape(Rectangle())
@@ -643,15 +670,22 @@ struct MainView: View {
             sidebarPassTrailing: peek > 0 ? 0 : hostWidth - (slack + rig + rigGripWidth),
             contentX: contentX,
             contentTrailing: isAgentPanelDocked ? agentPanelWidth : 0,
-            panelInset: tabManager.isAgentPanelVisible ? agentPanelWidth : 0,
-            panelWidth: agentPanelWidth)
+            panelInset: isPanelVisible ? agentPanelWidth : 0,
+            panelWidth: agentPanelWidth,
+            edge: isLibraryEdgeInLayer
+                ? .init(
+                    x: slack + libraryEdgeWidth + Sidebar.rimContribution(rim: edgeInset, collapsed: isSidebarCollapsed),
+                    shadow: OverlayPanel.shadowOpacity * (1 - glassShare(tabManager)))
+                : nil)
     }
 
     private var contentX: CGFloat { isSidebarCollapsed ? (isEdgeToEdge ? 0 : edgeInset) : pinnedFootprint }
 
+    private var isPanelVisible: Bool { tabManager.isAgentPanelVisible || tabManager.isBoostPanelVisible }
+
     /// the panel takes its width from the page rather than floating over it
     private var isAgentPanelDocked: Bool {
-        tabManager.isAgentPanelVisible && !isAgentPanelFloating
+        isPanelVisible && !isAgentPanelFloating
     }
 
     private var isAgentPanelFloating: Bool {
@@ -660,7 +694,10 @@ struct MainView: View {
 
     /// on the window edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass
     private var agentPanel: some View {
-        AgentPanel()
+        ZStack {
+            AgentPanel().allowsHitTesting(!tabManager.isBoostPanelVisible)
+            BoostPanel().allowsHitTesting(tabManager.isBoostPanelVisible)
+        }
             .background {
                 if isAgentPanelFloating {
                     OverlayPanelBackground(width: agentPanelWidth, windowWidth: windowSize.width)
@@ -676,7 +713,7 @@ struct MainView: View {
     private var isModalOverlayUp: Bool {
         tabManager.peekTab != nil || tabManager.isSpaceCreatorVisible
             || tabManager.importer != nil
-            || tabManager.feedback != nil || tabManager.liveFolderDraft != nil || tabManager.isGiftVisible
+            || tabManager.feedback != nil || tabManager.liveFolderDraft != nil || tabManager.card != nil
     }
 
     /// a hosted region gets none of the window root's environment on its own
@@ -702,6 +739,9 @@ struct MainView: View {
     /// the web card with its rim, as the shell's content host shows it
     private var cardArea: some View {
         VStack(spacing: 0) {
+            if tabsOnTop, !tabManager.isTabBarHidden {
+                TabBar().padding(.top, BrowserToolbar.top / 2)
+            }
             if showsToolbar {
                 BrowserToolbar()
                     .animation(Motion.sidebar) {
@@ -711,7 +751,7 @@ struct MainView: View {
                     }
             }
             webCard
-                .overlay { LinkHoverCapsule().allowsHitTesting(false) }
+                .overlay { LinkHoverCapsule() }
                 .overlay(alignment: .topTrailing) { BrowserToast().allowsHitTesting(false) }
                 // only the rim animates: the host's own resize, already glided by the shell, lands as is
                 .animation(Motion.sidebar) {
@@ -760,7 +800,9 @@ struct MainView: View {
     @ViewBuilder
     private var webCard: some View {
         GeometryReader { geo in
-            CardStack(shape: cardShape)
+            CardStack(
+                shape: cardShape,
+                loadBarCorner: isEdgeToEdge ? 0 : WindowChrome.visibleRadius(inset: edgeInset))
             // GeometryReader places content at its natural size
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // the rearrange gesture, the panes' frames and this overlay all share
@@ -1312,6 +1354,8 @@ private struct CardStack: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(RearrangeDragState.self) private var rearrange
     let shape: UnevenRoundedRectangle
+    /// the top corners the page shows, the window's own rounding included
+    let loadBarCorner: CGFloat
     // the spaces whose pages are kept mounted (current ± 1), refreshed after a
     // switch settles so the set never changes mid-gesture
     @State private var warmSpaceIDs: Set<Space.ID> = []
@@ -1323,7 +1367,9 @@ private struct CardStack: View {
     private var accent: Color { tabManager.currentSpace.appearance.accent }
 
     var body: some View {
-        let _ = Bench.tick("CardStack")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("CardStack")
+        #endif
         ZStack {
             if tabManager.activeEssentialID == nil, SpaceLock.shared.isLocked(tabManager.currentSpace) {
                 // nothing of a locked space is mounted, so nothing of it can be seen or typed into
@@ -1433,7 +1479,9 @@ private struct CardStack: View {
         .environment(\.chromeInk, tabManager.currentSpace.appearance.cardInk)
         .overlay(alignment: .top) {
             if let shown {
-                PageLoadBar(tab: shown, accent: PageLoadBar.accent(for: tabManager.currentSpace.appearance))
+                PageLoadBar(
+                    tab: shown, accent: PageLoadBar.accent(for: tabManager.currentSpace.appearance),
+                    leadingCorner: loadBarCorner, trailingCorner: loadBarCorner)
                     .id(shown.id)
             }
         }
@@ -1452,6 +1500,14 @@ private struct CardStack: View {
     }
 }
 
+/// the panel's page-side look, shared with the shell's mask and shadow that draw its edge mid-slide
+enum OverlayPanel {
+    static let corner: CGFloat = 14
+    static let shadowOpacity = 0.45
+    static let shadowRadius: CGFloat = 18
+    static let shadowX: CGFloat = 6
+}
+
 /// the overlay sidebar's backdrop: the window's position-driven SpaceBackdrop
 /// clipped to the panel, so space transitions stay in lockstep with the window.
 /// beside a pinned sidebar it is that sidebar's own backdrop. never hit-tests
@@ -1468,9 +1524,10 @@ private struct OverlayPanelBackground: View {
         let edge: Alignment = onRight ? .trailing : .leading
         // laid out left to right with the page side picked by hand: a mirrored clip
         // leaves the frost's page-side corners square
+        let r = OverlayPanel.corner
         let shape = UnevenRoundedRectangle(
-            topLeadingRadius: onRight ? 14 : 0, bottomLeadingRadius: onRight ? 14 : 0,
-            bottomTrailingRadius: onRight ? 0 : 14, topTrailingRadius: onRight ? 0 : 14, style: .continuous)
+            topLeadingRadius: onRight ? r : 0, bottomLeadingRadius: onRight ? r : 0,
+            bottomTrailingRadius: onRight ? 0 : r, topTrailingRadius: onRight ? 0 : r, style: .continuous)
         SpaceBackdrop(
             spaces: tabManager.stripSpaces, position: tabManager.backdropPosition,
             overPage: !pinned, sidebarPinned: pinned)
@@ -1488,7 +1545,9 @@ private struct OverlayPanelBackground: View {
             }
             // gated to clear rather than branched, so the substrate's VEV stays
             // mounted and never grey-flashes mid-slide
-            .shadow(color: .black.opacity(0.45 * (1 - glass)), radius: 18, x: onRight ? -6 : 6, y: 0)
+            .shadow(
+                color: .black.opacity(OverlayPanel.shadowOpacity * (1 - glass)), radius: OverlayPanel.shadowRadius,
+                x: onRight ? -OverlayPanel.shadowX : OverlayPanel.shadowX, y: 0)
             .allowsHitTesting(false)
             .environment(\.layoutDirection, .leftToRight)
     }

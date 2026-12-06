@@ -234,8 +234,11 @@ export async function build(out) {
         f,
         ROOT_FILES[path.basename(f)],
       );
-  for (const f of walk(path.join(SRC, "static")))
-    plan(`/assets/static/${path.basename(f)}`, f, path.basename(f));
+  // static files keep their folders, so add-ons are served at /addons/<id>/<file>
+  for (const f of walk(path.join(SRC, "static"))) {
+    const rel = path.relative(path.join(SRC, "static"), f).split(path.sep).join("/");
+    plan(`/assets/static/${rel}`, f, rel);
+  }
   // app icons are fetched by name and checked against hashes built into the app
   for (const f of walk(path.join(SRC, "icons")))
     plan(`/icons/${path.basename(f)}`, f, `icons/${path.basename(f)}`);

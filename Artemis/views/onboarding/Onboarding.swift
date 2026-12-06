@@ -10,7 +10,7 @@ enum Onboarding {
     /// read once before anything saves a session; `-onboarded NO` forces it.
     /// the key is false while it shows, so a quit part-way through shows it again
     fileprivate(set) static var isDue: Bool = {
-        guard !SelfTest.isRequested, !AppStorageLocation.isExtensionLab else { return false }
+        guard !AppStorageLocation.isTestRun else { return false }
         let defaults = UserDefaults.standard, done = defaults.object(forKey: doneKey) == nil ? nil : defaults.bool(forKey: doneKey)
         let shows = due(done: done, hasSession: FileManager.default.fileExists(atPath: SessionStore.fileURL.path))
         if done == nil { defaults.set(!shows, forKey: doneKey) }
@@ -31,6 +31,11 @@ enum Onboarding {
         weak var target: TabManager?
     }
 
+    #if ARTEMIS_LAB
+        /// `ARTEMIS_ONBOARDING_STEP=n`: a lab window opens on the nth setup card
+        static let labStep = ProcessInfo.processInfo.environment["ARTEMIS_ONBOARDING_STEP"].flatMap { Int($0) }
+    #endif
+
     /// whether `manager`'s window shows it: the first main window to ask
     static func claims(_ manager: TabManager) -> Bool {
         guard isDue, manager.kind == .main else { return false }
@@ -44,8 +49,14 @@ struct OnboardingOverlay: View {
     @Environment(TabManager.self) private var tabManager
     @State private var isShowing = true
 
+    private var replays: Bool {
+        #if ARTEMIS_LAB
+            if Onboarding.labStep != nil, isShowing { return true }
+        #endif
+        return Onboarding.replay.target === tabManager
+    }
+
     var body: some View {
-        let replays = Onboarding.replay.target === tabManager
         if replays || isShowing && Onboarding.claims(tabManager) {
             OnboardingView(isReplay: replays) {
                 if Onboarding.replay.target === tabManager { Onboarding.replay.target = nil }
@@ -246,6 +257,9 @@ private struct OnboardingView: View {
         .task(id: BrowserWindows.shared.window(of: tabManager)) {
             OnboardingCards.lookForBrowsers()
             guard let window = BrowserWindows.shared.window(of: tabManager) else { return }
+            #if ARTEMIS_LAB
+                if Onboarding.labStep != nil { return show.begin(quietly: true) }
+            #endif
             try? await show.play(over: window, reduceMotion: reduceMotion)
         }
         // the cover sits over every app, so it lands once another comes forward

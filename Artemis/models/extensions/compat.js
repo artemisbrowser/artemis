@@ -1527,20 +1527,49 @@
           Array.from({ length: splitMost }, (_, n) => base + id * splitMost + n))) : [id]);
       return Object.assign({}, options, options.addRules && { addRules }, options.removeRuleIds && { removeRuleIds });
     };
-    for (const name of ["getDynamicRules", "getSessionRules"]) {
-      const original = dnr[name];
-      if (typeof original !== "function") continue;
-      dnr[name] = (...args) => {
-        const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
-        return settle(callback, Promise.resolve(original.apply(dnr, args))
-          .then((rules) => (rules || []).flatMap((rule) => rule.id < splitBase ? [rule]
-            : rule.id < lastBase || rule.id % splitMost ? []
-              : [Object.assign({}, rule, { id: (rule.id - lastBase) / splitMost })])));
-      };
-    }
+    const unsplit = (rules) => rules.flatMap((rule) => rule.id < splitBase ? [rule]
+      : rule.id < lastBase || rule.id % splitMost ? []
+        : [Object.assign({}, rule, { id: (rule.id - lastBase) / splitMost })]);
+    // session rules are held as dynamic rules that carry their own id under sessionKey, numbered
+    // in id order from sessionBase. only ids set since the context loaded read as present; the rest
+    // stay in force, so a set that repeats them compiles nothing, until the purge drops them
+    const sessionBase = 2e9, sessionKey = "artemisSessionId";
+    const getDynamic = dnr.getDynamicRules, updateDynamic = dnr.updateDynamicRules;
+    const held = () => Promise.resolve(getDynamic.call(dnr))
+      .then((rules) => (rules || []).filter((rule) => sessionKey in rule), () => []);
+    const asSession = ({ [sessionKey]: id, ...rule }) => Object.assign(rule, { id });
+    const stored = (rules) => rules.sort((a, b) => a.id - b.id)
+      .map((rule, n) => Object.assign({}, rule, { id: sessionBase + 1 + n, [sessionKey]: rule.id }));
+    // the ids set since load, after applying `change`; null where native can't say, and all count
+    const sessionLive = (change) => call("sessionRules.live", change || {})
+      .then((reply) => reply && Array.isArray(reply.live) ? new Set(reply.live) : null, () => null);
+    let sessionQueue = Promise.resolve();
+    const queued = (run) => (sessionQueue = sessionQueue.then(run, run));
+    // WebKit answers every rule whatever the filter; Chrome only those under filter.ruleIds
+    dnr.getDynamicRules = (filter, callback) => {
+      if (typeof filter === "function") { callback = filter; filter = {}; }
+      const ids = filter && filter.ruleIds;
+      return settle(callback, Promise.resolve(getDynamic.call(dnr))
+        .then((rules) => unsplit((rules || []).filter((rule) => !(sessionKey in rule)))
+          .filter((rule) => !ids || ids.includes(rule.id))));
+    };
+    dnr.getSessionRules = (filter, callback) => {
+      if (typeof filter === "function") { callback = filter; filter = {}; }
+      const ids = filter && filter.ruleIds;
+      return settle(callback, Promise.all([sessionLive(), held()])
+        .then(([live, rules]) => unsplit(rules.map(asSession).filter((rule) => !live || live.has(rule.id)))
+          .filter((rule) => !ids || ids.includes(rule.id))));
+    };
+    if (typeof setTimeout === "function") setTimeout(() => queued(() => Promise.all([sessionLive(), held()])
+      .then(([live, rules]) => live && rules.some((rule) => !live.has(rule[sessionKey])) && updateDynamic.call(dnr, {
+        removeRuleIds: rules.map((rule) => rule.id),
+        addRules: stored(rules.map(asSession).filter((rule) => live.has(rule.id))),
+      }))
+      .catch(() => {})), 20000);
     for (const name of ["updateEnabledRulesets", "updateDynamicRules", "updateSessionRules"]) {
       const original = dnr[name];
       if (typeof original !== "function") continue;
+      const send = name === "updateSessionRules" ? updateDynamic : original;
       dnr[name] = function (...args) {
         const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
         const finish = (value) => {
@@ -1550,7 +1579,7 @@
         // resend without the rule WebKit named; a partial batch beats none
         const attempt = (options, dropped) => {
           let pending;
-          try { pending = original.apply(dnr, [options]); } catch (e) { pending = Promise.reject(e); }
+          try { pending = send.apply(dnr, [options]); } catch (e) { pending = Promise.reject(e); }
           return Promise.resolve(pending).then((value) => {
             if (dropped) report("dnr", name + " dropped " + dropped + " rules WebKit cannot hold");
             return finish(value);
@@ -1569,7 +1598,19 @@
             return finish(undefined);
           });
         };
-        return attempt(name === "updateEnabledRulesets" ? args[0] : split(args[0]), 0);
+        call("rules.writing", { add: 1 }).catch(() => {});
+        const written = () => call("rules.writing", { add: -1 }).catch(() => {});
+        if (name === "updateEnabledRulesets") return attempt(args[0], 0).finally(written);
+        if (name === "updateDynamicRules") return attempt(split(args[0]), 0).finally(written);
+        const options = split(args[0]) || {};
+        const added = (options.addRules || []).filter(Boolean);
+        const gone = new Set((options.removeRuleIds || []).concat(added.map((rule) => rule.id)));
+        return queued(() => Promise.all([
+          sessionLive({ remove: options.removeRuleIds || [], add: added.map((rule) => rule.id) }), held(),
+        ]).then(([, rules]) => attempt({
+          removeRuleIds: rules.map((rule) => rule.id),
+          addRules: stored(rules.map(asSession).filter((rule) => !gone.has(rule.id)).concat(added)),
+        }, 0))).finally(written);
       };
     }
     // WebKit answers getMatchedRules without the `rule` a caller buckets on,
@@ -2031,19 +2072,14 @@
     api.runtime.requestUpdateCheck = (cb) => settle(cb, Promise.resolve({ status: "no_update" }));
   }
 
-  // a script's code behind its include and exclude globs
-  const globSource = (pattern) => "^" + String(pattern).replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*").replace(/\?/g, ".") + "$";
+  // a script's code behind its include and exclude globs; ExtensionCompat fills in the matcher
+  const anyGlob = /*@glob*/null;
   const wrap = (script, code) => {
-    const include = (script.includeGlobs || []).map(globSource);
-    const exclude = (script.excludeGlobs || []).map(globSource);
+    const test = (globs) => "(" + anyGlob + ")("
+      + JSON.stringify(globs.map((glob) => String(glob).replace(/\?/g, "\u0001"))) + ", location.href)";
     const lines = ["artemisUserScript: {"];
-    if (include.length) {
-      lines.push("if (!" + JSON.stringify(include) + ".some((g) => new RegExp(g).test(location.href))) break artemisUserScript;");
-    }
-    if (exclude.length) {
-      lines.push("if (" + JSON.stringify(exclude) + ".some((g) => new RegExp(g).test(location.href))) break artemisUserScript;");
-    }
+    if ((script.includeGlobs || []).length) lines.push("if (!" + test(script.includeGlobs) + ") break artemisUserScript;");
+    if ((script.excludeGlobs || []).length) lines.push("if (" + test(script.excludeGlobs) + ") break artemisUserScript;");
     lines.push(code, "}");
     return lines.join("\n");
   };

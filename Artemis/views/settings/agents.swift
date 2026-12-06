@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-/// the Intelligence pane's sections for coding agents: which may drive Artemis over MCP, and where
+/// the Intelligence pane's cards for coding agents: which may drive Artemis over MCP, and where
 struct AgentSections: View {
     private var bridge = AgentBridge.shared
     @State private var copied: String?
@@ -22,22 +22,22 @@ struct AgentSections: View {
     var body: some View {
         @Bindable var bridge = bridge
         return Group {
-            Section("Coding Agents") {
-                Toggle(isOn: $bridge.isEnabled) {
-                    InfoLabel(
-                        "Allow coding agents to use Artemis",
-                        info: "Lets MCP clients such as Claude Code read and drive tabs in the spaces you allow. Each new agent asks first.")
-                }
+            SettingsCard(title: "Coding Agents") {
+                SettingsToggle(
+                    title: "Allow coding agents to use Artemis",
+                    info: "Lets MCP clients such as Claude Code read and drive tabs in the spaces you allow. Each new agent asks first.",
+                    isOn: $bridge.isEnabled)
                 .settingsAnchor(.agentsEnabled)
                 if let error = bridge.socketError {
                     Label(error, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 
             if bridge.isEnabled {
-                Section("Agent Setup") {
+                SettingsCard(title: "Agent Setup") {
                     ForEach(Self.setups, id: \.name) { setup in
                         HStack(alignment: .top) {
                             Text(setup.command)
@@ -55,10 +55,10 @@ struct AgentSections: View {
                     }
                 }
 
-                Section {
+                SettingsCard(title: "Spaces Agents Can Reach", info: "Incognito windows are never shared.") {
                     ForEach(BrowserCore.shared.spaces) { space in
-                        Toggle(
-                            space.name,
+                        SettingsToggle(
+                            title: space.name,
                             isOn: Binding(
                                 get: { bridge.allowedSpaceIDs.contains(space.id) },
                                 set: { allowed in
@@ -68,34 +68,37 @@ struct AgentSections: View {
                                 }))
                         .settingsAnchor(space.id == BrowserCore.shared.spaces.first?.id ? .agentSpaces : nil)
                     }
-                    Toggle(isOn: $bridge.allowsScripts) {
-                        InfoLabel(
-                            "Let agents run scripts in pages",
-                            info: "Scripts run with the page's full access, including your signed-in session.")
-                    }
+                    SettingsToggle(
+                        title: "Let agents run scripts in pages",
+                        info: "Scripts run with the page's full access, including your signed-in session.",
+                        isOn: $bridge.allowsScripts)
                     .settingsAnchor(.agentScripts)
-                } header: {
-                    InfoLabel("Spaces Agents Can Reach", info: "Incognito windows are never shared.")
                 }
 
-                Section("Approved Agents") {
+                SettingsCard(title: "Approved Agents") {
                     if bridge.approved.isEmpty {
-                        Text("None yet.").foregroundStyle(.secondary).settingsAnchor(.approvedAgents)
+                        Text("None yet.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .settingsAnchor(.approvedAgents)
                     }
                     ForEach(bridge.approved, id: \.self) { identity in
-                        HStack {
-                            Text(identity).lineLimit(1).truncationMode(.middle)
-                            Spacer()
+                        SettingsPlainRow(title: identity) {
                             Button("Forget") { bridge.forget(identity) }
                                 .controlSize(.small)
                         }
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .settingsAnchor(identity == bridge.approved.first ? .approvedAgents : nil)
                     }
                 }
 
-                Section("Connected Agents") {
+                SettingsCard(title: "Connected Agents") {
                     if bridge.sessions.isEmpty {
-                        Text("No agents connected.").foregroundStyle(.secondary).settingsAnchor(.connectedAgents)
+                        Text("No agents connected.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .settingsAnchor(.connectedAgents)
                     }
                     ForEach(bridge.sessions) { session in
                         HStack {
@@ -105,7 +108,7 @@ struct AgentSections: View {
                                     Text(session.parentPath).font(.caption).foregroundStyle(.secondary)
                                 }
                             }
-                            Spacer()
+                            Spacer(minLength: 12)
                             Button("Disconnect") { session.close() }
                                 .controlSize(.small)
                         }

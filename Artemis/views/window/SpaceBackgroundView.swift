@@ -16,7 +16,9 @@ private struct SpaceBackgroundView: View {
     @State private var fadeToken = 0
 
     var body: some View {
-        let _ = Bench.tick("SpaceBackgroundView")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("SpaceBackgroundView")
+        #endif
         ZStack {
             if let previous {
                 FillLayer(appearance: previous)
@@ -72,7 +74,9 @@ struct SpaceBackdrop: View, Animatable {
     }
 
     var body: some View {
-        let _ = Bench.tick("SpaceBackdrop")
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("SpaceBackdrop")
+        #endif
         // clamp to the real index range so an overshoot past the first/last space
         // can't reveal the opaque floor (a dark flash) at the ends
         let p = min(max(position, 0), Double(max(spaces.count - 1, 0)))
@@ -152,7 +156,9 @@ private struct BackdropLayers: NSViewRepresentable {
 
     func makeNSView(context: Context) -> BackdropLayersView {
         let view = BackdropLayersView()
-        if reports, Bench.isRequested { Bench.backdropShown = { [weak view] in view?.presentedPosition } }
+        #if ARTEMIS_LAB
+            if reports, Bench.isRequested { Bench.backdropShown = { [weak view] in view?.presentedPosition } }
+        #endif
         return view
     }
 

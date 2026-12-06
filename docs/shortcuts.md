@@ -8,6 +8,7 @@ The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them
 | -------- | ---------------------------------------------------------------------- |
 | ⌘T       | New Tab… (the command bar: finds tabs in every space, plus favourites) |
 | ⌘N       | New Window                                                             |
+| ⌘⇧N      | New Incognito Window                                                   |
 | ⌘W       | Close Tab, or Close Window when there's no tab                         |
 | ⌘⇧W      | Close Window, while ⌘W closes a tab                                    |
 | ⌘⇧T      | Reopen Closed Tab (or Folder)                                          |
@@ -71,7 +72,6 @@ The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them
 | Shortcut  | Action                                       |
 | --------- | -------------------------------------------- |
 | ⌘⇧E       | New Space…                                   |
-| ⌘⇧N       | New Incognito Window                         |
 | ⌥⌘← / ⌥⌘→ | Previous Space / Next Space                  |
 | ⌃1–⌃9     | The first nine spaces, in sidebar order      |
 | Hold ⌃    | Number the space dots, to see which is which |

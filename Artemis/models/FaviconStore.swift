@@ -318,6 +318,19 @@ final class FaviconStore {
         return opaque > 0 && ink * 20 < opaque
     }
 
+    /// the average colour round a favicon's edge when its own background reaches the edge, else nil
+    static func edgeColour(_ image: NSImage) -> NSColor? {
+        let dim = 24
+        guard let rep = bitmap(of: image, width: dim, height: dim) else { return nil }
+        let ring = (0..<dim).flatMap { i in [(i, 0), (i, dim - 1), (0, i), (dim - 1, i)] }
+        let opaque = ring.compactMap { rep.colorAt(x: $0.0, y: $0.1) }.filter { $0.alphaComponent > 0.5 }
+            .compactMap { $0.usingColorSpace(.sRGB) }
+        // a rounded tile's corners may be clear; a round or free-standing logo touches the edge far less
+        guard opaque.count * 10 >= ring.count * 7 else { return nil }
+        let mean = { (part: KeyPath<NSColor, CGFloat>) in opaque.map { $0[keyPath: part] }.reduce(0, +) / CGFloat(opaque.count) }
+        return NSColor(srgbRed: mean(\.redComponent), green: mean(\.greenComponent), blue: mean(\.blueComponent), alpha: 1)
+    }
+
     /// render an icon into an RGBA bitmap of the given pixel size
     private nonisolated static func bitmap(of image: NSImage, width: Int, height: Int) -> NSBitmapImageRep? {
         guard let rep = NSBitmapImageRep(

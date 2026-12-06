@@ -68,26 +68,20 @@ struct ProfilesSettings: View {
         }
     }
 
-    /// the list sits in the same 20pt margins the grouped form beside it draws.
+    /// the list sits in the same 20pt margins the page beside it draws.
     /// The reader pins the pane to the window, so the two columns share its height
     private func overview(_ profile: Profile) -> some View {
         GeometryReader { geo in
-            VStack(alignment: .leading, spacing: 0) {
-                Text("Profiles keep your data separate across spaces: logins, cookies, history, favourites and passwords. Any profile can be used by one or more spaces.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding([.horizontal, .top], 20)
-                HStack(alignment: .top, spacing: 0) {
-                    ProfileList(selection: Binding(get: { profile.id }, set: { navigator.selected = $0 }))
-                        .settingsAnchor(.profileList)
-                        .frame(width: 220)
-                        .frame(maxHeight: .infinity)
-                        .padding([.leading, .vertical], 20)
-                    // one view per profile, so a pending rename commits to the profile it began on
-                    ProfileDetail(profile: profile)
-                        .id(profile.id)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+            HStack(alignment: .top, spacing: 0) {
+                ProfileList(selection: Binding(get: { profile.id }, set: { navigator.selected = $0 }))
+                    .settingsAnchor(.profileList)
+                    .frame(width: 220)
+                    .frame(maxHeight: .infinity)
+                    .padding([.leading, .vertical], 20)
+                // one view per profile, so a pending rename commits to the profile it began on
+                ProfileDetail(profile: profile)
+                    .id(profile.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
         }
@@ -101,55 +95,55 @@ private struct ProfileList: View {
     @Binding var selection: Profile.ID
 
     var body: some View {
-        VStack(spacing: 0) {
-            Text("Your Profiles")
-                .font(.headline)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-            Divider()
-            ScrollView {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Your Profiles").font(.system(size: 13, weight: .bold))
+                    InfoButton("Profiles keep your data separate across spaces: logins, cookies, history, favourites and passwords. Any profile can be used by one or more spaces.")
+                }
+                .padding(.leading, 10)
                 VStack(spacing: 2) {
                     ForEach(tabManager.profiles) { profile in
                         ProfileListRow(
-                            profile: profile, spaces: spaceCount(profile),
-                            isSelected: profile.id == selection
-                        ) { selection = profile.id }
+                            profile: profile, spaces: spaces(of: profile),
+                            isSelected: profile.id == selection,
+                            select: { selection = profile.id },
+                            menu: { showMenu(for: profile) })
                     }
                 }
-                .padding(8)
+                .padding(6)
+                .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14, style: .continuous))
+                Button(action: add) {
+                    Label("New Profile", systemImage: "plus")
+                        .font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
             }
-            Divider()
-            HStack(spacing: 0) {
-                footerButton("plus", label: "New Profile", action: add)
-                Divider().frame(height: 16)
-                footerButton("minus", label: "Delete Profile…", action: delete)
-                    .disabled(selectedProfile?.isDefault != false)
-                Spacer()
-            }
-            .padding(.horizontal, 4)
-            .frame(height: 30)
         }
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.background.secondary))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.separator))
+        .scrollIndicators(.never)
     }
 
-    private var selectedProfile: Profile? { tabManager.core.profile(selection) }
-
-    private func spaceCount(_ profile: Profile) -> Int {
-        tabManager.spaces.filter { $0.profileID == profile.id }.count
+    private func spaces(of profile: Profile) -> [Space] {
+        tabManager.spaces.filter { $0.profileID == profile.id }
     }
 
-    private func footerButton(_ symbol: String, label: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .frame(width: 28, height: 22)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.borderless)
-        .help(label)
-        .accessibilityLabel(label)
+    private func showMenu(for profile: Profile) {
+        NativeMenu.popUp([
+            ("Rename…", {
+                selection = profile.id
+                ProfilesNavigator.shared.naming = profile.id
+            }),
+            nil,
+            ("Delete Profile…", profile.isDefault ? nil : {
+                guard ProfileDeletion.confirm(profile, in: tabManager) else { return }
+                if selection == profile.id { selection = Profile.defaultID }
+                tabManager.deleteProfile(profile)
+            }),
+        ])
     }
 
     private func add() {
@@ -169,44 +163,68 @@ private struct ProfileList: View {
         }
         return name
     }
+}
 
-    private func delete() {
-        guard let profile = selectedProfile, ProfileDeletion.confirm(profile, in: tabManager) else { return }
-        selection = Profile.defaultID
-        tabManager.deleteProfile(profile)
-    }
+/// a profile's colour: its first space's accent, grey while no space uses it
+@MainActor
+private func profileTint(_ spaces: [Space]) -> Color {
+    spaces.first?.appearance.accent ?? .gray
 }
 
 private struct ProfileListRow: View {
     let profile: Profile
-    let spaces: Int
+    let spaces: [Space]
     let isSelected: Bool
     let select: () -> Void
+    let menu: () -> Void
+    @State private var isHovering = false
 
     var body: some View {
         Button(action: select) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Circle()
                     .fill(profile.displayColor)
                     .frame(width: 7, height: 7)
                 SpaceGlyph(icon: profile.icon, size: 13)
-                    .frame(width: 18)
-                Text(profile.name)
-                    .lineLimit(1)
-                Spacer(minLength: 6)
-                Text(spaces == 0 ? "Not used" : spaces == 1 ? "1 space" : "\(spaces) spaces")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(profileTint(spaces).gradient, in: .circle)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(profile.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Text(spaces.isEmpty ? "Not used" : spaces.count == 1 ? "1 space" : "\(spaces.count) spaces")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
-            .frame(height: 32)
+            .frame(height: 44)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.22) : .clear))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isSelected ? Color.accentColor.opacity(0.22) : .primary.opacity(isHovering ? 0.05 : 0)))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .overlay(alignment: .trailing) {
+            Button(action: menu) {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .background(.primary.opacity(0.08), in: .circle)
+                    .contentShape(.circle)
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 9)
+            .opacity(isHovering || isSelected ? 1 : 0)
+            .tooltip("More")
+            .accessibilityLabel("More for \(profile.name)")
+        }
+        .onHover { isHovering = $0 }
+        .animation(Motion.hover, value: isHovering)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
@@ -231,27 +249,109 @@ private struct ProfileDetail: View {
     }
 
     var body: some View {
-        Form {
-            Section {
-                HStack(spacing: 12) {
-                    Button {
-                        showingIconPicker.toggle()
-                    } label: {
-                        SpaceGlyph(icon: profile.icon, size: 20)
-                            .frame(width: 40, height: 40)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(.primary.opacity(0.08)))
+        SettingsPage {
+            header
+
+            SettingsCard(title: "Your Data") {
+                DataRow(
+                    title: "Passwords", detail: passwordSummary, symbol: "key.fill", tint: .green
+                ) { open(.passwords) }
+                DataRow(title: "Autofill", detail: autofillSummary, symbol: "creditcard.fill", tint: .blue) {
+                    open(.autofill)
+                }
+                DataRow(
+                    title: "Clear Browsing Data",
+                    detail: siteCount.map { $0 == 1 ? "1 site storing data" : "\($0) sites storing data" },
+                    symbol: "trash.fill", tint: .red
+                ) { open(.clearData) }
+                DataRow(title: "Extensions", detail: extensionSummary, symbol: "puzzlepiece.extension.fill", tint: .purple) {
+                    SettingsView.open(.extensions)
+                }
+            }
+
+            SettingsCard(title: "Search") {
+                SettingsPopUp(
+                    title: "Search engine", selection: bind(\.searchEngine, "Search Engine"),
+                    options: SearchEngine.allCases.map { (value: $0, label: $0.label) }
+                )
+                .settingsAnchor(.searchEngine)
+                // the ⓘ stays outside the disabled toggle: it's what says why it's off
+                SettingsPlainRow(
+                    title: "Search engine suggestions",
+                    info: SearchSuggest.supports(profile.searchEngine)
+                        ? "Shows \(profile.searchEngine.label) completions in the command bar by sending them what you type. Never used in incognito windows."
+                        : "Artemis can't get completions from \(profile.searchEngine.label), so this is unavailable."
+                ) {
+                    Toggle("Search engine suggestions", isOn: bind(\.suggestsSearches, "Search Suggestions"))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .disabled(!SearchSuggest.supports(profile.searchEngine))
+                }
+                .settingsAnchor(.searchSuggestions)
+                SettingsPlainRow(title: "Bangs and shortcuts") {
+                    Button("Search Settings…") { SettingsView.open(.search) }
+                }
+            }
+
+            SettingsCard(title: "Tabs") {
+                SettingsPopUp(
+                    title: "Archive tabs after",
+                    info: "Today tabs in this profile's spaces that you leave untouched move to the Library. Pinned tabs and favourites are never archived.",
+                    selection: bind(\.archiveAfterHours, "Archive Timing"),
+                    options: Profile.archiveChoices.map { (value: $0, label: Profile.archiveLabel($0)) }
+                )
+                .settingsAnchor(.archiveAfter)
+            }
+
+            TranslationSection(rules: profile.translationRules)
+
+            if !profile.isDefault {
+                Button("Delete Profile…", role: .destructive) {
+                    guard ProfileDeletion.confirm(profile, in: tabManager) else { return }
+                    ProfilesNavigator.shared.selected = Profile.defaultID
+                    tabManager.deleteProfile(profile)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.horizontal, 10)
+                .settingsAnchor(.deleteProfile)
+            }
+        }
+        .onAppear(perform: takeNaming)
+        .onChange(of: ProfilesNavigator.shared.naming) { takeNaming() }
+        .onDisappear { if isRenaming { commitName() } }
+        .task { siteCount = await PrivacyCleaner.siteRecordCount(in: profile) }
+    }
+
+    /// the profile's icon, name and the spaces that use it
+    private var header: some View {
+        HStack(alignment: .center, spacing: 16) {
+            Button {
+                showingIconPicker.toggle()
+            } label: {
+                SpaceGlyph(icon: profile.icon, size: 28)
+                    .foregroundStyle(.white)
+                    .frame(width: 64, height: 64)
+                    .background(profileTint(spaces).gradient, in: .rect(cornerRadius: 18, style: .continuous))
+                    .overlay(alignment: .bottomTrailing) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 10, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .background(.regularMaterial, in: .circle)
+                            .offset(x: 5, y: 5)
                     }
-                    .buttonStyle(.plain)
-                    .help("Change Icon")
-                    .accessibilityLabel("Change Icon")
-                    .popover(isPresented: $showingIconPicker, arrowEdge: .bottom) {
-                        IconPicker(
-                            icon: Binding(
-                                get: { profile.icon }, set: { tabManager.updateProfile(profile, icon: $0) }
-                            ).undoable("Profile Icon"), name: profile.name)
-                    }
+            }
+            .buttonStyle(.plain)
+            .tooltip("Change Icon")
+            .accessibilityLabel("Change Icon")
+            .popover(isPresented: $showingIconPicker, arrowEdge: .bottom) {
+                IconPicker(
+                    icon: Binding(
+                        get: { profile.icon }, set: { tabManager.updateProfile(profile, icon: $0) }
+                    ).undoable("Profile Icon"), name: profile.name)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
                     if isRenaming {
                         TextField("Name", text: $name, prompt: Text("Profile name"))
                             .labelsHidden()
@@ -266,14 +366,21 @@ private struct ProfileDetail: View {
                             .onChange(of: nameFocused) { _, focused in if !focused { commitName() } }
                     } else {
                         Text(profile.name)
-                            .font(.title3.weight(.semibold))
+                            .font(.system(size: 22, weight: .bold))
                             .lineLimit(1)
-                        Spacer()
-                        Button("Rename") { beginRename() }
+                        Button { beginRename() } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .tooltip("Rename")
+                        .accessibilityLabel("Rename")
                     }
                 }
                 .settingsAnchor(.profileName)
-
                 HStack(spacing: 8) {
                     ForEach(ProfileColor.allCases) { pc in
                         Button {
@@ -293,94 +400,23 @@ private struct ProfileDetail: View {
                     }
                 }
                 .padding(.top, 4)
-            }
 
-            Section {
                 if spaces.isEmpty {
-                    Text("No space uses this profile yet. Choose one from the profile button at the bottom right of the sidebar, or in a space's settings.")
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Text("Not used by a space yet").foregroundStyle(.secondary)
+                        InfoButton("Choose it from the profile button at the bottom right of the sidebar, or in a space's settings.")
+                    }
+                    .font(.system(size: 12))
                 } else {
                     FlowLayout(spacing: 6) {
                         ForEach(spaces) { space in SpaceChip(space: space) }
                     }
-                    .padding(.vertical, 2)
-                }
-            } header: {
-                Text(spaces.count == 1 ? "Used by 1 Space" : "Used by \(spaces.count) Spaces")
-            }
-
-            Section("Search") {
-                Picker("Search engine", selection: bind(\.searchEngine, "Search Engine")) {
-                    ForEach(SearchEngine.allCases) { engine in
-                        Text(engine.label).tag(engine)
-                    }
-                }
-                .settingsAnchor(.searchEngine)
-                // the ⓘ stays outside the disabled toggle: it's what says why it's off
-                LabeledContent {
-                    Toggle("Search engine suggestions", isOn: bind(\.suggestsSearches, "Search Suggestions"))
-                        .toggleStyle(.switch)
-                        .labelsHidden()
-                        .disabled(!SearchSuggest.supports(profile.searchEngine))
-                } label: {
-                    InfoLabel(
-                        "Search engine suggestions",
-                        info: SearchSuggest.supports(profile.searchEngine)
-                            ? "Shows \(profile.searchEngine.label) completions in the command bar by sending them what you type. Never used in incognito windows."
-                            : "Artemis can't get completions from \(profile.searchEngine.label), so this is unavailable.")
-                }
-                .settingsAnchor(.searchSuggestions)
-                LabeledContent("Bangs and shortcuts") {
-                    Button("Search Settings…") { SettingsView.open(.search) }
                 }
             }
-
-            Section("Tabs") {
-                Picker(selection: bind(\.archiveAfterHours, "Archive Timing")) {
-                    ForEach(Profile.archiveChoices, id: \.self) { hours in
-                        Text(Profile.archiveLabel(hours)).tag(hours)
-                    }
-                } label: {
-                    InfoLabel(
-                        "Archive tabs after",
-                        info: "Today tabs in this profile's spaces that you leave untouched move to the Library. Pinned tabs and favourites are never archived.")
-                }
-                .settingsAnchor(.archiveAfter)
-            }
-
-            TranslationSection(rules: profile.translationRules)
-
-            Section("Your Data") {
-                DataRow(
-                    title: "Passwords", detail: passwordSummary, symbol: "key.fill", tint: .green
-                ) { open(.passwords) }
-                DataRow(title: "Autofill", detail: autofillSummary, symbol: "creditcard.fill", tint: .blue) {
-                    open(.autofill)
-                }
-                DataRow(
-                    title: "Clear Browsing Data",
-                    detail: siteCount.map { $0 == 1 ? "1 site storing data" : "\($0) sites storing data" },
-                    symbol: "trash.fill", tint: .red
-                ) { open(.clearData) }
-                LabeledContent("Extensions", value: extensionSummary)
-            }
-
-            if !profile.isDefault {
-                Section {
-                    Button("Delete Profile…", role: .destructive) {
-                        guard ProfileDeletion.confirm(profile, in: tabManager) else { return }
-                        ProfilesNavigator.shared.selected = Profile.defaultID
-                        tabManager.deleteProfile(profile)
-                    }
-                    .settingsAnchor(.deleteProfile)
-                }
-            }
+            Spacer(minLength: 0)
         }
-        .formStyle(.grouped)
-        .onAppear(perform: takeNaming)
-        .onDisappear { if isRenaming { commitName() } }
-        .task { siteCount = await PrivacyCleaner.siteRecordCount(in: profile) }
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
     }
 
     /// a profile setting that saves with the session when it changes
@@ -450,19 +486,16 @@ private struct TranslationSection: View {
     @State private var targets: [Locale.Language] = []
 
     var body: some View {
-        Section("Translation") {
-            Picker(
+        SettingsCard(title: "Translation") {
+            SettingsPopUp(
+                title: "Translate pages to",
+                info: "Pages are translated on this Mac. Rules are made from the translate button while a page is translated.",
                 selection: Binding(
                     get: { targets.first { PageTranslation.sameTarget($0, rules.target) } ?? rules.target },
                     set: { rules.setTarget($0) }
-                ).undoable("Translation Language")
-            ) {
-                ForEach(targets, id: \.self) { Text(PageTranslation.name(of: $0)).tag($0) }
-            } label: {
-                InfoLabel(
-                    "Translate pages to",
-                    info: "Pages are translated on this Mac. Rules are made from the translate button while a page is translated.")
-            }
+                ).undoable("Translation Language"),
+                options: targets.map { (value: $0, label: PageTranslation.name(of: $0)) }
+            )
             .settingsAnchor(.translateTo)
             ForEach(rules.languages, id: \.self) { code in
                 rule("Always translate \(PageTranslation.name(of: Locale.Language(identifier: code)))") {
@@ -479,7 +512,7 @@ private struct TranslationSection: View {
     }
 
     private func rule(_ title: String, remove: @escaping () -> Void) -> some View {
-        LabeledContent(title) { Button("Remove", action: remove) }
+        SettingsPlainRow(title: title) { Button("Remove", action: remove) }
     }
 }
 
@@ -494,7 +527,7 @@ private struct SpaceChip: View {
             Text(space.name)
                 .lineLimit(1)
         }
-        .font(.callout)
+        .font(.system(size: 12))
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(Capsule().fill(.primary.opacity(0.07)))
@@ -556,7 +589,7 @@ private struct DataRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
                     if let detail {
-                        Text(detail).font(.caption).foregroundStyle(.secondary)
+                        Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -614,17 +647,13 @@ struct ClearBrowsingDataSettings: View {
     @State private var clearedAt: Date?
 
     var body: some View {
-        Form {
-            Section {
-                Picker("Time range", selection: $range) {
-                    ForEach(ClearRange.allCases) { option in
-                        Text(option.label.capitalizedFirst).tag(option)
-                    }
-                }
+        SettingsPage {
+            SettingsCard(title: profile.name) {
+                SettingsPopUp(
+                    title: "Time range", selection: $range,
+                    options: ClearRange.allCases.map { (value: $0, label: $0.label.capitalizedFirst) }
+                )
                 .settingsAnchor(.clearTimeRange)
-            }
-
-            Section {
                 toggle("Browsing history", .history).settingsAnchor(.clearHistory)
                 toggle("Cookies and site data", .siteData).settingsAnchor(.clearCookies)
                 toggle("Cached files and images", .cache).settingsAnchor(.clearCache)
@@ -635,45 +664,41 @@ struct ClearBrowsingDataSettings: View {
                 toggle("Site permissions", .permissions).settingsAnchor(.clearPermissions)
                 if targets.contains(.siteData) {
                     Label("Signs \(profile.name) out of sites.", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } header: {
-                Text(profile.name)
-            } footer: {
                 if let siteCount {
                     Text(siteCount == 1 ? "1 site storing data" : "\(siteCount) sites storing data")
-                        .font(.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
 
-            Section {
+            SettingsCard(
+                title: "Every Profile",
+                info: "These aren't kept per profile, so clearing them clears them everywhere. The time range doesn't apply to them."
+            ) {
                 toggle("Downloads list", .downloads).settingsAnchor(.clearDownloads)
                 toggle("Per-site zoom levels", .zoom).settingsAnchor(.clearZoom)
-            } header: {
-                InfoLabel(
-                    "Every Profile",
-                    info: "These aren't kept per profile, so clearing them clears them everywhere. The time range doesn't apply to them.")
             }
 
-            Section {
-                HStack {
-                    if let clearedAt {
-                        Text("Cleared \(clearedAt.formatted(date: .omitted, time: .shortened)).")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if working { ProgressView().controlSize(.small) }
-                    Button("Clear…", role: .destructive) { confirming = true }
-                        .disabled(targets.isEmpty || working)
+            HStack {
+                if let clearedAt {
+                    Text("Cleared \(clearedAt.formatted(date: .omitted, time: .shortened)).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
-                .settingsAnchor(.clearNow)
+                Spacer()
+                if working { ProgressView().controlSize(.small) }
+                Button("Clear…", role: .destructive) { confirming = true }
+                    .disabled(targets.isEmpty || working)
             }
+            .padding(.horizontal, 10)
+            .settingsAnchor(.clearNow)
         }
-        .formStyle(.grouped)
         .task { siteCount = await PrivacyCleaner.siteRecordCount(in: profile) }
         .confirmationDialog(
             "Clear \(summary) from \(range.label)?", isPresented: $confirming, titleVisibility: .visible
@@ -686,8 +711,8 @@ struct ClearBrowsingDataSettings: View {
     }
 
     private func toggle(_ label: String, _ target: ClearTargets) -> some View {
-        Toggle(
-            label,
+        SettingsToggle(
+            title: label,
             isOn: Binding(
                 get: { targets.contains(target) },
                 set: { on in

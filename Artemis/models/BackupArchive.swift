@@ -29,6 +29,8 @@ extension BackupArchive {
         "sidebarRevealDuration",
         "spaceTransitionDuration",
         "dimInactivePanes",
+        "splitGapMatchesEdge",
+        "splitPaneGap", "splitPaneHold", "splitInnerCorners",
         "autoResizeSplitOnDrag",
         "defaultSplitLinked",
         "showSplitDropGuides",
@@ -46,7 +48,7 @@ extension BackupArchive {
         }
         return BackupArchive(
             session: manager.sessionSnapshot(),
-            boosts: BoostStore.shared.boosts,
+            boosts: BoostStore.shared.saved,
             zoomLevels: ZoomStore.shared.levels,
             preferences: preferences)
     }
@@ -124,6 +126,12 @@ enum BackupIO {
             \(spaces) \(spaces == 1 ? "space" : "spaces") will REPLACE your current spaces and tabs, \
             and saved settings will be applied.
             """
+        if BoostInjection.isAvailable, !archive.boosts.isEmpty {
+            let boosts = archive.boosts.count
+            alert.informativeText +=
+                "\n\n\(boosts) \(boosts == 1 ? "Boost arrives" : "Boosts arrive") switched off. "
+                + "Turn on the ones you trust in Settings › Extensions."
+        }
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Restore")
         alert.addButton(withTitle: "Cancel")
@@ -138,7 +146,7 @@ enum BackupIO {
         alert.runModal()
     }
 
-    /// apply a backup: spaces are replaced, profiles and Boosts merged; nothing applies a Boost
+    /// apply a backup: spaces are replaced, profiles and Boosts merged; its Boosts arrive switched off
     static func restore(
         _ archive: BackupArchive, options: RestoreOptions, into manager: TabManager
     ) {

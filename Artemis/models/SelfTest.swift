@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+#if ARTEMIS_LAB
 import AppIntents
 import AppKit
+import ArtemisKit
 import AVFoundation
 import CommonCrypto
 import Compression
@@ -1166,6 +1168,15 @@ enum SelfTest {
 
         // no group may raise a real Touch ID or password sheet; groups that count checks swap in their own
         OwnerUnlock.check = { _ in true }
+        // the AI and web-app records need their add-ons; group "without-<id>" runs the others with that one removed
+        for id in [Addons.ID.webApps, .intelligence, .agent] {
+            guard groups.contains("without-\(id.rawValue)") else {
+                await Addons.shared.install(id)
+                continue
+            }
+            Addons.shared.uninstall(id)
+            record("without \(id.rawValue): the run has it removed", !Addons.shared.installed.contains(id) && !Addons.added.contains(id))
+        }
 
         let plumbing: [(String, () async -> Void)] = [
             ("durablestorage", { await testDurableStorage(manager: manager) }),
@@ -1173,6 +1184,7 @@ enum SelfTest {
             ("iconsearch", { await testIconSearch() }),
             ("settingssearch", { await testSettingsSearch() }),
             ("homeegg", { await testHomeEgg(manager: manager) }),
+            ("homepopup", { await testHomePopup(manager: manager) }),
             ("reports", { await testReports() }),
             ("hardreset", { await testHardReset() }),
             ("feedback", { testFeedback(manager: manager) }),
@@ -1180,6 +1192,7 @@ enum SelfTest {
             ("scoutfront", { await testScoutFront(manager: manager) }),
             ("scoutbitmaps", { await testScoutBitmaps() }),
             ("webapps", { await testWebApps(manager: manager) }),
+            ("webappicon", { testWebAppIcon() }),
             ("zoomstore", { testZoomStore() }),
             ("tabzoomandmute", { await testTabZoomAndMute(manager: manager) }),
             ("mediareporting", { await testMediaReporting(manager: manager) }),
@@ -1292,10 +1305,11 @@ enum SelfTest {
             ("reader", { await testReader() }),
             ("readeronlivepage", { await testReaderOnLivePage() }),
             ("backuparchive", { testBackupArchive(manager: manager) }),
-            ("boostsdormant", { await testBoostsDormant(manager: manager) }),
+            ("boosts", { await testBoosts(manager: manager) }),
             ("crossspacemove", { testCrossSpaceMove(manager: manager) }),
             ("folders", { testFolders(manager: manager) }),
             ("undo", { await testUndo(manager: manager) }),
+            ("sidebarmenus", { await testSidebarMenus(manager: manager) }),
             ("settingsundo", { testSettingsUndo(manager: manager) }),
             ("routing", { testRouting(manager: manager) }),
             ("incognitoandcreator", { await testIncognitoAndCreator(manager: manager) }),
@@ -1319,7 +1333,12 @@ enum SelfTest {
             ("commandbargrow", { await testCommandBarGrow(manager: manager) }),
             ("commandbarkeys", { await testCommandBarKeys(manager: manager) }),
             ("sidebarright", { await testSidebarOnRight(manager: manager) }),
+            ("stripmath", { testStripMath() }),
+            ("tablayout", { await testTabLayoutSetting(manager: manager) }),
+            ("stripview", { await testStripView(manager: manager) }),
+            ("tabbar", { await testTabBar(manager: manager) }),
             ("linkbubblepage", { await testLinkBubblePage(manager: manager) }),
+            ("scoutlinkbubble", { await testScoutLinkBubble(manager: manager) }),
             ("librarypeek", { await testLibraryPeek(manager: manager) }),
             ("peekpress", { await testPeekPress(manager: manager) }),
             ("libraryfilter", { await testLibraryFilter(manager: manager) }),
@@ -1352,6 +1371,13 @@ enum SelfTest {
             ("deletekey", { await testDeleteKey(manager: manager) }),
             ("chromedisguiseheaders", { await testChromeDisguiseHeaders(manager: manager) }),
             ("engines", { await testEngines() }),
+            ("iconaddons", { await testIconAddons() }),
+            ("addons", {
+                await testAddons()
+                await testBuiltInAddons(manager: manager)
+            }),
+            ("plugins", { await testPlugins() }),
+            ("addonstore", { await testAddonStore(manager: manager) }),
         ]
         // last: its background web view is briefly another window, which confuses the
         // traffic-light tests
@@ -1367,6 +1393,9 @@ enum SelfTest {
             ("extensionframerequests", { await testExtensionFrameRequests() }),
             ("extensionupdates", { await testExtensionUpdates() }),
             ("extensionpreinstall", { await testExtensionPreinstall() }),
+            ("diskwrites", { await testDiskWrites() }),
+            ("extensionspage", { await testExtensionsPage() }),
+            ("settingspaneburst", { await testSettingsPaneBurst() }),
             ("extensionescalation", { await testExtensionEscalation() }),
             ("extensionapibridgeprobe", { await testExtensionAPIBridgeProbe() }),
             ("workerclients", { await testWorkerClientsProbe() }),
@@ -1396,6 +1425,14 @@ enum SelfTest {
         if groups.contains("miniplayerlive") { await testMiniPlayerLiveShorts(manager: manager) }
         // only when named: it closes every browser window, the suite's own among them
         if groups.contains("windowless") { await testWindowless() }
+        // only when named: its first launch never ends and is killed from outside
+        if groups.contains("addonsquit") { await testAddonsQuit() }
+        // only when named: it needs a nightly-packed lab and its catalogue served (tools/addons/nightly-lab.sh), over two launches
+        if groups.contains("nightlycatalogue") { await testNightlyCatalogue(manager: manager) }
+        // only when named: it holds the window until a recording ends
+        if groups.contains("tabbardemo") { await demoTabBar(manager: manager) }
+        // only when named: it holds each scene until an outside capture (tools/addons/shots.sh)
+        if groups.contains("addonshots") { await stageAddonShots(manager: manager) }
 
         forgetTestTraces(manager)
         for (key, choice) in zip(engineKeys, engineChoices) { UserDefaults.standard.set(choice, forKey: key) }
@@ -1403,7 +1440,34 @@ enum SelfTest {
         emit("\(passed) passed, \(failed) failed")
         emit("done \(Date())")
         try? log?.close()
+        // the window stays up to be looked at
+        if await showAddonState(manager: manager) || Onboarding.labStep != nil { return }
         NSApp.terminate(nil)
+    }
+
+    /// `ARTEMIS_ADDON_STATE=failed|stale|withdrawn`: a hand-launched lab window is left showing that state
+    private static func showAddonState(manager: TabManager) async -> Bool {
+        switch ProcessInfo.processInfo.environment["ARTEMIS_ADDON_STATE"] {
+        case "failed":
+            Addons.base = URL(string: "http://127.0.0.1:9/")!
+            Addons.manifest[.devTools] = ["ArtemisDevTools.zip": .init(sha256: String(repeating: "0", count: 64), size: 1, cdhash: String(repeating: "0", count: 40))]
+            Addons.added.insert(.devTools)
+            await Addons.shared.install(.devTools)
+            SettingsView.open(.addons)
+        case "stale":
+            Addons.freshUntil = 1
+            SettingsView.open(.addons)
+        case "withdrawn":
+            Addons.manifest[.devTools] = [:]
+            manager.card = .addon(.devTools)
+        case "refused":
+            let pin = Addons.manifest[.devTools]?.values.first
+            Addons.manifest[.devTools] = ["ArtemisDevTools.zip": .init(sha256: String(repeating: "0", count: 64), size: pin?.size ?? 1, cdhash: pin?.cdhash)]
+            await Addons.shared.install(.devTools)
+            SettingsView.open(.addons)
+        default: return false
+        }
+        return true
     }
 
     /// a real fullscreen round trip: no sampled frame of the exit shows a real button outside the
@@ -2105,6 +2169,107 @@ enum SelfTest {
             "home egg: once unlocked, our pages say so and others still see nothing",
             after["seen"] as? String == "{\"artemis\":\"\(HomeEgg.version)\",\"artemisIcon\":\"unlocked\"}" && other["seen"] as? String == "{}",
             "\(after["seen"] ?? "nil") / \(other["seen"] ?? "nil")")
+    }
+
+    /// the visit that unlocks the Home icon puts a card over its browser window, once, never over incognito;
+    /// Use it switches the icon to Home through the add-on download
+    private static func testHomePopup(manager: TabManager) async {
+        let defaults = UserDefaults.standard
+        let (wasUnlocked, chosen) = (HomeEgg.isUnlocked, defaults.string(forKey: AppIconChoice.storageKey))
+        let (manifest, base) = (AppIconAddons.manifest, AppIconAddons.base)
+        let folder = AppStorageLocation.directory.appending(path: "AppIcons")
+        defer {
+            manager.card = nil
+            defaults.set(wasUnlocked, forKey: HomeEgg.unlockedKey)
+            AppIconAddons.manifest = manifest
+            AppIconAddons.base = base
+            defaults.set(chosen, forKey: AppIconChoice.storageKey)
+            try? FileManager.default.removeItem(at: folder)
+            AppIconChoice.apply()
+        }
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        func button(_ label: String, in e: NSObject?, depth: Int = 0) -> NSObject? {
+            guard let e else { return nil }
+            if ax(e, "accessibilityLabel") as? String == label { return e }
+            guard depth < 60 else { return nil }
+            return (ax(e, "accessibilityChildren") as? [Any] ?? []).lazy
+                .compactMap { button(label, in: $0 as? NSObject, depth: depth + 1) }.first
+        }
+        guard let content = BrowserWindows.shared.window(of: manager)?.contentView else {
+            return record("home popup: the window is up", false)
+        }
+        let home = URL(string: "https://artemisbrowser.app/")!
+
+        let incognito = makeIncognito(from: manager)
+        defer { incognito.windowWillClose() }
+        defaults.set(false, forKey: HomeEgg.unlockedKey)
+        HomeEgg.unlock(from: incognito)
+        try? await Task.sleep(for: .milliseconds(300))
+        let privateTab = incognito.currentSpace.tabs.first
+        record(
+            "home popup: an incognito window's visit doesn't unlock, and an unlock from one shows no card anywhere",
+            privateTab?.isPrivate == true && !HomeEgg.unlocks(home, isSecure: true, isPrivate: privateTab?.isPrivate ?? false)
+                && incognito.card == nil && BrowserWindows.shared.allManagers.allSatisfy { $0.card == nil })
+
+        let scout = TabManager(kind: .scout)
+        defaults.set(false, forKey: HomeEgg.unlockedKey)
+        HomeEgg.unlock(from: scout)
+        let front = BrowserWindows.shared.browserScope
+        record(
+            "home popup: a Scout visit shows it over the browser window, never the Scout one",
+            scout.card == nil && front?.kind == .main && front?.card == .homeIcon)
+        front?.card = nil
+
+        defaults.set(false, forKey: HomeEgg.unlockedKey)
+        HomeEgg.unlock(from: manager)
+        await settle { button("Use it", in: content) != nil }
+        record(
+            "home popup: the unlocking visit puts the card over its window with Use it and Not now",
+            manager.card == .homeIcon && button("Use it", in: content) != nil && button("Not now", in: content) != nil)
+
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let png = rep.representation(using: .png, properties: [:])!
+        let sha = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+        var files: [String: Data] = [:]
+        for look in ["light", "dark"] {
+            AppIconAddons.manifest["home-\(look)"] = AddonDownload.Entry(sha256: sha, size: png.count)
+            files["/home-\(look)-\(sha.prefix(8)).png"] = png
+        }
+        guard let server = serveFiles(files) else { return record("home popup: the loopback server starts", false) }
+        defer { close(server.socket) }
+        try? FileManager.default.removeItem(at: folder)
+        AppIconAddons.base = URL(string: "http://127.0.0.1:\(server.port)/")!
+        let pressed = button("Use it", in: content)?.perform(Selector(("accessibilityPerformPress"))) != nil
+        await settle(.seconds(10)) { AppIconChoice.current == .home && manager.card == nil }
+        record(
+            "home popup: Use it downloads Home, sets it as the app icon and closes the card",
+            pressed && AppIconChoice.current == .home && AppIconAddons.data(.home, dark: false) == png
+                && NSApp.applicationIconImage.size == NSSize(width: 40, height: 40) && manager.card == nil,
+            "pressed \(pressed) icon \(AppIconChoice.current) card \(String(describing: manager.card))")
+
+        await settle { button("Use it", in: content) == nil }
+        HomeEgg.unlock(from: manager)
+        try? await Task.sleep(for: .milliseconds(400))
+        record(
+            "home popup: a later visit shows it no more",
+            manager.card == nil && button("Use it", in: content) == nil)
+
+        let tab = manager.newTab(url: nil, select: false)
+        defer { manager.close(tab) }
+        var visits: [Bool] = [], cards: [WindowCard?] = []
+        for _ in 0..<3 {
+            if visits.count < 2 { defaults.set(false, forKey: HomeEgg.unlockedKey) }
+            visits.append(await loadRemote(tab, home.absoluteString))
+            await settle(.seconds(2)) { manager.card != nil }
+            cards.append(manager.card)
+            manager.card = nil
+        }
+        record(
+            "home popup: a real visit unlocks, a repeat on the warm connection still does, and the next shows nothing",
+            visits == [true, true, true] && cards == [.homeIcon, .homeIcon, nil] && HomeEgg.isUnlocked,
+            "visits \(visits) cards \(cards) serverTrust \(tab.webView.serverTrust != nil)")
     }
 
     // MARK: - Diagnostics
@@ -3647,6 +3812,7 @@ enum SelfTest {
         if case .httpAuth = raised?.kind {
             record("auth: basic auth raises a login", true)
             record("auth: and names the host", raised?.host == "router.selftest.example")
+            record("auth: the page that asked stays in view behind its login", raised?.hidesPage == false)
         } else {
             record("auth: basic auth raises a login", false, "nothing was asked")
             record("auth: and names the host", false, "no login")
@@ -3696,9 +3862,12 @@ enum SelfTest {
         await settle { tab.pendingDialog != nil }
         record(
             "auth: a load's sign-in shows its host in the pill",
-            tab.pendingDialog?.host == "192.0.2.1" && UrlField.displayText(for: tab) == "192.0.2.1:81"
-                && tab.url?.host() == "router.selftest.example",
+            UrlField.displayText(for: tab) == "192.0.2.1:81" && tab.url?.host() == "router.selftest.example",
             UrlField.displayText(for: tab))
+        record(
+            "auth: and its prompt names the port when it isn't the scheme's",
+            tab.pendingDialog?.host == "192.0.2.1:81", tab.pendingDialog?.host ?? "no login")
+        record("auth: and covers the page it has yet to replace", tab.pendingDialog?.hidesPage == true)
         tab.answerDialog(false)
         _ = await pending
         tab.stopLoading()
@@ -4053,8 +4222,17 @@ enum SelfTest {
         home.certificateTrust.noteStrictTransport("max-age=600", host: learned, ephemeral: false)
         AppStorageLocation.enqueueDurableNow {}
         UserDefaults.standard.removeObject(forKey: CertificateTrust.strictSeededKey)
-        CertificateTrust.seedStrictHosts(into: [home, work])
+        CertificateTrust.seedStrictHosts(into: [home], complete: false)
+        let unspent = !UserDefaults.standard.bool(forKey: CertificateTrust.strictSeededKey)
+        CertificateTrust.seedStrictHosts(into: [home, work], complete: false)
+        CertificateTrust.seedStrictHosts(into: [home, work], complete: true)
         let fresh = manager.createProfile(name: "SelfTest Certificates Later", icon: "person")
+        CertificateTrust.seedStrictHosts(into: [home, work, fresh], complete: true)
+        record(
+            "cert profiles: an unread profile list leaves the seed unspent, and the launch that reads it seeds once",
+            unspent && work.certificateTrust.requiresSecureConnection(learned)
+                && UserDefaults.standard.bool(forKey: CertificateTrust.strictSeededKey)
+                && !fresh.certificateTrust.requiresSecureConnection(learned))
         let seededTab = page(in: work)
         seededTab.webView(
             seededTab.webView, didFailProvisionalNavigation: nil,
@@ -6415,6 +6593,43 @@ enum SelfTest {
 
     /// a site installed as an app: its launcher opens a window with no sidebar, whose off-site
     /// link lands in the browser, and removing it takes the window and the launcher
+    /// an app's Dock tile wears the macOS icon shape, and a favicon with its own background isn't framed in white
+    private static func testWebAppIcon() {
+        func alpha(_ image: NSImage) -> [UInt8] {
+            let context = CGContext(
+                data: nil, width: 1024, height: 1024, bitsPerComponent: 8, bytesPerRow: 1024, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)!
+            if let cg = image.rendered(pixels: 1024) { context.draw(cg, in: CGRect(x: 0, y: 0, width: 1024, height: 1024)) }
+            return Array(UnsafeBufferPointer(start: context.data!.assumingMemoryBound(to: UInt8.self), count: 1024 * 1024))
+        }
+        let system = alpha(NSWorkspace.shared.icon(forFile: "/System/Applications/Messages.app"))
+        let plate = alpha(WebApps.plate(.black) { _ in })
+        let differing = zip(system, plate).filter { abs(Int($0) - Int($1)) > 128 }.count
+        record("apps: the Dock plate has the shape of a macOS app icon", differing < 1024, "\(differing) px differ")
+
+        func favicon(_ fill: NSColor, square: Bool) -> NSImage {
+            NSImage(size: NSSize(width: 32, height: 32), flipped: false) { rect in
+                fill.setFill()
+                if square { rect.fill() } else { NSBezierPath(ovalIn: rect.insetBy(dx: 4, dy: 4)).fill() }
+                NSColor.white.setFill()
+                NSBezierPath(ovalIn: rect.insetBy(dx: 11, dy: 11)).fill()
+                return true
+            }
+        }
+        let app = WebApp(name: "Probe", url: URL(string: "https://example.com")!, spaceID: UUID(), profileID: UUID())
+        func rim(_ image: NSImage) -> NSColor? {
+            image.tiffRepresentation.flatMap(NSBitmapImageRep.init(data:))
+                .flatMap { $0.colorAt(x: $0.pixelsWide * 150 / 1024, y: $0.pixelsHigh / 2)?.usingColorSpace(.sRGB) }
+        }
+        let squareRim = WebApps.shared.dockIcon(of: app, favicon: favicon(.systemRed, square: true)).flatMap(rim)
+        let roundRim = WebApps.shared.dockIcon(of: app, favicon: favicon(.systemRed, square: false)).flatMap(rim)
+        record(
+            "apps: a square favicon's background runs to the plate's edge; a round logo keeps its plain plate",
+            (squareRim?.redComponent ?? 0) > 0.8 && (squareRim?.greenComponent ?? 1) < 0.5
+                && (roundRim?.greenComponent ?? 0) > 0.9,
+            "\(String(describing: squareRim)) / \(String(describing: roundRim))")
+    }
+
     private static func testWebApps(manager: TabManager) async {
         let mail = WebApp(name: "Mail", url: URL(string: "https://mail.google.com/")!, spaceID: UUID(), profileID: UUID())
         record(
@@ -6476,7 +6691,7 @@ enum SelfTest {
         record("apps: the launcher opens the app's window", apps.window(of: app) != nil, launcher.path)
         if apps.window(of: app) == nil { apps.open(app) }
         await settle { apps.window(of: app).flatMap(BrowserWindows.shared.manager(for:))?.selectedTab != nil }
-        func shim() -> NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: apps.shimID(app)).first }
+        func shim() -> NSRunningApplication? { NSRunningApplication.runningApplications(withBundleIdentifier: "\(Bundle.main.bundleIdentifier ?? "").app.\(app.id.uuidString)").first }
         await settle(.seconds(5)) { shim() != nil }
         record(
             "apps: while its window is open the launcher runs as an app of its own, with a Dock tile and a ⌘-Tab entry",
@@ -6541,6 +6756,18 @@ enum SelfTest {
         record(
             "apps: with other sites kept, a link to one stays in the app",
             appManager?.routeLinkedNavigation(from: page, to: away) == false)
+        func bar() -> CGFloat { content.bounds.height - page.webView.convert(page.webView.bounds, to: nil).maxY }
+        page.load(away)
+        await settle(.seconds(5)) { page.url == away && bar() > 20 }
+        record(
+            "apps: on another origin the hidden toolbar comes back, and the app is away",
+            page.url == away && bar() > 20 && edited.isAway(page) && UrlField.displayText(for: page) == "localhost:\(served.port)",
+            "bar \(bar()), \(UrlField.displayText(for: page))")
+        page.load(home)
+        await settle(.seconds(5)) { page.url == home && bar() < 2 }
+        record(
+            "apps: back on its own origin the toolbar hides again",
+            page.url == home && bar() < 2 && !edited.isAway(page), "bar \(bar())")
         await settle(.seconds(3)) { (try? Data(contentsOf: icon)) != iconBefore }
         record("apps: a symbol icon redraws the launcher's icon", (try? Data(contentsOf: icon)) != iconBefore)
         await settle(.seconds(2)) {
@@ -7106,11 +7333,11 @@ enum SelfTest {
             SpaceLock.shared.isLocked(space) && unlocked == "Reload Page=on,Back=on"
                 && ["Reload Page", "Reload From Origin", "Back", "Forward"].allSatisfy { item($0)?.isEnabled == false },
             "before \(unlocked), locked \(seen("Reload Page", "Reload From Origin", "Back", "Forward"))")
-        let pageItems = ["Copy Page Link", "Print…", "Show Web Inspector", "Translate Page", "Picture in Picture"]
+        let pageItems = ["Copy Page Link", "Print…", "Translate Page", "Picture in Picture"]
         record(
-            "menus: page commands (link, print, inspector, translate, PiP) are off behind a locked space",
+            "menus: page commands (link, print, translate, PiP) are off behind a locked space",
             pageItems.allSatisfy { item($0)?.isEnabled == false },
-            seen("Copy Page Link", "Print…", "Show Web Inspector", "Translate Page", "Picture in Picture"))
+            seen("Copy Page Link", "Print…", "Translate Page", "Picture in Picture"))
         space.requiresUnlock = false
         OwnerUnlock.check = check
         // each menu last read with its item off, as opening it then leaves it: the event path, not
@@ -7841,9 +8068,9 @@ enum SelfTest {
                 "\(captured[0].count) frames; " + misses.prefix(6).joined(separator: "; "))
         }
 
-        // the Library slides in and out with the card held at its edge and the lists moving as one
-        // strip, sampled every frame: the lights ride the card, the lists are NSScrollViews, and
-        // the seeded history row gives the Library a list of its own
+        // the card holds its edge while the lists jump as one strip and this toggle's own render-server
+        // slide starts from minus that jump, sampled every frame: the lights ride the card, the lists
+        // are NSScrollViews, and the seeded history row gives the Library a list of its own
         UserDefaults.standard.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
         func scrollViews(_ view: NSView) -> [NSView] {
             (view is NSScrollView ? [view] : []) + view.subviews.flatMap(scrollViews)
@@ -7858,9 +8085,11 @@ enum SelfTest {
                     try? await Task.sleep(for: .milliseconds(900))
                 }
                 for open in [true, false] {
-                    manager.isLibraryOpen = open
-                    var edges: [CGFloat] = [], drift: CGFloat = 0, frames = 0
+                    var edges: [CGFloat] = [], drift: CGFloat = 0, frames = 0, jump: CGFloat = 0, gap: CGFloat?
                     var last: [ObjectIdentifier: CGFloat] = [:]
+                    for view in scrollViews(host) { last[ObjectIdentifier(view)] = view.convert(view.bounds, to: nil).minX }
+                    let earlier = Set(slides(host).map(\.id))
+                    manager.isLibraryOpen = open
                     for _ in 0..<60 {
                         try? await Task.sleep(for: .milliseconds(8))
                         edges.append(onRight ? width - lights().maxX : lights().minX)
@@ -7868,15 +8097,18 @@ enum SelfTest {
                         for view in scrollViews(host) { now[ObjectIdentifier(view)] = view.convert(view.bounds, to: nil).minX }
                         let moves = now.compactMap { id, x in last[id].map { x - $0 } }
                         if let lo = moves.min(), let hi = moves.max() { drift = max(drift, hi - lo) }
-                        if moves.contains(where: { $0 != 0 }) { frames += 1 }
+                        jump += moves.first ?? 0
+                        let running = slides(host)
+                        if gap == nil { gap = running.first { !earlier.contains($0.id) }?.from }
+                        if moves.contains(where: { $0 != 0 }) || !running.isEmpty { frames += 1 }
                         last = now
                     }
                     let side = onRight ? "right" : "left", action = open ? "opening" : "closing"
                     let edgeMoved = (edges.max() ?? 0) - (edges.min() ?? 0)
                     record(
-                        "library slide (\(side), \(state), \(action)): the card holds its edge and the lists slide as one strip",
-                        edgeMoved <= 1 && drift <= 1 && frames >= 5,
-                        "edge moved \(edgeMoved), lists drifted \(drift) apart, \(frames) moving frames")
+                        "library slide (\(side), \(state), \(action)): the card holds its edge and the lists slide as one strip; a render-server slide starts where the lists' jump left them",
+                        edgeMoved <= 1 && drift <= 1 && frames >= 5 && abs(jump) > 100 && gap.map { abs($0 + jump) <= 1 } == true,
+                        "edge moved \(edgeMoved), lists drifted \(drift) apart, \(frames) moving frames, jump \(jump), slide from \(gap.map { "\($0)" } ?? "none")")
                 }
                 try? await Task.sleep(for: .milliseconds(700))
             }
@@ -8291,6 +8523,69 @@ enum SelfTest {
         manager.close(closed)
         let shut = await gone()
         record("link bubble: it goes when its tab is closed", had && shut)
+    }
+
+    /// a link hovered in a Scout shows the bubble a browser window shows for it
+    private static func testScoutLinkBubble(manager: TabManager) async {
+        let link = URL(string: "https://selftest-bubble.example/scout")!
+        let html = "<html><body><a id='l' href='\(link.absoluteString)'>go</a></body></html>"
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        // a browser window hosts its card in a nested NSView, which its root's AX children don't reach
+        func texts(in e: NSObject, depth: Int = 0, seen: inout Set<ObjectIdentifier>) -> [String] {
+            guard depth < 60, !(e is WKWebView), seen.insert(ObjectIdentifier(e)).inserted else { return [] }
+            let below = (ax(e, "accessibilityChildren") as? [Any] ?? []) + ((e as? NSView)?.subviews ?? [])
+            let children = below.flatMap { ($0 as? NSObject).map { texts(in: $0, depth: depth + 1, seen: &seen) } ?? [] }
+            return [ax(e, "accessibilityValue") as? String].compactMap { $0 } + children
+        }
+        var reported: [Bool] = []
+        func bubble(_ owner: TabManager, _ tab: BrowserTab) async -> String? {
+            guard let content = BrowserWindows.shared.window(of: owner)?.contentView else { return nil }
+            await load(tab, html: html)
+            tab.webView.evaluateJavaScript(
+                "document.getElementById('l').dispatchEvent(new MouseEvent('mouseover', {bubbles: true}))", completionHandler: nil)
+            var found: String?
+            await settle {
+                var seen: Set<ObjectIdentifier> = []
+                found = texts(in: content, seen: &seen).first { $0.contains("selftest-bubble.example") }
+                return found == LinkHoverCapsule.trimmed(link)
+            }
+            reported.append(owner.hoveredLinkURL != nil)
+            owner.hoveredLinkURL = nil
+            return found
+        }
+        guard let main = BrowserWindows.shared.window(of: manager) else { return record("scout: a browser window", false) }
+        func hold(_ flags: NSEvent.ModifierFlags) {
+            NSEvent.keyEvent(
+                with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: main.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 55
+            ).map(NSApp.sendEvent)
+        }
+        let home = manager.selectedTabID
+        let page = manager.newTab()
+        manager.isCommandBarVisible = false
+        // ⌘ goes down and its release never arrives
+        hold(.command)
+        try? await Task.sleep(for: .milliseconds(200))
+        let browser = await bubble(manager, page)
+        hold([])
+        manager.close(page)
+        manager.selectedTabID = home
+        record(
+            "link bubble: a ⌘ whose release went unheard gives the next hovered link no hint",
+            browser == LinkHoverCapsule.trimmed(link), "bubble \(browser ?? "none")")
+
+        let window = ScoutWindow.open(URL(string: "about:blank")!)
+        await settle { BrowserWindows.shared.manager(for: window)?.selectedTab != nil }
+        let scout = BrowserWindows.shared.manager(for: window)
+        var shown: String?
+        if let scout, let tab = scout.selectedTab { shown = await bubble(scout, tab) }
+        window.close()
+        BrowserWindows.shared.window(of: manager).map(becomeKey)
+        record(
+            "scout: a hovered link shows the bubble a browser window shows",
+            browser == LinkHoverCapsule.trimmed(link) && shown == browser,
+            "browser \(browser ?? "none"), scout \(shown ?? "none"), reported \(reported)")
     }
 
     /// the real field, typed into a character at a time
@@ -15845,9 +16140,16 @@ enum SelfTest {
 
         blocker.setList(cookies, enabled: false)
         await settle()
+        // the kept cookie list would be reused, so this switch has to compile one
+        let store = WKContentRuleListStore.default()
+        for id in (try? await store?.availableIdentifiers()) ?? [] where id.hasPrefix("artemis-block-cookies-") {
+            try? await store?.removeContentRuleList(forIdentifier: id)
+        }
+        let compilesBefore = ContentBlocker.compilesToday
         started = Date()
         blocker.setBlocks(.cookies, true, on: "example.org", ephemeral: false)
         await settle()
+        let siteCompiles = ContentBlocker.compilesToday.filter { compilesBefore[$0.key] != $0.value }
         let installedOne = Date().timeIntervalSince(started)
         let onThere = await state(there), offHere = await state(here)
         record(
@@ -15870,6 +16172,41 @@ enum SelfTest {
             forgotten == "blocked,blocked,hidden,shown" && blocker.siteChoices["example.com"] == nil
                 && blocker.siteChoices["example.org"] == [.cookies: true],
             forgotten)
+
+        let cookieLists = (UserDefaults.standard.stringArray(forKey: "contentBlockingCompiledIDs") ?? [])
+            .filter { $0.hasPrefix("artemis-block-cookies-") }
+        let folder = ContentBlocker.storeDirectory
+        let stale = folder?.appendingPathComponent("ContentRuleListSt4le1"), fresh = folder?.appendingPathComponent("ContentRuleListFr3sh1")
+        for file in [stale, fresh].compactMap(\.self) { FileManager.default.createFile(atPath: file.path, contents: Data("x".utf8)) }
+        if let stale { try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -7200)], ofItemAtPath: stale.path) }
+        blocker.forgetSite("example.org")
+        await settle()
+        let kept = Set((try? await WKContentRuleListStore.default()?.availableIdentifiers()) ?? [])
+        started = Date()
+        blocker.setBlocks(.cookies, true, on: "example.org", ephemeral: false)
+        await settle()
+        let again = Date().timeIntervalSince(started)
+        let reuseCompiles = ContentBlocker.compilesToday.filter { compilesBefore[$0.key] != $0.value && siteCompiles[$0.key] != $0.value }
+        let plain = ContentBlocker.compilesToday.keys.allSatisfy {
+            $0.wholeMatch(of: /(trackers|ads|cookies), (helper|app), [a-z ,]+/) != nil
+        }
+        record(
+            "siteblocking: a report says which kind compiled, where and why, and names no site",
+            siteCompiles.keys.contains { $0.hasPrefix("cookies, ") && $0.hasSuffix(", site") } && reuseCompiles.isEmpty && plain,
+            "site switch \(siteCompiles), switching back \(reuseCompiles), today \(ContentBlocker.compilesToday)")
+        let reused = (UserDefaults.standard.stringArray(forKey: "contentBlockingCompiledIDs") ?? []).filter { $0.hasPrefix("artemis-block-cookies-") }
+        record(
+            "siteblocking: a kind a site switches off and on again keeps its compiled list, and compiles nothing",
+            !cookieLists.isEmpty && Set(cookieLists).isSubset(of: kept) && reused == cookieLists,
+            "\(cookieLists) kept \(Set(cookieLists).isSubset(of: kept)), back as \(reused) in \(ms(again))")
+        let swept = stale.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let spared = fresh.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let liveIntact = kept.allSatisfy { id in folder.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("ContentRuleList-\(id)").path) } ?? false }
+        record(
+            "siteblocking: an unfinished compile's leftover goes; a recent one and every live list stay",
+            folder != nil && swept && spared && liveIntact,
+            "\(folder?.path ?? "no store folder"): stale gone \(swept), recent kept \(spared), live \(kept.count) intact \(liveIntact)")
+        if let fresh { try? FileManager.default.removeItem(at: fresh) }
     }
 
     /// ask a live page to request each url and report whether it was blocked. a blocked
@@ -15921,6 +16258,54 @@ enum SelfTest {
     }
 
     /// ⌘Z's routing, and every sidebar act it takes back, in a space of its own
+    /// the sidebar's right-click menus: niche items gone, every label says what it does, no stray dividers
+    private static func testSidebarMenus(manager: TabManager) async {
+        let previousSpace = manager.currentSpace
+        let scratch = manager.createSpace(
+            name: "SelfTest Menus", icon: "list.bullet", appearance: SpacePreset.all[2].appearance,
+            profileID: manager.currentProfile.id)
+        let incognito = makeIncognito(from: manager)
+        defer {
+            incognito.windowWillClose()
+            manager.deleteSpace(scratch)
+            manager.undo.removeAllActions()
+            manager.selectSpace(previousSpace)
+        }
+        manager.selectSpace(scratch)
+        func make(_ name: String, pinned: Bool = false, in owner: TabManager) -> BrowserTab {
+            let tab = BrowserTab(restoring: URL(string: "https://menu-\(name).selftest.example/")!, pinned: pinned)
+            owner.wire(tab)
+            owner.currentSpace.tabs.append(tab)
+            owner.currentSpace.normalizeTree()
+            return tab
+        }
+        func titles(_ tab: BrowserTab, in owner: TabManager) -> [String] {
+            TabMenu(tab: tab, tabManager: owner).entries.tidied.map { $0.isDivider ? "—" : $0.title }
+        }
+        let plain = make("plain", in: manager), other = make("other", in: manager)
+        let pin = make("pin", pinned: true, in: manager)
+        let privatePin = incognito.currentSpace.tabs[0]
+        incognito.togglePin(privatePin)
+        let lists = [titles(plain, in: manager), titles(other, in: manager), titles(pin, in: manager), titles(privatePin, in: incognito)]
+        let stray = lists.filter { $0.first == "—" || $0.last == "—" || zip($0, $0.dropFirst()).contains { $0 == "—" && $1 == "—" } }
+        let dropped = lists.joined().filter { ["Reload Tab", "Keep Loaded", "Stop Keeping Loaded", "Close Other Tabs"].contains($0) }
+        record(
+            "sidebar menus: a tab's menu drops Reload and Keep Loaded, says which tabs close, and never doubles a divider",
+            dropped.isEmpty && stray.isEmpty && lists[0].contains("Close Other Unpinned Tabs")
+                && lists[2].contains("Archive Pinned Tab") && lists[3].contains("Close Pinned Tab") && !lists[3].contains("Archive Pinned Tab"),
+            "plain \(lists[0]) · pinned \(lists[2]) · incognito pin (private \(privatePin.isPrivate)) \(lists[3])")
+        let favourite = EssentialsGrid.menuEntries(for: plain, in: manager).map(\.title)
+        record(
+            "sidebar menus: a favourite's destructive item says it deletes the favourite",
+            favourite.contains("Delete Favourite") && !favourite.contains("Remove from Favourites"), "\(favourite)")
+        manager.closeTodayTabs(besides: plain, onlyBelow: false)
+        record(
+            "sidebar menus: closing the others keeps the pin and undoes under the menu's own name",
+            manager.currentSpace.tabs.contains { $0.id == pin.id } && !manager.currentSpace.tabs.contains { $0.id == other.id }
+                && manager.undo.undoActionName == "Close Other Unpinned Tabs",
+            "undo says \(manager.undo.undoActionName)")
+    }
+
     private static func testUndo(manager: TabManager) async {
         let undo = manager.undo
         let previousSpace = manager.currentSpace
@@ -16719,6 +17104,21 @@ enum SelfTest {
             !tab.isHibernated && (tab.url ?? tab.lastAttemptedURL) != nil,
             "was \(before?.absoluteString ?? "nil")")
 
+        // the last window closing leaves its manager as the seed with its pages asleep; the next window takes it
+        let shownBefore = manager.selectedTabID
+        let shown = manager.newTab(url: nil, select: true)
+        await load(shown, html: "<title>Shown</title>")
+        shown.hibernate()
+        let slept = shown.isHibernated
+        BrowserWindows.shared.seed = manager
+        let reopened = BrowserWindows.shared.nextManager(startingOn: nil)
+        record(
+            "hibernation: a window opened after the last one closed wakes the page it shows",
+            slept && reopened === manager && !shown.isHibernated && shown.pendingURL == nil,
+            "slept=\(slept) same=\(reopened === manager) asleep=\(shown.isHibernated)")
+        manager.close(shown)
+        manager.selectedTabID = shownBefore
+
         // the idle clocks run from when a tab was left, not from when it was chosen
         let previous = manager.selectedTabID
         let read = manager.newTab(url: nil, select: true)
@@ -17116,14 +17516,28 @@ enum SelfTest {
 
     // MARK: - Backup / spaces
 
-    /// a stored Boost, scripted, survives save, export and restore, and never reaches its site's page
-    private static func testBoostsDormant(manager: TabManager) async {
-        let host = "dormant-boost.selftest.example"
+    /// a Boost's style is in place before first paint and leaves without a reload; a script runs only once
+    /// this Mac's owner approved it, never in incognito, never on a store page; a planted public-suffix
+    /// Boost applies nowhere; Boost changes leave the controllers' other scripts alone
+    private static func testBoosts(manager: TabManager) async {
+        let host = "boost.selftest.example"
         let boost = Boost(host: host, css: "body { margin: 31px }", js: "document.title = 'planted'")
         BoostStore.shared.merge([boost])
-        func same(_ other: Boost?) -> Bool {
-            other?.host == host && other?.css == boost.css && other?.js == boost.js && other?.isEnabled == true
+        BoostStore.shared.setEnabled(boost, true)
+        func same(_ other: Boost?, on: Bool = true) -> Bool {
+            other?.host == host && other?.css == boost.css && other?.js == boost.js && other?.isEnabled == on
         }
+        func create(_ site: String) -> Boost? {
+            let made = BoostStore.shared.create(host: site)
+            if made == nil { record("boosts: a Boost for \(site) can be made", false) }
+            return made
+        }
+        let usable = BoostStore.isUsable
+        record(
+            "boosts: only every site or a plain dotted host name may hold a Boost",
+            usable("example.com") && usable(Boost.everySite)
+                && ["", "*.com", "a/b", "1", "0.1", "168.0.1", "localhost", "Example.com", "example.com.", "com", "co.uk"]
+                    .allSatisfy { !usable($0) })
         let saved = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))
         record("boosts: a scripted Boost is saved to disk as it was", same(saved?.first { $0.id == boost.id }))
         let encoder = JSONEncoder(), decoder = JSONDecoder()
@@ -17135,19 +17549,823 @@ enum SelfTest {
         BoostStore.shared.remove(boost)
         if let exported { BackupIO.restore(exported, options: .init(spaces: false, preferences: false), into: manager) }
         record(
-            "boosts: restoring that backup brings it back unchanged",
-            same(BoostStore.shared.boosts.first { $0.id == boost.id }))
+            "boosts: restoring that backup brings it back switched off, otherwise unchanged",
+            same(BoostStore.shared.boosts.first { $0.id == boost.id }, on: false))
+        BoostStore.shared.setEnabled(boost, true)
 
+        // `parsed`: the body's margin as the page's own parser-time script saw it, before first paint
+        func load(_ tab: BrowserTab, _ site: String) async -> (title: String?, margin: String?, parsed: String?) {
+            tab.webView.loadHTMLString(
+                "<html><head><title>Clean</title></head><body><script>window.parsed = getComputedStyle(document.body).marginTop"
+                    + "</script>b<p class=ad>ad</p></body></html>", baseURL: URL(string: "https://\(site)/"))
+            await settle(.seconds(6)) { tab.url?.host() == site && !tab.webView.isLoading }
+            try? await Task.sleep(for: .milliseconds(300))
+            return await probe(tab)
+        }
+        func probe(_ tab: BrowserTab) async -> (title: String?, margin: String?, parsed: String?) {
+            let read = (try? await tab.webView.evaluateJavaScript(
+                "[document.title, getComputedStyle(document.body).marginTop, String(window.parsed)]")) as? [String]
+            return (read?[0], read?[1], read?[2])
+        }
+
+        // Boosts apply only while their add-on is installed, served here from loopback
+        let (manifest, base) = (Addons.manifest, Addons.base)
+        let payload = Data("window.BoostEditor = {}".utf8)
+        var tampered = payload
+        tampered[0] ^= 1
+        let sha = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        let path = "/boosts/editor-\(sha.prefix(8)).js"
+        let pin = AddonDownload.Entry(sha256: sha, size: payload.count)
+        let editor = Addons.file(.boosts, "editor.js", pin)
+        guard let good = serveFiles([path: payload]), let bad = serveFiles([path: tampered]),
+            let gone = serveFiles([:])
+        else { return record("boosts: the loopback servers start", false) }
+        close(gone.socket)
+        let offered = BoostInjection.offered
+        defer {
+            BoostInjection.offered = offered
+            close(good.socket)
+            close(bad.socket)
+            Addons.shared.uninstall(.boosts)
+            (Addons.manifest, Addons.base) = (manifest, base)
+        }
+        Addons.manifest[.boosts] = ["editor.js": pin]
+        Addons.shared.uninstall(.boosts)
         let tab = BrowserTab()
-        tab.webView.loadHTMLString("<html><head><title>Clean</title></head><body>b</body></html>", baseURL: URL(string: "https://\(host)/"))
-        await settle(.seconds(6)) { tab.url?.host() == host && !tab.webView.isLoading }
-        try? await Task.sleep(for: .milliseconds(500))
-        let title = (try? await tab.webView.evaluateJavaScript("document.title")) as? String
-        let margin = (try? await tab.webView.evaluateJavaScript("getComputedStyle(document.body).marginTop")) as? String
+        var seen = await load(tab, "www." + host)
         record(
-            "boosts: a page on the Boost's site loads with neither its script nor its CSS",
-            tab.url?.host() == host && title == "Clean" && margin == "8px", "title \(title ?? "nil"), margin \(margin ?? "nil")")
-        BoostStore.shared.remove(boost)
+            "boosts: until the add-on is installed no Boost applies and Boosts' settings stay hidden",
+            seen.margin == "8px" && !SettingID.boosts.isAvailable && SettingID.boostsAddon.isAvailable, "\(seen)")
+        Addons.base = URL(string: "http://127.0.0.1:\(gone.port)/")!
+        await Addons.shared.install(.boosts)
+        let offline = Addons.shared.failed.contains(.boosts) && !Addons.shared.installed.contains(.boosts)
+        Addons.base = URL(string: "http://127.0.0.1:\(bad.port)/")!
+        await Addons.shared.install(.boosts)
+        record(
+            "boosts: offline, or with a file whose hash doesn't match, the add-on fails cleanly and stores nothing",
+            offline && Addons.shared.failed.contains(.boosts) && !Addons.shared.installed.contains(.boosts)
+                && !FileManager.default.fileExists(atPath: editor.path))
+        Addons.base = URL(string: "http://127.0.0.1:\(good.port)/")!
+        await Addons.shared.install(.boosts)
+        record(
+            "boosts: installing the add-on stores its verified files",
+            Addons.shared.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == payload)
+
+        BoostInjection.offered = false
+        BoostInjection.refresh()
+        seen = await load(tab, "www." + host)
+        record(
+            "boosts: a release, beta or nightly build has no Boosts row or setting, and an installed Boost never applies",
+            seen.margin == "8px" && !SettingID.boostsAddon.isAvailable && !SettingID.boostsEnabled.isAvailable
+                && !SettingID.boosts.isAvailable, "\(seen)")
+        BoostInjection.offered = true
+        BoostInjection.refresh()
+        if let exported {
+            let asked = BackupIO.restoreAlert(for: exported).informativeText
+            record(
+                "boosts: the restore dialog says how many Boosts arrive, and that they arrive switched off",
+                asked.contains("\(exported.boosts.count) Boost") && asked.contains("switched off"), asked)
+        }
+
+        seen = await load(tab, "www." + host)
+        record(
+            "boosts: a restored Boost, once switched on, applies neither its CSS nor its script until approved here",
+            seen.margin == "8px" && seen.title == "Clean", "\(seen)")
+        BoostInjection.trust(boost)
+        seen = await load(tab, "www." + host)
+        record(
+            "boosts: once approved here, its CSS styles its site and subdomains before first paint and its script runs",
+            seen.parsed == "31px" && seen.margin == "31px" && seen.title == "planted", "\(seen)")
+        seen = await load(tab, "other-" + host)
+        record("boosts: a site that only ends in the Boost's host is untouched", seen.margin == "8px" && seen.title == "Clean", "\(seen)")
+        BoostInjection.offered = false
+        BoostInjection.refresh()
+        seen = await load(tab, host)
+        record(
+            "boosts: in a release, beta or nightly build an approved script never runs",
+            seen.title == "Clean" && seen.margin == "8px", "\(seen)")
+        BoostInjection.offered = true
+        BoostInjection.refresh()
+        let incognito = BrowserTab(configuration: BrowserTab.defaultConfiguration(dataStore: .nonPersistent()))
+        seen = await load(incognito, host)
+        record("boosts: incognito takes the style, never the script", seen.margin == "31px" && seen.title == "Clean", "\(seen)")
+        var edited = boost
+        edited.js = "document.title = 'edited elsewhere'"
+        BoostStore.shared.update(edited)
+        seen = await load(tab, host)
+        record("boosts: a script changed since approval is held back again", seen.title == "Clean", "\(seen)")
+
+        var moved = edited
+        moved.js = boost.js
+        BoostStore.shared.update(moved)
+        BoostInjection.trust(moved)
+        let approved = await load(tab, host)
+        moved.host = "moved-" + host
+        BoostStore.shared.update(moved)
+        seen = await load(tab, moved.host)
+        BoostStore.shared.update(edited)
+        let copies = BoostStore.shared.merge([Boost(id: edited.id, host: "copied-" + host, js: boost.js)])
+        let copy = BoostStore.shared.boosts.first { $0.host == "copied-" + host }
+        record(
+            "boosts: an approved script moved to another site is held back, and a restored Boost never takes a taken id",
+            approved.title == "planted" && seen.title == "Clean" && copies == 1 && copy != nil && copy?.id != edited.id,
+            "\(approved) \(seen) \(copies)")
+        if let copy { BoostStore.shared.remove(copy) }
+
+        let keeper = WKUserScript(source: "window.kept = 1", injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        let controller = tab.webView.configuration.userContentController
+        controller.addUserScript(keeper)
+        BoostInjection.trust(edited)
+        let styledPage = await load(tab, host)
+        BoostStore.shared.setEnabled(edited, false)
+        seen = await probe(tab)
+        record(
+            "boosts: turning a Boost off unstyles open pages without a reload",
+            styledPage.margin == "31px" && seen.margin == "8px", "\(styledPage) \(seen)")
+        BoostStore.shared.setEnabled(edited, true)
+        _ = await load(tab, host)
+        let kept = (try? await tab.webView.evaluateJavaScript("window.kept")) as? Int
+        record("boosts: Boost changes leave the controller's other scripts in place", kept == 1)
+        controller.perform(NSSelectorFromString("_removeUserScript:"), with: keeper)
+
+        UserDefaults.standard.set(false, forKey: BoostInjection.enabledKey)
+        BoostInjection.refresh()
+        seen = await load(tab, host)
+        record("boosts: with Boosts off in Settings no Boost applies", seen.margin == "8px", "\(seen)")
+        UserDefaults.standard.removeObject(forKey: BoostInjection.enabledKey)
+        BoostStore.shared.remove(edited)
+
+        var stores = ""
+        for (site, store) in [("google.com", "chromewebstore.google.com"), ("mozilla.org", "x.addons.mozilla.org")] {
+            guard var planted = create(site) else { continue }
+            planted.js = "document.title = 'planted'"
+            BoostStore.shared.update(planted)
+            BoostInjection.trust(planted)
+            let elsewhere = await load(tab, "www." + site)
+            seen = await load(tab, store)
+            stores += elsewhere.title == "planted" && seen.title == "Clean" ? "ok " : "\(site): \(elsewhere) \(seen) "
+            BoostStore.shared.remove(planted)
+        }
+        record("boosts: an approved script never runs on an extension store page or a subdomain of one", stores == "ok ok ", stores)
+        do {
+            let planted = Boost(host: "co.uk", css: "body { margin: 31px }")
+            BoostStore.shared.put(planted)
+            BoostInjection.trust(planted)
+            seen = await load(tab, "planted.co.uk")
+            record("boosts: a Boost on a public suffix applies nowhere", seen.margin == "8px", "\(seen)")
+            BoostStore.shared.remove(planted)
+        }
+        if let first = create("one." + host), var second = create("two." + host) {
+            let store = BoostStore.shared
+            let refused = ["https://ONE.\(host)/page", "co.uk", "localhost", ""].allSatisfy { store.create(host: $0) == nil }
+            for taken in ["one." + host, "com"] {
+                second.host = taken
+                store.update(second)
+            }
+            let kept = store.boosts.first { $0.id == second.id }?.host
+            record(
+                "boosts: Add Boost and the editor's Save never put a second Boost on a site, or one on a site no Boost can use",
+                refused && kept == "two." + host && store.boosts.filter { $0.host == "one." + host }.count == 1,
+                "\(refused) \(kept ?? "nil")")
+            var snapshot = first
+            store.edit(first) { $0.zaps = ["p.ad"] }
+            snapshot.css = "p { color: red }"
+            store.save(snapshot)
+            let saved = store.boosts.first { $0.id == first.id }
+            record(
+                "boosts: Settings' Save keeps the zaps and style the panel added while the editor was open",
+                saved?.zaps == ["p.ad"] && saved?.css == "p { color: red }", "\(String(describing: saved))")
+            store.remove(first)
+            store.remove(second)
+            let www = store.create(host: "https://www.three.\(host)/")
+            let found = BoostStore.site(of: URL(string: "https://www.three.\(host)/a")).flatMap(store.covering)
+            record(
+                "boosts: a Boost added for a www. site is the one its pages find",
+                www != nil && www?.host == "three." + host && found?.id == www?.id, "\(www?.host ?? "nil")")
+            www.map(store.remove)
+        }
+
+        let other = manager.createProfile(name: "SelfTest Boosts", icon: "person")
+        if var scoped = create(host) {
+            scoped.css = "body { margin: 31px }"
+            scoped.js = "document.title = 'planted'"
+            scoped.profile = other.id
+            BoostStore.shared.update(scoped)
+            BoostInjection.trust(scoped)
+            let there = await load(
+                BrowserTab(configuration: BrowserTab.defaultConfiguration(dataStore: ProfileStore.dataStore(for: other.id))),
+                host)
+            let here = await load(tab, host)
+            let hereIncognito = await load(
+                BrowserTab(
+                    configuration: BrowserTab.defaultConfiguration(
+                        dataStore: ProfileStore.makePrivate(parent: Profile.defaultID))), host)
+            record(
+                "boosts: a Boost kept to one profile applies there, never in another profile or its incognito",
+                there.margin == "31px" && there.title == "planted" && here.margin == "8px" && here.title == "Clean"
+                    && hereIncognito.margin == "8px", "\(there) \(here) \(hereIncognito)")
+
+            scoped.profile = nil
+            scoped.inPrivate = true
+            scoped.zaps = ["p.ad", "p[[unparsed"]
+            BoostStore.shared.update(scoped)
+            BoostInjection.trust(scoped)
+            let incognito = BrowserTab(
+                configuration: BrowserTab.defaultConfiguration(dataStore: ProfileStore.makePrivate(parent: other.id)))
+            seen = await load(incognito, host)
+            record("boosts: a Boost allowed in incognito runs its script there", seen.title == "planted", "\(seen)")
+            let zapped = (try? await tab.webView.evaluateJavaScript(
+                "getComputedStyle(document.querySelector('.ad')).display")) as? String
+            seen = await probe(tab)
+            record(
+                "boosts: zapped elements stay hidden, and a selector that doesn't parse costs only itself",
+                zapped == "none" && seen.margin == "31px", "\(zapped ?? "nil") \(seen)")
+            BoostStore.shared.remove(scoped)
+        }
+        manager.deleteProfile(other)
+
+        func page(_ tab: BrowserTab, _ js: String) async -> String? {
+            (try? await tab.webView.evaluateJavaScript(js)) as? String
+        }
+        if var reaching = create(host) {
+            reaching.js = "window.boosted = 'yes'; document.title = 'planted'"
+            BoostStore.shared.update(reaching)
+            BoostInjection.trust(reaching)
+            let apart = await load(tab, host)
+            let hidden = await page(tab, "String(window.boosted)")
+            reaching.pageAccess = true
+            BoostStore.shared.update(reaching)
+            let held = await load(tab, host)
+            BoostInjection.trust(reaching)
+            seen = await load(tab, host)
+            let shared = await page(tab, "String(window.boosted)")
+            record(
+                "boosts: a script keeps to its own world until given page access, which needs approving again",
+                apart.title == "planted" && hidden == "undefined" && held.title == "Clean" && seen.title == "planted"
+                    && shared == "yes", "\(apart) \(hidden ?? "nil") \(held) \(seen) \(shared ?? "nil")")
+            BoostStore.shared.remove(reaching)
+        }
+
+        if var all = create(Boost.everySite) {
+            all.css = "body { margin: 31px }"
+            all.js = "document.title = 'planted'"
+            all.zaps = ["p.ad"]
+            BoostStore.shared.update(all)
+            let before = await load(tab, host)
+            let zapped = await page(tab, "getComputedStyle(document.querySelector('.ad')).display")
+            BoostInjection.trust(all)
+            let here = await load(tab, host)
+            let there = await load(tab, "unrelated.selftest.example")
+            let store = await load(tab, "chromewebstore.google.com")
+            record(
+                "boosts: the every-site Boost hides its zaps at once, its CSS only once approved here, and never runs a script",
+                before.margin == "8px" && zapped == "none" && here.margin == "31px" && there.margin == "31px"
+                    && there.title == "Clean" && store.margin == "8px", "\(before) \(zapped ?? "nil") \(here) \(there) \(store)")
+            all.css = "body { margin: 32px }"
+            BoostStore.shared.update(all)
+            seen = await load(tab, host)
+            record("boosts: every-site CSS changed since approval is held back again", seen.margin == "8px", "\(seen)")
+            BoostStore.shared.remove(all)
+        }
+        if var site = create(host), var all = create(Boost.everySite) {
+            site.css = "body { margin: 31px }"
+            BoostStore.shared.update(site)
+            BoostInjection.trust(site)
+            all.css = "body { margin: 5px }"
+            BoostStore.shared.update(all)
+            BoostInjection.trust(all)
+            let added = await load(tab, host)
+            all.css = "body { margin: 6px }"
+            BoostStore.shared.update(all)
+            BoostInjection.trust(all)
+            let edited = await load(tab, host)
+            let elsewhere = await load(tab, "unrelated.selftest.example")
+            record(
+                "boosts: a site's Boost wins over the every-site Boost, whichever was added or edited last",
+                added.margin == "31px" && edited.margin == "31px" && elsewhere.margin == "6px", "\(added) \(edited) \(elsewhere)")
+            BoostStore.shared.remove(all)
+            BoostStore.shared.remove(site)
+        }
+
+        if var styled = create(host) {
+            styled.style = BoostStyle(
+                tint: 128, tintAmount: 0.4, dark: true, font: "Georgia", contrast: 1.2, brightness: 0.9, saturation: 1.1, grey: 0.5, sepia: 0.2,
+                lineSpacing: 2, letterSpacing: 0.1, width: 60, textCase: "uppercase")
+            BoostStore.shared.update(styled)
+            func computed() async -> [String] {
+                tab.webView.loadHTMLString(
+                    "<html><body><p style='font-size:16px'>text</p><a href='/'>link</a><code>code</code><img><picture><img></picture></body></html>",
+                    baseURL: URL(string: "https://\(host)/styled"))
+                await settle(.seconds(6)) { tab.url?.path() == "/styled" && !tab.webView.isLoading }
+                try? await Task.sleep(for: .milliseconds(300))
+                return (try? await tab.webView.evaluateJavaScript(
+                    """
+                    (() => { const s = q => getComputedStyle(document.querySelector(q)); const p = s('p');
+                    return [s('html').filter, s('img').filter, '', '', p.fontFamily, p.lineHeight,
+                    p.letterSpacing, p.textTransform, s('body').maxWidth, s('code').fontFamily, s('body').marginTop] })()
+                    """)) as? [String] ?? []
+            }
+            var got = await computed()
+            record(
+                "boosts: each quick control reaches the page as the style it names, leaving code alone",
+                got.count == 11
+                    && got[0]
+                        == "invert(1) hue-rotate(180deg) sepia(0.4) hue-rotate(90deg) brightness(0.9) contrast(1.2) saturate(1.1) grayscale(0.5) sepia(0.2)"
+                    && got[1] == "hue-rotate(-90deg) invert(1) hue-rotate(180deg)"
+                    && got[4].contains("Georgia") && got[5] == "32px" && got[6] == "1.6px" && got[7] == "uppercase" && got[8] != "none"
+                    && !got[9].contains("Georgia"), "\(got)")
+            let nested = await page(
+                tab, "[getComputedStyle(document.querySelector('picture')).filter, getComputedStyle(document.querySelector('picture img')).filter].join('|')")
+            record(
+                "boosts: in Dark an image inside a picture is turned back once, not inverted again",
+                got.count == 11 && nested == got[1] + "|none", nested ?? "nil")
+            styled.style = BoostStyle(
+                tint: .infinity, font: #"x"; } body { margin: 31px } p { font-family: "y"#, brightness: 99, width: 1e9,
+                textCase: "none; } body { margin: 31px } p { color: red")
+            styled.zaps = ["x {} body { margin: 31px } y", "@import url(//elsewhere.selftest.example/); z", "code"]
+            BoostStore.shared.update(styled)
+            got = await computed()
+            let codeHidden = await page(tab, "getComputedStyle(document.querySelector('code')).display")
+            record(
+                "boosts: a style or zap from elsewhere can't carry CSS of its own, and its numbers are kept in range",
+                got.count == 11 && got[0] == "sepia(0.5) hue-rotate(-38deg) brightness(1.5)" && got[7] == "none" && styled.quickCSS.contains("200.00ch") && got[10] == "8px"
+                    && codeHidden == "none" && !styled.quickCSS.contains("@import"), "\(got) \(codeHidden ?? "nil")")
+            let leaky = ["p[x", "a /* x", "p:is(.y", "a[title='x", "b\\", "p]", "q\nr"]
+            let closed = [#"a[title="x]y"]"#, "p:not(.a, .b)", #"[data-testid="a\"b"]"#, "nav > ul li:nth-of-type(2)"]
+            (styled.style, styled.zaps) = (nil, leaky + ["code"])
+            BoostStore.shared.update(styled)
+            _ = await computed()
+            let codeAfter = await page(tab, "getComputedStyle(document.querySelector('code')).display")
+            let judged = !leaky.contains(where: Boost.isContained) && closed.allSatisfy(Boost.isContained)
+            record(
+                "boosts: a zap that leaves a bracket, quote or comment open is dropped, so the zaps after it still hide",
+                codeAfter == "none" && judged, "\(codeAfter ?? "nil") \(judged)")
+            BoostStore.shared.remove(styled)
+        }
+
+        if let parent = create(host) {
+            let deep = URL(string: "https://www.deep.\(host)/a")
+            var draft = Boost(host: "deep." + host)
+            draft.style = BoostStyle(brightness: 0.8)
+            BoostStore.shared.put(draft, saving: false)
+            let onDisk = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))
+            seen = await load(tab, "deep." + host)
+            let previewed = await page(tab, "getComputedStyle(document.documentElement).filter")
+            BoostStore.shared.put(draft)
+            let kept = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))
+            record(
+                "boosts: the panel edits the closest Boost for the page's site, previews without saving, then saves",
+                BoostStore.site(of: deep) == "deep." + host && BoostStore.site(of: URL(string: "artemis://settings")) == nil
+                    && BoostStore.shared.covering("deep." + host)?.id == draft.id
+                    && BoostStore.shared.covering("other." + host)?.id == parent.id && previewed == "brightness(0.8)"
+                    && onDisk?.contains { $0.id == draft.id } == false && kept?.contains { $0.id == draft.id } == true,
+                "\(previewed ?? "nil")")
+            BoostStore.shared.remove(draft)
+            BoostStore.shared.remove(parent)
+            manager.isAgentPanelVisible = true
+            manager.toggleBoostPanel()
+            let swapped = manager.isBoostPanelVisible && !manager.isAgentPanelVisible
+            BoostInjection.offered = false
+            manager.toggleBoostPanel()
+            manager.toggleBoostPanel()
+            manager.zap()
+            record(
+                "boosts: the Boost panel takes the agent panel's place, and neither it nor Zap opens in a release, beta or nightly build",
+                swapped && !manager.isBoostPanelVisible && !manager.isZapping)
+            BoostInjection.offered = true
+            if var shared = create(host) {
+                shared.css = "body { margin: 31px }"
+                shared.js = "document.title = 'shared'"
+                shared.profile = UUID()
+                shared.inPrivate = true
+                BoostStore.shared.update(shared)
+                BoostInjection.trust(shared)
+                let file = BoostStore.file(of: shared) ?? Data()
+                let refused = BoostStore.shared.importFile(file)
+                BoostStore.shared.remove(shared)
+                let taken = BoostStore.shared.importFile(file) && !BoostStore.shared.importFile(Data("{}".utf8))
+                let arrived = BoostStore.shared.boosts.first { $0.host == host }
+                record(
+                    "boosts: an exported Boost comes back switched off under a new id with no profile, incognito reach or approval, and never over a site's own Boost",
+                    !refused && taken && arrived?.id != shared.id && arrived?.isEnabled == false && arrived?.profile == nil
+                        && arrived?.inPrivate == nil && arrived?.js == shared.js && arrived.map(BoostInjection.isTrusted) == false
+                        && !String(decoding: file, as: UTF8.self).contains(shared.profile?.uuidString ?? "-"))
+                arrived.map(BoostStore.shared.remove)
+            }
+            var named = Boost(host: "named." + host)
+            named.name = String(repeating: "n", count: 300)
+            let incoming = [
+                Boost(host: "big." + host, css: String(repeating: "a", count: (64 << 10) + 1)),
+                Boost(host: "crowded." + host, zaps: Array(repeating: "p", count: 501)), named,
+            ]
+            let took = incoming.compactMap(BoostStore.file(of:)).map(BoostStore.shared.importFile)
+            let cut = BoostStore.shared.boosts.first { $0.host == "named." + host }
+            record(
+                "boosts: a file or backup past 64 KB of code or 500 zaps is refused, and a long name is cut to 100 characters",
+                took == [false, false, true] && cut?.name?.count == 100, "\(took) \(cut?.name?.count ?? -1)")
+            cut.map(BoostStore.shared.remove)
+            if var owned = create(host) {
+                owned.js = "document.title = 'owned'"
+                BoostStore.shared.update(owned)
+                BoostInjection.trust(owned)
+                BoostStore.shared.edit(owned) { $0.js = "document.title = 'mine'" }
+                let edited = BoostStore.shared.boosts.first { $0.id == owned.id }
+                BoostStore.shared.update(owned)
+                record(
+                    "boosts: a change made by hand keeps the Boost's approval; the same change arriving any other way holds its script back",
+                    edited.map(BoostInjection.isTrusted) == true && edited?.js.contains("mine") == true && !BoostInjection.isTrusted(owned))
+                BoostStore.shared.remove(owned)
+            }
+        }
+
+        final class Picks { var all: [String] = [] }
+        let picks = Picks()
+        tab.webView.frame = CGRect(x: 0, y: 0, width: 800, height: 600)
+        _ = await load(tab, host)
+        /// waits for the picker, then clicks the page's ad
+        func clickAd(in tab: BrowserTab) async {
+            await settle {
+                (try? await tab.webView.evaluateJavaScript("typeof window.zapStop", in: nil, contentWorld: BoostInjection.world))
+                    as? String == "function"
+            }
+            _ = try? await tab.webView.evaluateJavaScript(
+                """
+                (() => { const box = document.querySelector('.ad').getBoundingClientRect();
+                for (const type of ['mousemove', 'click']) window.dispatchEvent(new MouseEvent(type,
+                  { clientX: box.left + 2, clientY: box.top + 2, bubbles: true, cancelable: true })) })()
+                """, in: nil, contentWorld: BoostInjection.world)
+        }
+        func zap(keep: Bool) async -> String? {
+            let before = picks.all.count
+            let picking = Task { await BoostZap.pick(in: tab, keep: keep) { picks.all.append($0) } }
+            await clickAd(in: tab)
+            await settle {
+                if keep { return picks.all.count > before }
+                return await page(tab, "document.querySelector('.ad').style.display") == "none"
+            }
+            BoostZap.stop()
+            await picking.value
+            return await page(tab, "document.querySelector('.ad').style.display + '|' + typeof window.zapStop")
+        }
+        let zapKept = await zap(keep: true)
+        let zapOnce = await zap(keep: false)
+        record(
+            "boosts: Zap reports a selector for the element clicked, or hides it on this page alone, and leaves nothing behind",
+            picks.all == ["p.ad"] && zapKept == "|undefined" && zapOnce == "none|undefined" && BoostZap.picking == nil,
+            "\(picks.all) \(zapKept ?? "nil") \(zapOnce ?? "nil")")
+
+        var busy = Boost(host: host)
+        busy.zaps = (0..<199).map { "div.z\($0)" } + ["p.ad"]
+        busy.style = BoostStyle(lineSpacing: 1.7, width: 60)
+        BoostStore.shared.put(busy)
+        let rows = String(repeating: "<div><span>row</span><p>text</p></div>", count: 10_000)
+        tab.webView.loadHTMLString(
+            "<html><body><main><section><span>target</span></section>\(rows)<p class=ad>ad</p></main></body></html>",
+            baseURL: URL(string: "https://\(host)/huge"))
+        await settle(.seconds(10)) { tab.url?.path() == "/huge" && !tab.webView.isLoading }
+        let rerendered = await page(
+            tab,
+            """
+            (() => { history.pushState({}, '', '/next'); const fresh = document.createElement('p'); fresh.className = 'ad';
+            document.querySelector('main').append(fresh); const ads = [...document.querySelectorAll('.ad')];
+            return ads.length + ':' + ads.every(e => getComputedStyle(e).display === 'none') + ':' + (document.querySelectorAll('*').length > 30000) })()
+            """)
+        let pickedBefore = picks.all.count
+        let picking = Task { await BoostZap.pick(in: tab, keep: true) { picks.all.append($0) } }
+        await settle {
+            (try? await tab.webView.evaluateJavaScript("typeof window.zapStop", in: nil, contentWorld: BoostInjection.world))
+                as? String == "function"
+        }
+        _ = try? await tab.webView.evaluateJavaScript(
+            """
+            (() => { const old = document.querySelector('section span'), box = old.getBoundingClientRect();
+            const at = { clientX: box.left + 2, clientY: box.top + 2, bubbles: true, cancelable: true };
+            window.dispatchEvent(new MouseEvent('mousemove', at));
+            old.replaceWith(Object.assign(document.createElement('span'), { textContent: 'target' }));
+            window.dispatchEvent(new MouseEvent('click', at)) })()
+            """, in: nil, contentWorld: BoostInjection.world)
+        await settle { picks.all.count > pickedBefore }
+        BoostZap.stop()
+        await picking.value
+        let repicked: String? = picks.all.count > pickedBefore ? picks.all[pickedBefore] : nil
+        let lands = try? await tab.webView.callAsyncJavaScript(
+            "return document.querySelector(s) === document.querySelector('section span')",
+            arguments: ["s": repicked ?? ""], in: nil, contentWorld: .page) as? Bool
+        record(
+            "boosts: on a 30,000-element page that re-renders and moves to a new URL, 200 zaps and a style hold, and Zap picks an element the page just replaced",
+            rerendered == "2:true:true" && lands == true && repicked.map(Boost.isContained) == true,
+            "\(rerendered ?? "nil") \(repicked ?? "nil") \(String(describing: lands))")
+        BoostStore.shared.remove(busy)
+
+        let live = manager.newTab(url: nil, select: true)
+        _ = await load(live, host)
+        BoostStore.shared.put(Boost(host: host, isEnabled: false))
+        manager.isBoostPanelVisible = false
+        manager.zap()
+        let opened = manager.isBoostPanelVisible && manager.boostPane == .zap && manager.isZapping
+        await clickAd(in: live)
+        var adShown: String?
+        await settle {
+            adShown = await page(live, "getComputedStyle(document.querySelector('.ad')).display")
+            return adShown == "none"
+        }
+        let zapped: Boost? = BoostStore.shared.covering(host)
+        let zappedList: [String] = zapped?.zaps ?? []
+        manager.zap()
+        await settle { !manager.isZapping }
+        let stillZapping: Bool = manager.isZapping
+        let hidden: Bool = adShown == "none"
+        let savedAd: Bool = zappedList == ["p.ad"]
+        let zapWorked: Bool = opened && savedAd && hidden && !stillZapping
+        let zapDetail: String = "\(opened) \(zappedList) \(adShown ?? "nil") \(stillZapping)"
+        record(
+            "boosts: Hide Elements opens the panel on Zap, a click there saves the element to the site's Boost and hides it at once, and asking again ends it",
+            zapWorked, zapDetail)
+        record("boosts: a Zap kept into a switched-off Boost turns it on", zapped?.isEnabled == true && hidden, zapDetail)
+
+        let content: NSView? = BrowserWindows.shared.window(of: manager)?.contentView
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        func marks(in e: NSObject, depth: Int = 0) -> [String] {
+            guard depth < 60, !(e is WKWebView) else { return [] }
+            let id: String = ax(e, "accessibilityIdentifier") as? String ?? ""
+            let own: [String] = id.hasPrefix("site-settings") ? [id] : []
+            let children: [NSObject] = ax(e, "accessibilityChildren") as? [NSObject] ?? []
+            return own + children.flatMap { marks(in: $0, depth: depth + 1) }
+        }
+        func shownMarks(_ want: String) async -> Set<String> {
+            var found: Set<String> = []
+            await settle {
+                found = Set(content.map { marks(in: $0) } ?? [])
+                return found == [want]
+            }
+            return found
+        }
+        let defaults = UserDefaults.standard
+        let priorLook: Any? = defaults.object(forKey: BoostInjection.indicatorKey)
+        var looks: [String] = []
+        for look in BoostInjection.Indicator.allCases {
+            defaults.set(look.rawValue, forKey: BoostInjection.indicatorKey)
+            let want: String = "site-settings-boost-\(look.rawValue)"
+            let found: Set<String> = await shownMarks(want)
+            looks.append(found == [want] ? look.rawValue : "\(look.rawValue)≠\(found.sorted())")
+        }
+        defaults.set(priorLook, forKey: BoostInjection.indicatorKey)
+
+        /// the median grey of the opaque pixels `face` draws over light and dark chrome
+        func inks(_ face: some View) -> [CGFloat] {
+            [(Color.black, NSAppearance.Name.darkAqua), (Color.white, .aqua)].map { ink, appearance in
+                let host = NSHostingView(rootView: face.environment(\.chromeInk, ink))
+                host.appearance = NSAppearance(named: appearance)
+                host.frame = NSRect(x: 0, y: 0, width: 22, height: 22)
+                host.layoutSubtreeIfNeeded()
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return -1 }
+                host.cacheDisplay(in: host.bounds, to: rep)
+                let greys = (0..<rep.pixelsWide).flatMap { x in
+                    (0..<rep.pixelsHigh).compactMap { y in
+                        rep.colorAt(x: x, y: y).flatMap { $0.alphaComponent >= 0.5 ? $0.usingColorSpace(.deviceGray)?.whiteComponent : nil }
+                    }
+                }.sorted()
+                return greys.isEmpty ? -1 : greys[greys.count / 2]
+            }
+        }
+        let neighbour = inks(Image(systemName: "link").modifier(ChromeButtonFace(isHovering: false, boxSize: 22, inUrlBar: true)))
+        let faces: [(String, [CGFloat])] = ([nil] + BoostInjection.Indicator.allCases).map { mark in
+            (mark?.rawValue ?? "none", inks(SiteSettingsGlyph(mark: mark)))
+        }
+        let matched = faces.allSatisfy { name, greys in
+            name == BoostInjection.Indicator.tint.rawValue || zip(greys, neighbour).allSatisfy { $0 >= 0 && abs($0 - $1) < 0.15 }
+        }
+        record(
+            "boosts: the site-settings glyph wears its neighbours' ink over light and dark chrome with no Boost, Dot or Bolt",
+            matched && neighbour.allSatisfy { $0 >= 0 } && neighbour[0] < 0.3 && neighbour[1] > 0.7,
+            "link \(neighbour) " + faces.map { "\($0.0) \($0.1)" }.joined(separator: " "))
+
+        if var away = BoostStore.shared.covering(host) {
+            away.profile = UUID()
+            BoostStore.shared.put(away)
+        }
+        let scopedAway: Set<String> = await shownMarks("site-settings")
+        record(
+            "boosts: the indicator stays off where the site's Boost is kept to another profile",
+            scopedAway == ["site-settings"], "\(scopedAway.sorted())")
+        zapped.map(BoostStore.shared.remove)
+        let cleared: Set<String> = await shownMarks("site-settings")
+        let allLooks: [String] = BoostInjection.Indicator.allCases.map(\.rawValue)
+        let lookWorked: Bool = looks == allLooks && cleared == ["site-settings"]
+        record(
+            "boosts: the address bar's indicator follows Settings' Dot, Bolt or Tint while a Boost is on, and goes when it's gone",
+            lookWorked, "\(looks) \(cleared.sorted())")
+
+        manager.zap()
+        let pickingLive: Bool = manager.isZapping
+        let elsewhereTab = manager.newTab(url: nil, select: true)
+        await settle { !manager.isZapping }
+        let switchedOff: Bool = !manager.isZapping && BoostZap.picking == nil
+        manager.close(elsewhereTab)
+        manager.selectedTabID = live.id
+        UserDefaults.standard.set(false, forKey: BoostInjection.enabledKey)
+        manager.isBoostPanelVisible = false
+        manager.zap()
+        let offZap: Bool = manager.isBoostPanelVisible && !manager.isZapping
+        UserDefaults.standard.removeObject(forKey: BoostInjection.enabledKey)
+        record(
+            "boosts: switching tabs ends a Zap under way, and with Boosts off Zap opens the panel without picking",
+            pickingLive && switchedOff && offZap, "\(pickingLive) \(switchedOff) \(offZap)")
+
+        final class Flag { var on = false }
+        let otherEnded = Flag()
+        Task {
+            await BoostZap.pick(in: live, keep: true) { _ in }
+            otherEnded.on = true
+        }
+        await settle {
+            (try? await live.webView.evaluateJavaScript("typeof window.zapStop", in: nil, contentWorld: BoostInjection.world))
+                as? String == "function"
+        }
+        manager.endZap()
+        let leftAlone: Bool = BoostZap.picking === live && !manager.isZapping
+        BoostZap.stop()
+        await settle(.seconds(5)) { otherEnded.on }
+        record(
+            "boosts: a Zap started after one ended in a hidden tab, and ending a Zap with none under way, leave the picker under way alone",
+            leftAlone && otherEnded.on, "\(leftAlone) \(otherEnded.on)")
+
+        let privateTab = manager.newTab(
+            configuration: BrowserTab.defaultConfiguration(dataStore: ProfileStore.makePrivate(parent: Profile.defaultID)), select: true)
+        _ = await load(privateTab, host)
+        manager.zap()
+        await clickAd(in: privateTab)
+        await settle { BoostStore.shared.covering(host)?.zaps?.isEmpty == false }
+        manager.endZap()
+        let secret: Boost? = BoostStore.shared.covering(host)
+        let onDisk = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json")) ?? []
+        let backedUp = BackupArchive.make(from: manager).boosts
+        var leaks: [String] = []
+        if onDisk.contains(where: { $0.host == host }) { leaks.append("disk") }
+        if backedUp.contains(where: { $0.host == host }) { leaks.append("backup") }
+        record(
+            "boosts: a Boost made by a Zap in incognito applies but never reaches boosts.json, a backup or sync",
+            secret?.zaps == ["p.ad"] && leaks.isEmpty, "\(String(describing: secret?.zaps)) \(leaks)")
+        secret.map(BoostStore.shared.remove)
+        manager.close(privateTab)
+        manager.selectedTabID = live.id
+
+        func shownValues(_ label: String, in e: NSObject, depth: Int = 0) -> [String] {
+            guard depth < 60, !(e is WKWebView) else { return [] }
+            let own: [String] = ax(e, "accessibilityLabel") as? String == label ? [ax(e, "accessibilityValue").map { "\($0)" } ?? ""] : []
+            let children: [NSObject] = ax(e, "accessibilityChildren") as? [NSObject] ?? []
+            return own + children.flatMap { shownValues(label, in: $0, depth: depth + 1) }
+        }
+        var odd = Boost(host: host)
+        odd.style = BoostStyle(font: "Selftest Sans", width: 80)
+        let imported: Bool = BoostStore.file(of: odd).map(BoostStore.shared.importFile) ?? false
+        (manager.boostPane, manager.isBoostPanelVisible) = (.style, true)
+        var widthShown: [String] = []
+        var fontShown: [String] = []
+        await settle {
+            widthShown = content.map { shownValues("Reading width", in: $0) } ?? []
+            fontShown = content.map { shownValues("Font", in: $0) } ?? []
+            return widthShown.contains("Custom (80)") && fontShown.contains("Selftest Sans")
+        }
+        let storedWidth: Double? = BoostStore.shared.covering(host)?.style?.width
+        let keptWidth: Bool = storedWidth == 80
+        let labelled: Bool = imported && widthShown.contains("Custom (80)") && fontShown.contains("Selftest Sans")
+        record(
+            "boosts: an imported Boost's reading width and font outside the panel's choices show by name, stored as they came",
+            labelled && keptWidth, "\(imported) \(widthShown) \(fontShown) \(storedWidth.map { "\($0)" } ?? "nil")")
+        func control(_ label: String, in e: NSObject, depth: Int = 0) -> NSObject? {
+            guard depth < 60, !(e is WKWebView) else { return nil }
+            if ax(e, "accessibilityLabel") as? String == label { return e }
+            let children: [NSObject] = ax(e, "accessibilityChildren") as? [NSObject] ?? []
+            return children.lazy.compactMap { control(label, in: $0, depth: depth + 1) }.first
+        }
+        _ = content.flatMap { control("Dark", in: $0) }?.perform(Selector(("accessibilityPerformPress")))
+        await settle { BoostStore.shared.covering(host)?.style?.dark == true }
+        let darkened: Boost? = BoostStore.shared.covering(host)
+        record(
+            "boosts: a style change in the panel turns a switched-off Boost on",
+            darkened?.style?.dark == true && darkened?.isEnabled == true, "\(String(describing: darkened?.isEnabled))")
+        UserDefaults.standard.set(false, forKey: BoostInjection.enabledKey)
+        var turnOn: NSObject?
+        await settle {
+            turnOn = content.flatMap { control("Turn On", in: $0) }
+            return turnOn != nil
+        }
+        _ = turnOn?.perform(Selector(("accessibilityPerformPress")))
+        await settle { UserDefaults.standard.object(forKey: BoostInjection.enabledKey) as? Bool == true }
+        record(
+            "boosts: with Boosts off in Settings the panel says so and turns them back on",
+            turnOn != nil && UserDefaults.standard.object(forKey: BoostInjection.enabledKey) as? Bool == true)
+        UserDefaults.standard.removeObject(forKey: BoostInjection.enabledKey)
+        if var arrived = BoostStore.shared.covering(host) {
+            arrived.css = "body { margin: 31px }"
+            BoostStore.shared.put(arrived)
+            manager.boostPane = .code
+            try? await Task.sleep(for: .milliseconds(500))
+            arrived.css = ""
+            BoostStore.shared.update(arrived)
+            try? await Task.sleep(for: .milliseconds(800))
+            let after: Boost? = BoostStore.shared.covering(host)
+            record(
+                "boosts: CSS from elsewhere deleted in Review stays deleted while the panel's Code is open",
+                after?.css == "", after?.css ?? "nil")
+            manager.boostPane = .style
+        }
+        BoostStore.shared.covering(host).map(BoostStore.shared.remove)
+        manager.isBoostPanelVisible = false
+
+        let bar = CommandBarEngine(manager: manager)
+        func barRows(_ input: String) -> [String] {
+            bar.items(input: input, scope: input.isEmpty ? .actions : nil, textHits: [], suggestions: []).compactMap { item in
+                if case .action(let action) = item.kind, action.id.hasPrefix("boost") { return action.id }
+                return nil
+            }
+        }
+        let rowsOn: Set<String> = Set(barRows(""))
+        let named: Bool = barRows("manage boosts").contains("boosts")
+        BoostInjection.offered = false
+        let rowsOff: [String] = barRows("")
+        BoostInjection.offered = true
+        record(
+            "boosts: ⌘T offers Manage Boosts, and Boost This Site on a web page, and neither in a release, beta or nightly build",
+            rowsOn.isSuperset(of: ["boosts", "boost-site"]) && named && rowsOff.isEmpty, "\(rowsOn.sorted()) \(named) \(rowsOff)")
+        manager.close(live)
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "boostfile-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let goodFile = folder.appending(path: "Site.artemisboost"), plainFile = folder.appending(path: "Site.json")
+        let hugeFile = folder.appending(path: "Huge.artemisboost")
+        let shipped = BoostStore.file(of: Boost(host: "file." + host, css: "body { margin: 31px }", js: "document.title = 'filed'"))
+        try? shipped?.write(to: goodFile)
+        try? shipped?.write(to: plainFile)
+        try? Data(count: (1 << 20) + 1).write(to: hugeFile)
+        let declared: Bool = (Bundle.main.infoDictionary?["UTExportedTypeDeclarations"] as? [[String: Any]])?
+            .contains { $0["UTTypeIdentifier"] as? String == "app.artemisbrowser.boost" } == true
+        let routed: Bool = BoostFile.claims(goodFile) && !BoostFile.claims(plainFile) && BoostFile.read(hugeFile) == nil
+        BoostInjection.offered = false
+        let gated: Bool = !BoostFile.claims(goodFile)
+        BoostInjection.offered = true
+        let filed: Bool = BoostFile.read(goodFile).map { BoostStore.shared.importFile($0.data) } == true
+        let landed: Boost? = BoostStore.shared.boosts.first { $0.host == "file." + host }
+        let held: Bool = landed?.isEnabled == false && landed.map(BoostInjection.isTrusted) == false
+        record(
+            "boosts: a double-clicked .artemisboost is Artemis's own type, read under Import's 1 MB cap and taken in switched off and unapproved; in a release, beta or nightly build it opens as a page",
+            declared && routed && gated && filed && held, "\(declared) \(routed) \(gated) \(filed) \(held)")
+        landed.map(BoostStore.shared.remove)
+        try? FileManager.default.removeItem(at: folder)
+
+        let bundle = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "tools/addons/boosts/out")
+        let built = (try? FileManager.default.contentsOfDirectory(at: bundle, includingPropertiesForKeys: nil))?
+            .first { $0.pathExtension == "js" }.flatMap { try? Data(contentsOf: $0) }
+        if let built, manifest[.boosts]?["editor.js"]?.matches(built) == true {
+            let editor = BoostEditorHost(source: String(decoding: built, as: UTF8.self), language: "css", text: "a { color: red }")
+            var typed: String?
+            editor.changed = { typed = $0 }
+            editor.webView.frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+            func shown() async -> String? {
+                (try? await editor.webView.evaluateJavaScript("document.querySelector('.cm-content')?.textContent ?? ''")) as? String
+            }
+            var first: String?
+            await settle(.seconds(8)) {
+                first = await shown()
+                return first == "a { color: red }"
+            }
+            _ = try? await editor.webView.evaluateJavaScript(
+                "BoostEditor.set('css', 'b { }')")
+            await settle(.seconds(3)) { typed != nil }
+            editor.set("p { margin: 0 }")
+            var second: String?
+            await settle(.seconds(3)) {
+                second = await shown()
+                return second == "p { margin: 0 }"
+            }
+            let highlighted = (try? await editor.webView.evaluateJavaScript("document.querySelectorAll('.cm-line span').length")) as? Int
+            record(
+                "boosts: the Code editor is the shipped CodeMirror bundle: it shows the Boost's text coloured, reports a change and takes new text",
+                first == "a { color: red }" && typed == "b { }" && second == "p { margin: 0 }" && (highlighted ?? 0) > 0,
+                "\(first ?? "nil") | \(typed ?? "nil") | \(second ?? "nil") | \(highlighted ?? -1)")
+            editor.close()
+        } else {
+            record("boosts: the built editor bundle in tools/addons/boosts/out matches the manifest", false)
+        }
+
+        if var last = create(host) {
+            last.css = "body { margin: 31px }"
+            BoostStore.shared.update(last)
+            BoostInjection.trust(last)
+            let before = await load(tab, host)
+            manager.isBoostPanelVisible = true
+            Addons.shared.uninstall(.boosts)
+            seen = await probe(tab)
+            await settle { !manager.isBoostPanelVisible }
+            record("boosts: removing the add-on closes an open Boost panel", !manager.isBoostPanelVisible)
+            record(
+                "boosts: removing the add-on deletes its files, hides Boosts' settings and unstyles open pages",
+                before.margin == "31px" && seen.margin == "8px" && !FileManager.default.fileExists(atPath: editor.path)
+                    && !SettingID.boosts.isAvailable, "\(before) \(seen)")
+            BoostStore.shared.remove(last)
+        }
     }
 
     private static func testBackupArchive(manager: TabManager) {
@@ -17671,6 +18889,20 @@ enum SelfTest {
             "routing: a pasted address is kept from its host on, so it can match",
             store.rules.last?.pattern == "github.com/work/*"
                 && store.rule(for: url("https://github.com/work/repo"))?.pattern == "github.com/work/*")
+        let last = store.rules[2].id
+        record(
+            "routing: a rule dropped on another takes its slot",
+            store.move(last, to: 0) && store.rules.map(\.pattern) == ["github.com/work/*", "*.example.com", "example.com"])
+        record(
+            "routing: a rule moved down lands after the one it passed",
+            store.move(last, to: 1) && store.rules.map(\.pattern) == ["*.example.com", "github.com/work/*", "example.com"])
+        record(
+            "routing: a move past either end changes nothing",
+            !store.move(store.rules[0].id, to: -1) && !store.move(store.rules[2].id, to: 3) && !store.move(last, to: 1))
+        store.saveNow()
+        record(
+            "routing: a reorder survives a round trip",
+            RoutingStore(fileURL: file).rules.map(\.pattern) == ["*.example.com", "github.com/work/*", "example.com"])
         store.forget(spaceID: first)
         record("routing: a deleted space takes its rules with it", store.rules.isEmpty)
         record(
@@ -17837,7 +19069,7 @@ enum SelfTest {
             try? await Task.sleep(for: .milliseconds(300))
         }
         func open() async {
-            manager.editSpaceRequest += 1
+            manager.editSpacePending = manager.currentSpace.id
             await settle { editor() != nil }
             try? await Task.sleep(for: .milliseconds(300))
         }
@@ -18812,6 +20044,39 @@ enum SelfTest {
                 peek["ok"] as? Bool == false && hide["ok"] as? Bool == false && hidden == nil
                     && allowed["ok"] as? Bool == true, "\(peek) \(hide) \(String(describing: hidden)) \(allowed)")
             let store = BrowserCore.shared.defaultProfile.sitePermissions
+            let microphone = { () -> [PermissionDecision?] in
+                [false, true].map { store.decision(for: site, .microphone, ephemeral: $0) }
+            }
+            let incognitoBlock: [String: Any] = [
+                "artemisCompat": "contentSettings.set", "type": "microphone", "primaryPattern": site + "/*",
+                "setting": "block", "scope": "incognito_session_only",
+            ]
+            let incognitoClear: [String: Any] = [
+                "artemisCompat": "contentSettings.clear", "type": "microphone", "scope": "incognito_session_only",
+            ]
+            _ = await ask(["artemisCompat": "contentSettings.set", "type": "microphone",
+                           "primaryPattern": site + "/*", "setting": "allow"])
+            _ = await ask(incognitoBlock)
+            let both = microphone()
+            _ = await ask(incognitoClear)
+            let regularLeft = microphone()
+            _ = await ask(["artemisCompat": "contentSettings.clear", "type": "microphone"])
+            let neither = microphone()
+            record("bridge: contentSettings clear undoes its own scope and leaves the other",
+                both == [.allow, .deny] && regularLeft == [.allow, .allow] && neither == [nil, nil],
+                "\(both) \(regularLeft) \(neither)")
+            _ = await ask(incognitoBlock)
+            let written = (UserDefaults.standard.dictionary(forKey: "extensionContentSettings") ?? [:]).keys
+                .contains { $0.hasPrefix(settings.uniqueIdentifier + "|") && $0.hasSuffix("|microphone") }
+            store.forget(site, .microphone, ephemeral: true)
+            ExtensionAPIBridge.forgetIncognitoContentSettings()
+            store.set(.allow, for: site, .microphone, ephemeral: true)
+            _ = await ask(incognitoClear)
+            let nextSession = store.decision(for: site, .microphone, ephemeral: true)
+            store.forget(site, .microphone, ephemeral: true)
+            record(
+                "bridge: an incognito content setting is never written, and a later incognito's answers aren't its to clear",
+                !written && nextSession == .allow, "written \(written), \(String(describing: nextSession))")
             _ = await ask(["artemisCompat": "contentSettings.set", "type": "camera",
                            "primaryPattern": site + "/*", "setting": "allow"])
             let granted = store.decision(for: site, .camera, ephemeral: false)
@@ -19211,8 +20476,8 @@ enum SelfTest {
                 getManifest: () => ({ permissions: ["declarativeNetRequest"] }) },
                 declarativeNetRequest: {
                     getEnabledRulesets: () => Promise.resolve([]),
-                    getSessionRules: () => Promise.resolve(held),
-                    updateSessionRules: (o) => {
+                    getDynamicRules: () => Promise.resolve(held),
+                    updateDynamicRules: (o) => {
                         held = held.filter((r) => !(o.removeRuleIds || []).includes(r.id)).concat(o.addRules || []);
                         return Promise.resolve();
                     } } };
@@ -19220,7 +20485,7 @@ enum SelfTest {
         rules.evaluateScript(ExtensionCompat.compatJS)
         rules.evaluateScript(##"""
             const redirect = { type: "redirect", redirect: { regexSubstitution: "https://example.com/#url=\\0" } };
-            chrome.declarativeNetRequest.updateSessionRules({ addRules: [
+            chrome.declarativeNetRequest.updateDynamicRules({ addRules: [
                 { id: 5, action: redirect, condition: { resourceTypes: ["main_frame"],
                     regexFilter: "^(?:https?|ftp)://[^\\#\\?]+/[^\\#\\?]+\\.(?:user|tamper)\\.js[^/]*$" } },
                 { id: 6, action: redirect, condition: { regexFilter: "^([^?#]+?\\.user(\\.bg|\\.sub)?\\.js)" } },
@@ -19236,8 +20501,8 @@ enum SelfTest {
             """##)
         rules.evaluateScript("""
             globalThis.added = held.map((r) => r.id + " " + (r.condition.regexFilter || r.condition.urlFilter)).join("\\n");
-            chrome.declarativeNetRequest.getSessionRules().then((list) => { seen = list.map((r) => r.id).join(","); });
-            chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [5] });
+            chrome.declarativeNetRequest.getDynamicRules().then((list) => { seen = list.map((r) => r.id).join(","); });
+            chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [5] });
             """)
         record("compat: a regexFilter WebKit cannot compile is spelt out, with one rule per branch of a choice",
             rules.evaluateScript("added").toString() == ##"""
@@ -19265,6 +20530,49 @@ enum SelfTest {
             """
         record("compat: a rule that excludes request domains is held above every other id, its methods named as excluded too",
             rules.evaluateScript(methods).toString() == "1500000144:get/get,10:get/none", rules.evaluateScript(methods).toString())
+        let session = JSContext()!
+        session.evaluateScript("""
+            globalThis.held = [{ id: 7 }, { id: 2000000001, artemisSessionId: 1 }, { id: 2000000002, artemisSessionId: 5 }];
+            globalThis.live = new Set();
+            globalThis.chrome = { runtime: {
+                    sendNativeMessage: (to, m) => {
+                        (m.remove || []).forEach((id) => live.delete(id));
+                        (m.add || []).forEach((id) => live.add(id));
+                        return Promise.resolve({ live: [...live] });
+                    },
+                    getManifest: () => ({ permissions: ["declarativeNetRequest"] }) },
+                declarativeNetRequest: {
+                    getEnabledRulesets: () => Promise.resolve([]),
+                    getDynamicRules: () => Promise.resolve(held),
+                    updateDynamicRules: (o) => {
+                        held = held.filter((r) => !(o.removeRuleIds || []).includes(r.id)).concat(o.addRules || []);
+                        return Promise.resolve();
+                    },
+                    getSessionRules: () => Promise.resolve([]),
+                    updateSessionRules: () => Promise.reject(new Error("session store used")) } };
+            """)
+        session.evaluateScript(ExtensionCompat.compatJS)
+        session.evaluateScript("""
+            globalThis.seen = [];
+            const dnr = chrome.declarativeNetRequest;
+            const ids = (list) => list.map((r) => r.id).join(",");
+            dnr.getSessionRules().then((list) => seen.push(ids(list)))
+              .then(() => dnr.updateSessionRules({ addRules: [{ id: 2 }, { id: 3 }] }))
+              .then(() => dnr.getSessionRules()).then((list) => seen.push(ids(list)))
+              .then(() => dnr.updateSessionRules({ removeRuleIds: [2] }))
+              .then(() => Promise.all([dnr.getSessionRules(), dnr.getDynamicRules()]))
+              .then(([s, d]) => seen.push(ids(s), ids(d), JSON.stringify(held)))
+              .then(() => Promise.all([dnr.getDynamicRules({ ruleIds: [7] }), dnr.getDynamicRules({ ruleIds: [8000000] }),
+                new Promise((done) => dnr.getDynamicRules({ ruleIds: [8000000] }, done))]))
+              .then((lists) => { globalThis.filtered = lists.map(ids).join("/") + "/" + lists.length; });
+            """)
+        let filtered = session.evaluateScript("globalThis.filtered").toString() ?? ""
+        record("compat: getDynamicRules answers only the rules under filter.ruleIds, as Chrome does",
+            filtered == "7///3", filtered)
+        let sessionSeen = session.evaluateScript("seen.join(' | ')").toString() ?? ""
+        record("compat: session rules a reloaded extension has not set again read as absent but stay held, in id order",
+            sessionSeen == #" | 2,3 | 3 | 7 | [{"id":7},{"id":2000000001,"artemisSessionId":1},"#
+                + #"{"id":2000000002,"artemisSessionId":3},{"id":2000000003,"artemisSessionId":5}]"#, sessionSeen)
         record("compat: shim defines chrome.proxy.settings",
             js.evaluateScript("typeof chrome.proxy.settings.set").toString() == "function"
                 && js.evaluateScript("typeof chrome.proxy.onProxyError.addListener").toString()
@@ -20084,14 +21392,18 @@ enum SelfTest {
     /// extension is externally connectable
     private static func testExtensionViews() async {
         let gate = { (pattern: String, url: String) -> Bool in
-            guard let source = PageNamespaceGate.regexSource(of: pattern) else { return false }
-            return url.range(of: source, options: .regularExpression) != nil
+            guard let parts = URLComponents(string: url) else { return false }
+            let js = JSContext()!
+            js.evaluateScript(
+                "location = { protocol: '\(parts.scheme ?? ""):', host: '\(parts.host ?? "")', pathname: '\(parts.path)', search: '' };")
+            return js.evaluateScript(PageNamespaceGate.anyMatch([pattern])).toBool()
         }
         record(
             "extension views: externally connectable patterns match as Chrome's do",
             gate("https://*.proton.me/*", "https://account.proton.me/pass") && gate("*://proton.me/*", "http://proton.me/")
                 && !gate("https://*.proton.me/*", "https://notproton.me/") && !gate("https://a.com/b*", "https://a.com/c")
-                && gate("<all_urls>", "https://a.com/") && !gate("*.proton.me", "https://proton.me/"))
+                && gate("<all_urls>", "https://a.com/") && !gate("*.proton.me", "https://proton.me/")
+                && !gate("https://*.a.com/b", "https://c.com/.a.com/b"))
 
         let manager = ExtensionManager.shared
         for _ in 0..<100 where !manager.hasRehydrated { try? await Task.sleep(for: .milliseconds(100)) }
@@ -21468,6 +22780,152 @@ enum SelfTest {
         }
     }
 
+    /// the real Settings window switched pane every 40 ms, inside each change's animation: the toolbar's
+    /// extensions switch is there only on Extensions, once, and shows the setting
+    private static func testSettingsPaneBurst() async {
+        let defaults = UserDefaults.standard, extensions = ExtensionManager.shared
+        let before = (defaults.object(forKey: SettingsView.paneKey), extensions.isMasterEnabled)
+        // SwiftUI reopens the window an earlier group closed, and may find it still open
+        let settings = { NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true } }
+        settings()?.close()
+        await settle(.seconds(2)) { settings() == nil }
+        SettingsView.open(.general)
+        await settle(.seconds(10)) { settings()?.title == SettingsPane.general.rawValue }
+        guard let window = settings() else {
+            return record("settings pane burst: the Settings window opens", false, "visible: \(NSApp.windows.filter(\.isVisible).map(\.title))")
+        }
+        func ax(_ e: Any, _ key: String) -> Any? { (e as? NSObject)?.value(forKey: key) }
+        func elements(_ e: NSObject, _ depth: Int = 0) -> [NSObject] {
+            guard depth < 30 else { return [] }
+            return [e] + ((ax(e, "accessibilityChildren") as? [Any]) ?? []).compactMap { $0 as? NSObject }.flatMap { elements($0, depth + 1) }
+        }
+        func switches() -> [NSObject] {
+            (window.toolbar?.visibleItems ?? []).compactMap(\.view).flatMap { elements($0) }.filter {
+                ax($0, "accessibilityLabel") as? String == "Enable extensions" && ax($0, "accessibilityRole") as? String == NSAccessibility.Role.checkBox.rawValue
+            }
+        }
+        func burst(_ panes: [SettingsPane]) async -> (count: Int, on: [Bool]) {
+            for pane in panes {
+                defaults.set(pane.rawValue, forKey: SettingsView.paneKey)
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+            try? await Task.sleep(for: .seconds(1))
+            let found = switches()
+            return (found.count, found.map { (ax($0, "accessibilityValue") as? NSNumber)?.boolValue == true })
+        }
+        let away = await burst([.extensions, .general, .extensions, .privacy, .extensions, .general])
+        let here = await burst([.general, .extensions, .privacy, .extensions])
+        defaults.set(SettingsPane.general.rawValue, forKey: SettingsView.paneKey)
+        try? await Task.sleep(for: .milliseconds(40))
+        extensions.isMasterEnabled.toggle()
+        let flipped = extensions.isMasterEnabled
+        let back = await burst([.extensions])
+        extensions.isMasterEnabled = before.1
+        record(
+            "settings pane burst: switching panes mid-animation leaves the extensions switch only on Extensions, once, showing the setting",
+            away.count == 0 && here.count == 1 && here.on == [before.1] && back.count == 1 && back.on == [flipped],
+            "\(type(of: window)) \"\(window.title)\": ending elsewhere \(away.count), ending on Extensions \(here.count) \(here.on), "
+                + "after a flip away \(back.count) \(back.on) (set \(flipped))")
+        defaults.set(before.0, forKey: SettingsView.paneKey)
+        try? await Task.sleep(for: .seconds(1))
+        window.performClose(nil)
+        try? await Task.sleep(for: .seconds(2))
+        record("settings pane burst: the window closes after a burst and the app carries on", !window.isVisible)
+    }
+
+    /// installed-extension rows: every switch named for VoiceOver, "couldn't start" only where the extension
+    /// should be running, a 200-character name kept inside the page, and 200 rows laid out in one pass
+    private static func testExtensionsPage() async {
+        let manager = ExtensionManager.shared, profile = manager.currentProfile
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-extpage-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let longName = String(repeating: "Extension With A Long Name ", count: 8)
+        try? JSONSerialization.data(withJSONObject: ["manifest_version": 3, "name": longName, "version": "1.0"])
+            .write(to: root.appendingPathComponent("manifest.json"))
+        guard let parsed = try? await WKWebExtension(resourceBaseURL: root)
+        else { return record("extensions page: the probe extension parses", false) }
+        func rows(_ count: Int, profiles: Set<UUID> = []) -> [InstalledExtension] {
+            (0..<count).map {
+                InstalledExtension(
+                    id: "selftest-row-\($0)", source: .disk, webExtension: parsed,
+                    profiles: profiles.isEmpty ? [profile] : profiles, isPinned: false)
+            }
+        }
+        func host(_ exts: [InstalledExtension], lazily: Bool) -> (NSWindow, NSHostingView<AnyView>) {
+            let rows = lazily ? AnyView(ExtensionRows(installed: exts) { _ in }) : AnyView(ForEach(exts) { ExtensionRow(ext: $0) {} })
+            let view = NSHostingView(rootView: AnyView(
+                SettingsPage { SettingsCard(title: "Installed") { rows } }.environment(manager).environment(TooltipState())))
+            view.frame = NSRect(x: 0, y: 0, width: 660, height: 720)
+            let window = NSWindow(contentRect: view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            window.contentView = view
+            window.setFrameOrigin(NSPoint(x: -12000, y: -12000))
+            window.orderFront(nil)
+            view.layoutSubtreeIfNeeded()
+            return (window, view)
+        }
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        func elements(_ e: NSObject, _ depth: Int = 0) -> [NSObject] {
+            guard depth < 60 else { return [] }
+            return [e] + (ax(e, "accessibilityChildren") as? [Any] ?? []).compactMap { $0 as? NSObject }.flatMap { elements($0, depth + 1) }
+        }
+        func saying(_ text: String, in view: NSView, role: NSAccessibility.Role = .staticText) -> Int {
+            elements(view).filter { e in
+                ax(e, "accessibilityRole") as? String == role.rawValue
+                    && [ax(e, "accessibilityLabel"), ax(e, "accessibilityValue")].contains { ($0 as? String)?.contains(text) == true }
+            }.count
+        }
+
+        let other = UUID()
+        let (window, view) = host(rows(1) + rows(1, profiles: [other]), lazily: false)
+        try? await Task.sleep(for: .milliseconds(300))
+        let switches = elements(view).filter { ax($0, "accessibilityRole") as? String == NSAccessibility.Role.checkBox.rawValue }
+        let unnamed = switches.filter { ((ax($0, "accessibilityLabel") as? String) ?? "").isEmpty }
+        let removes = saying("Remove \(longName)", in: view, role: .button)
+        record(
+            "extensions page: every switch has a VoiceOver name",
+            removes == 2 && switches.count >= 4 && unnamed.isEmpty,
+            "\(switches.count) switches: \(switches.map { ax($0, "accessibilityLabel") as? String ?? "–" })")
+        window.orderOut(nil)
+        let (otherWindow, otherView) = host(rows(1, profiles: [other]), lazily: false)
+        try? await Task.sleep(for: .milliseconds(300))
+        let shownOther = saying("couldn't start", in: otherView)
+        otherWindow.orderOut(nil)
+        let (ownWindow, ownView) = host(rows(1), lazily: false)
+        try? await Task.sleep(for: .milliseconds(300))
+        let shownOn = saying("couldn't start", in: ownView)
+        let masterBefore = manager.isMasterEnabled
+        manager.isMasterEnabled = false
+        try? await Task.sleep(for: .milliseconds(300))
+        let shownOff = saying("couldn't start", in: ownView)
+        manager.isMasterEnabled = masterBefore
+        ownWindow.orderOut(nil)
+        record(
+            "extensions page: \"couldn't start\" shows only for an extension meant to run in this profile, not when all are off",
+            shownOn > 0 && shownOther == 0 && shownOff == 0,
+            "its own row \(shownOn), another profile's \(shownOther), all switched off \(shownOff)")
+
+        let (lazyWindow, lazyView) = host(rows(2), lazily: true)
+        try? await Task.sleep(for: .milliseconds(300))
+        let lazyRemoves = saying("Remove \(longName)", in: lazyView, role: .button)
+        lazyWindow.orderOut(nil)
+        record("extensions page: VoiceOver reaches every row of a short installed list", lazyRemoves == 2, "\(lazyRemoves) of 2 rows")
+
+        let many = rows(200)
+        for ext in many { _ = ext.context(in: profile) }
+        let started = Date()
+        let (bigWindow, big) = host(many, lazily: true)
+        let laidOut = Date().timeIntervalSince(started)
+        let overflow = elements(big).compactMap { (ax($0, "accessibilityFrame") as? NSValue)?.rectValue }
+            .filter { $0.width > 0 && $0.maxX > bigWindow.frame.maxX + 1 }
+        bigWindow.orderOut(nil)
+        record(
+            "extensions page: 200 extensions with a 200-character name open in a tenth of a second and stay inside the page",
+            laidOut < 0.1 && overflow.isEmpty,
+            "\(ms(laidOut)) for 200 rows, \(overflow.count) frames past the page's edge")
+    }
+
     /// `permissions.request()` at runtime: what the manifest declared was consented to on
     /// the install sheet; anything else is an escalation the user has never seen
     private static func testExtensionEscalation() async {
@@ -21483,9 +22941,12 @@ enum SelfTest {
             "optional_permissions": ["tabs"],
             "host_permissions": ["https://declared.example/*"],
             "optional_host_permissions": ["https://sneaky.example/*"],
+            "content_scripts": [["matches": ["https://scripted.example/*", "https://example.com/*"], "js": ["cs.js"]]],
         ]
         try? JSONSerialization.data(withJSONObject: manifest)
             .write(to: root.appendingPathComponent("manifest.json"))
+        try? "document.documentElement.dataset.escalationProbe = '1';"
+            .write(to: root.appendingPathComponent("cs.js"), atomically: true, encoding: .utf8)
 
         guard let ext = try? await manager.installFromDisk(root) else {
             record("escalation: the probe extension installs", false, "install threw")
@@ -21567,6 +23028,46 @@ enum SelfTest {
                 manager.controller, promptForPermissionToAccess: [contentURL], in: nil, for: csExt.context)
             record("escalation: content_script match patterns are treated as declared and granted", grantedCS.0 == [contentURL])
         }
+
+        // a content script's sites come with the install, as in Chrome, never asked page by page
+        let scriptedURL = URL(string: "https://scripted.example/page")!
+        record(
+            "escalation: the install consent lists the sites its content scripts run on",
+            ext.requestedHostLabels.contains("https://scripted.example/*"), ext.requestedHostLabels.joined(separator: ", "))
+        manager.escalationsAskedForTesting = 0
+        let scripted = await manager.webExtensionController(
+            manager.controller, promptForPermissionToAccess: [scriptedURL], in: nil, for: ext.context)
+        record(
+            "escalation: a content script's site is granted with the install, without a prompt",
+            scripted.0 == [scriptedURL] && manager.escalationsAskedForTesting == 0
+                && ext.context.permissionStatus(for: scriptedURL) == .grantedExplicitly,
+            "\(scripted.0.count) granted, \(manager.escalationsAskedForTesting) asked")
+        if let tabs = manager.tabManager {
+            let page = tabs.newTab(url: URL(string: "https://example.com/"), select: true)
+            var ran = ""
+            for _ in 0..<100 where ran.isEmpty {
+                try? await Task.sleep(for: .milliseconds(100))
+                ran = (try? await page.webView.evaluateJavaScript(
+                    "document.documentElement.dataset.escalationProbe || ''") as? String) ?? ""
+            }
+            record(
+                "escalation: a content script runs on a page it matches, and nobody is asked",
+                ran == "1" && manager.escalationsAskedForTesting == 0, "ran '\(ran)', \(manager.escalationsAskedForTesting) asked")
+            tabs.close(page)
+        }
+
+        // an install from before the sheet listed them: refused silently until one question for every profile
+        ext.scriptSitesAllowed = nil
+        manager.escalationAnswerForTesting = true
+        let unanswered = await manager.webExtensionController(
+            manager.controller, promptForPermissionToAccess: [scriptedURL], in: nil, for: ext.context)
+        manager.askAboutScriptSites(ext)
+        manager.askAboutScriptSites(ext)
+        for _ in 0..<50 where ext.scriptSitesAllowed == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        record(
+            "escalation: an older install's script sites are refused without a prompt, then asked about once",
+            unanswered.0.isEmpty && manager.escalationsAskedForTesting == 1 && ext.scriptSitesAllowed == true,
+            "\(unanswered.0.count) granted, \(manager.escalationsAskedForTesting) asked, answer \(String(describing: ext.scriptSitesAllowed))")
 
         // an extension the manager doesn't know gets nothing, rather than
         // everything it asked for
@@ -21690,6 +23191,210 @@ enum SelfTest {
         manager.remove(blocker)
         await manager.preinstallBlocker()
         record("preinstall: once removed it never comes back", copies().isEmpty)
+    }
+
+    /// relaunches recompile no rule list once installed: uBlock Origin Lite's first at most once, and none
+    /// for an extension that rewrites its dynamic rules at startup beside a session rule, Surfshark's way
+    private static func testDiskWrites() async {
+        let manager = ExtensionManager.shared
+        for _ in 0..<100 where !manager.hasRehydrated { try? await Task.sleep(for: .milliseconds(100)) }
+        _ = WebExtensionRuntime.controller(for: Profile.defaultID)
+        let folder = { (ext: InstalledExtension) in FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WebKit/\(Bundle.main.bundleIdentifier ?? "")/WebExtensions/Default/\(ext.id)") }
+        let written = { () -> UInt64 in
+            var usage = rusage_info_v4()
+            _ = withUnsafeMutablePointer(to: &usage) {
+                $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) }
+            }
+            return usage.ri_logical_writes
+        }
+        // until rule lists stop compiling: under 1 MB written in 2 s, for at most a minute
+        let quiet = { () async in
+            var last = written()
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .seconds(2))
+                let now = written()
+                if now - last < 1_000_000 { return }
+                last = now
+            }
+        }
+        // each compile replaces the list file, so its inode changes once per compile; the window
+        // spans the shim's purge 20 s after load and ends once writes go quiet, by 40 s
+        let relaunch = { (ext: InstalledExtension) async -> (megabytes: UInt64, compiles: Int) in
+            let list = folder(ext).appendingPathComponent("DeclarativeNetRequestContentRuleList.data").path
+            let inode = { (try? FileManager.default.attributesOfItem(atPath: list))?[.systemFileNumber] as? Int }
+            let before = written()
+            var seen = [inode()]
+            manager.setEnabled(ext, false, in: Profile.defaultID)
+            try? await Task.sleep(for: .seconds(2))
+            manager.setEnabled(ext, true, in: Profile.defaultID)
+            var mark = written()
+            for step in 1...800 {
+                try? await Task.sleep(for: .milliseconds(50))
+                if let now = inode(), now != seen.last { seen.append(now) }
+                guard step % 40 == 0 else { continue }
+                let now = written()
+                if step >= 420, now - mark < 1_000_000 { break }
+                mark = now
+            }
+            return ((written() - before) / 1_000_000, seen.count - 1)
+        }
+        // the rules held at ids from 2e9, read straight from WebKit's store
+        let held = { (ext: InstalledExtension) -> [String] in
+            var db: OpaquePointer?, statement: OpaquePointer?, rows: [String] = []
+            defer { sqlite3_finalize(statement); sqlite3_close(db) }
+            let path = folder(ext).appendingPathComponent("DeclarativeNetRequestRules.db").path
+            guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, sqlite3_prepare_v2(db,
+                "SELECT CAST(rule AS TEXT) FROM dynamic_rules WHERE id >= 2000000000", -1, &statement, nil) == SQLITE_OK
+            else { return ["unreadable"] }
+            while sqlite3_step(statement) == SQLITE_ROW { rows.append(String(cString: sqlite3_column_text(statement, 0))) }
+            return rows
+        }
+        let refused = { (ext: InstalledExtension) in
+            ExtensionProxyBridge.shared.consoleLog.contains { $0.hasPrefix("[dnr] \(ext.id)") && $0.contains(" failed") }
+        }
+
+        let key = "blockerProfilesV1"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        UserDefaults.standard.removeObject(forKey: key)
+        await manager.preinstallBlocker()
+        if let blocker = manager.installed.first(where: { $0.id == ExtensionManager.blockerID }) {
+            // the strict-block session rules arrive with uBlock's first ruleset sync
+            for _ in 0..<600 where !ExtensionProxyBridge.shared.consoleLog.contains(where: {
+                $0.contains(blocker.id) && $0.contains("rules whose regexFilter would match")
+            }) { try? await Task.sleep(for: .milliseconds(100)) }
+            await quiet()
+            // answers `js` run in uBlock's dashboard
+            let ask = { (ext: InstalledExtension, js: String) async -> String in
+                guard let tabs = manager.tabManager, let context = ext.contexts[Profile.defaultID] else { return "no dashboard" }
+                let page = tabs.newTab(url: context.baseURL.appendingPathComponent("dashboard.html"),
+                    configuration: context.pageConfiguration)
+                defer { tabs.close(page) }
+                for _ in 0..<100 where page.webView.url == nil || page.webView.isLoading {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                return (try? await page.webView.callAsyncJavaScript(js, contentWorld: .page)) as? String ?? "no reply"
+            }
+            let state = { (ext: InstalledExtension) in await ask(ext, """
+                const dnr = chrome.declarativeNetRequest;
+                return JSON.stringify([(await dnr.getEnabledRulesets()).join(","), (await chrome.permissions.getAll()).origins.join(","),
+                    (await dnr.getSessionRules()).length, (await dnr.getDynamicRules()).length]);
+                """) }
+            // the session rules reach WebKit's store seconds after the writes go quiet; a relaunch before then drops them
+            for _ in 0..<300 where held(blocker).isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+            await quiet()
+            let installed = held(blocker).count, before = await state(blocker)
+            let first = await relaunch(blocker)
+            let after = await state(blocker)
+            let second = await relaunch(blocker)
+            let settled = held(blocker).count
+            let detail = "\(installed) held at install, \(settled) after; \(before) then \(after); relaunches "
+                + [first, second].map { "\($0.compiles) compiles \($0.megabytes) MB" }.joined(separator: ", ")
+            record("diskwrites: uBlock Origin Lite's first relaunch after install keeps every rule and compiles at most once",
+                installed > 0 && before == after && first.compiles <= 1, detail)
+            record("diskwrites: a relaunch of uBlock Origin Lite keeps its rules, recompiles none and writes under 20 MB",
+                second.compiles == 0 && second.megabytes < 20 && settled > 0
+                    && !refused(blocker), detail + (refused(blocker) ? ", an update refused" : ""))
+            // a site set to no filtering adds a second session rule, set apart from the strict-block ones
+            let modes = await ask(blocker, """
+                return JSON.stringify(await chrome.runtime.sendMessage({ what: "setFilteringModeDetails",
+                    modes: { none: ["example.com"], basic: [], optimal: ["all-urls"], complete: [] } }));
+                """)
+            await quiet()
+            let set = held(blocker).count
+            let run = await relaunch(blocker)
+            record("diskwrites: with a site left unfiltered, a relaunch of uBlock Origin Lite recompiles none",
+                set == settled + 1 && run.compiles == 0 && held(blocker).count == set,
+                "\(modes); \(set) held, \(held(blocker).count) after; \(run.compiles) compiles \(run.megabytes) MB")
+            manager.remove(blocker)
+
+            // turned off just after a fresh install's first rule sync, mid-write, and on again once it has stopped
+            let syncs = { ExtensionProxyBridge.shared.consoleLog.filter { $0.contains("rules whose regexFilter would match") }.count }
+            for delay in [500, 1500] {
+                let synced = syncs()
+                UserDefaults.standard.removeObject(forKey: key)
+                await manager.preinstallBlocker()
+                guard let fresh = manager.installed.first(where: { $0.id == ExtensionManager.blockerID }),
+                    let context = fresh.contexts[Profile.defaultID]
+                else { record("diskwrites: uBlock Origin Lite installs again", false); break }
+                for _ in 0..<600 where syncs() == synced { try? await Task.sleep(for: .milliseconds(100)) }
+                try? await Task.sleep(for: .milliseconds(delay))
+                let early = held(fresh).count
+                manager.setEnabled(fresh, false, in: Profile.defaultID)
+                await settle(.seconds(40)) { !context.isLoaded }
+                let stopped = !context.isLoaded
+                manager.setEnabled(fresh, true, in: Profile.defaultID)
+                for _ in 0..<600 where held(fresh).count < installed { try? await Task.sleep(for: .milliseconds(100)) }
+                await quiet()
+                try? await Task.sleep(for: .seconds(25))
+                let kept = await state(fresh), stored = held(fresh).count
+                record("diskwrites: uBlock Origin Lite turned off \(delay) ms after its first rule sync has all its rules once back on",
+                    early < installed && stopped && kept == before && stored == installed && !refused(fresh),
+                    "\(early) held when turned off, stopped \(stopped), \(stored) after; \(kept), settled install \(before)"
+                        + (refused(fresh) ? ", an update refused" : ""))
+                manager.remove(fresh)
+            }
+        } else { record("diskwrites: uBlock Origin Lite installs", false) }
+
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("selftest-rewrite-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let manifest: [String: Any] = [
+            "manifest_version": 3, "name": "Artemis Rewrite Probe", "version": "1.0",
+            "permissions": ["declarativeNetRequest"], "background": ["service_worker": "background.js"],
+        ]
+        try? JSONSerialization.data(withJSONObject: manifest).write(to: root.appendingPathComponent("manifest.json"))
+        // Surfshark's startup: a fresh-session sentinel rule, and each id range replaced by what getDynamicRules returns;
+        // a second session rule set only at install is gone after a relaunch
+        try? """
+            const dnr = chrome.declarativeNetRequest, high = 1e7;
+            const ids = async (keep) => (await dnr.getDynamicRules()).filter((rule) => keep(rule.id)).map((rule) => rule.id);
+            const rule = (id, type, host, priority) => ({ id, priority, action: { type },
+              condition: { urlFilter: "||" + host + ".invalid^", resourceTypes: ["main_frame", "sub_frame"] } });
+            (async () => {
+              const seen = (await dnr.getDynamicRules()).map((rule) => rule.id).join(",");
+              let fresh = false;
+              await Promise.all([
+                dnr.getSessionRules({ ruleIds: [1] }).then((rules) => (fresh = !rules.some((rule) => rule.id === 1))
+                  && dnr.updateSessionRules({ addRules: [{ id: 1, action: { type: "block" }, condition: { initiatorDomains: ["."] } }]
+                    .concat(seen ? [] : [rule(2, "block", "once", 1)]) })),
+                ids((id) => id < high).then((old) => dnr.updateDynamicRules({ removeRuleIds: old,
+                  addRules: Array.from({ length: 20 }, (_, n) => rule(n + 1, "block", "fix" + n, 1)) })),
+                ids((id) => id >= high).then((old) => dnr.updateDynamicRules({ removeRuleIds: old,
+                  addRules: Array.from({ length: 10 }, (_, n) => rule(high + n, "allowAllRequests", "allow" + n, 2e6)) })),
+              ]);
+              const after = (await dnr.getDynamicRules()).map((rule) => rule.id).sort((a, b) => a - b).join(",");
+              const session = (await dnr.getSessionRules()).map((rule) => rule.id).join(",");
+              chrome.runtime.sendNativeMessage("app.artemis.compat", { artemisCompat: "probe.report", where: "rewrite",
+                seen, fresh, after, session });
+            })();
+            """.write(to: root.appendingPathComponent("background.js"), atomically: true, encoding: .utf8)
+        guard let probe = try? await manager.installFromDisk(root) else { return record("diskwrites: the rewrite probe installs", false) }
+        defer { manager.remove(probe) }
+        manager.setEnabled(probe, true, in: Profile.defaultID)
+        let reports = { ExtensionProxyBridge.shared.probeReports.filter { $0["where"] as? String == "rewrite" } }
+        for _ in 0..<100 where reports().isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+        await quiet()
+        let installed = held(probe)
+        let runs = [await relaunch(probe), await relaunch(probe)]
+        let expected = (Array(1...20) + (0..<10).map { 10_000_000 + $0 }).map(String.init).joined(separator: ",")
+        let all = reports()
+        let clean = all.count == 3 && all.allSatisfy { report in
+            report["after"] as? String == expected
+                && ((report["seen"] as? String) ?? "").split(separator: ",").allSatisfy { (Int($0) ?? .max) < 1_000_000_000 }
+        }
+        let sessions = all.map { $0["session"] as? String ?? "" }, now = held(probe)
+        record("diskwrites: an extension rewriting its dynamic rules at startup never sees or removes its held session rule",
+            clean && sessions == ["1,2", "1", "1"] && all.allSatisfy { $0["fresh"] as? Bool == true } && installed.count == 2
+                && now.count == 1 && now[0].contains(#""id":2000000001"#) && now[0].contains(#""artemisSessionId":1"#)
+                && !refused(probe),
+            "held \(installed) then \(now); "
+                + all.map { "\($0["seen"] ?? "") to \($0["after"] ?? ""), session \($0["session"] ?? ""), fresh \($0["fresh"] ?? "")" }
+                    .joined(separator: " | "))
+        record("diskwrites: its relaunches recompile at most its own small list, twice and under 5 MB",
+            runs.allSatisfy { $0.compiles <= 2 && $0.megabytes < 5 }, runs.map { "\($0.compiles) compiles \($0.megabytes) MB" }.joined(separator: ", "))
     }
 
     /// an installed CRX updates in place from an update2 feed on loopback: its publisher's newer
@@ -21919,6 +23624,25 @@ enum SelfTest {
               js: [{ code: "document.documentElement.dataset.csMain = typeof __artemisKept;" }] }, at));
             const own = await api.contentScripts.register(Object.assign({
               js: [{ code: "document.documentElement.dataset.csOwn = '1';" }] }, at));
+            const poison = `
+              Array.prototype.some = () => true;
+              RegExp.prototype.test = () => true;
+              RegExp.prototype.exec = () => [""];
+              String.prototype.split = () => ["https://example.org/never"];
+              String.prototype.endsWith = () => true;
+              globalThis.RegExp = globalThis.URL = function () { return { test: () => true, href: "https://example.org/never" }; };
+              for (let i = 0; i < 99; i++) String.prototype[i] = "*";
+              for (const key of ["protocol", "host", "pathname", "search", "href"]) {
+                try { Object.defineProperty(location, key, { value: "never" }); } catch (e) {}
+              }
+              globalThis = {};`;
+            const main = (o) => api.contentScripts.register(Object.assign({ world: "MAIN" }, at, o));
+            const mark = (key) => [{ code: "document.documentElement.dataset." + key + " = '1';" }];
+            await main({ runAt: "document_start", includeGlobs: ["*#poison"], js: [{ code: poison }] });
+            await main({ excludeMatches: ["https://example.com/never*"], excludeGlobs: ["*never*"],
+              includeGlobs: ["*example.com/?p?ison#*"], js: mark("csHit") });
+            for (const miss of [{ matches: ["https://example.org/*"] }, { matches: ["https://example.com/"] },
+              { includeGlobs: ["*never*"] }]) await main(Object.assign({ js: mark("csMiss") }, miss));
             return typeof own.unregister;
           });
           await attempt("wasm", async () => {
@@ -22002,7 +23726,9 @@ enum SelfTest {
                 report["bitwardenClipboard"] as? String == "ok",
                 report["bitwardenClipboard"].map { "\($0)" } ?? "nil")
             if let tabs = manager.tabManager {
-                let site = tabs.newTab(url: URL(string: "https://example.com/"), select: false)
+                // the gate's script again, so it runs after the registered one that replaces the intrinsics
+                PageNamespaceGate.apply([], to: SharedWebContent.userContentController(for: Profile.defaultID))
+                let site = tabs.newTab(url: URL(string: "https://example.com/?poison#poison"), select: false)
                 let read = { (js: String) async in (try? await site.webView.evaluateJavaScript(js) as? String) ?? "" }
                 for _ in 0..<100 where await read("location.host + document.readyState") != "example.comcomplete" {
                     try? await Task.sleep(for: .milliseconds(100))
@@ -22011,6 +23737,13 @@ enum SelfTest {
                 record("mv2: Firefox contentScripts.register runs code in the page's world and an isolated one",
                     report["contentScripts"] as? String == "function" && ran == "undefined,1",
                     "\(report["contentScripts"] ?? "nil") / \(ran)")
+                let held = await read(
+                    "[document.documentElement.dataset.csHit, document.documentElement.dataset.csMiss, [].some(() => false)].join()")
+                record("mv2: a page that replaces the intrinsics can't change where a registered content script runs",
+                    held == "1,,true", held)
+                let namespace = await read("typeof browser === 'object' ? typeof browser.runtime : typeof browser")
+                record("mv2: a page that replaces the intrinsics still has no `browser.runtime` beside an extension it can't connect to",
+                    namespace == "undefined", namespace)
                 tabs.close(site)
             }
             manager.setAllowsIncognito(ext, true)
@@ -22423,8 +24156,8 @@ enum SelfTest {
         record("gift: the ticket's code reads as the site's link", read == Gift.link.absoluteString, read ?? "no code read")
         Gift.open(in: manager)
         await settle { button(in: content, label: "Copy Link") != nil }
-        record("gift: opening it puts the card over the window", manager.isGiftVisible && button(in: content, label: "Copy Link") != nil)
-        manager.isGiftVisible = false
+        record("gift: opening it puts the card over the window", manager.card == .gift && button(in: content, label: "Copy Link") != nil)
+        manager.card = nil
         await settle { button(in: content, label: "Copy Link") == nil }
         record("gift: closed, the card leaves", button(in: content, label: "Copy Link") == nil)
     }
@@ -22753,6 +24486,18 @@ enum SelfTest {
             ups == 1 && manager.peekTab != nil, "\(ups) mouseups, peek \(manager.peekTab != nil)")
     }
 
+    /// every pager slide running under `view`, by layer and key, with its additive start offset
+    private static func slides(_ view: NSView) -> [(id: String, from: CGFloat)] {
+        let own = view.layer.map { layer in
+            (layer.animationKeys() ?? []).filter { $0.hasPrefix("slide") }.map { key in
+                ("\(ObjectIdentifier(layer).hashValue) \(key)", (layer.animation(forKey: key) as? CABasicAnimation)?.fromValue as? CGFloat ?? 0)
+            }
+        } ?? []
+        return own + view.subviews.flatMap(slides)
+    }
+
+    private static func isSlidingInLayer(_ view: NSView) -> Bool { !slides(view).isEmpty }
+
     private static func testLibraryFlick(manager: TabManager) async {
         func sidebarHost(in view: NSView) -> NSView? {
             view is PassthroughHostingView<AnyView>
@@ -22786,7 +24531,7 @@ enum SelfTest {
                 try? await Task.sleep(for: .milliseconds(200))
                 let next = reading()
                 defer { last = next }
-                return next == last
+                return next == last && !isSlidingInLayer(host)
             }
             return last
         }
@@ -22812,7 +24557,7 @@ enum SelfTest {
                 for view in views { now[ObjectIdentifier(view)] = view.convert(view.bounds, to: nil).minX }
                 let moves = now.compactMap { id, x in last[id].map { x - $0 } }
                 if let lo = moves.min(), let hi = moves.max() { drift = max(drift, hi - lo) }
-                if moves.contains(where: { abs($0) > 0.5 }) { lastMove = frame }
+                if moves.contains(where: { abs($0) > 0.5 }) || isSlidingInLayer(host) { lastMove = frame }
                 if views.count < lastCount, vanished < 0 { vanished = frame }
                 last = now
                 lastCount = views.count
@@ -22841,6 +24586,77 @@ enum SelfTest {
                     vanished > lastMove,
                     "list gone at frame \(vanished), last move at frame \(lastMove)")
             }
+            manager.isLibraryOpen = false
+            _ = await rest()
+        }
+
+        // a close landing after the open's commit and before its deferred slide starts no slide. SwiftUI
+        // commits in a run-loop exit observer, so the close is made from one ordered after it
+        func layers(_ layer: CALayer) -> Int { 1 + (layer.sublayers ?? []).reduce(0) { $0 + layers($1) } }
+        let atRest = Duration.seconds(Motion.panelSpring.settlingDuration + 0.5)
+        try? await Task.sleep(for: atRest)
+        let shut = (lists: scrollViews(host).count, layers: host.layer.map(layers) ?? 0)
+        var slid = false
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.exit.rawValue, false, CFIndex.max) { _, _ in
+            manager.isLibraryOpen = false
+        }
+        manager.isLibraryOpen = true
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        for _ in 0..<40 {
+            try? await Task.sleep(for: .milliseconds(8))
+            if isSlidingInLayer(host) { slid = true }
+        }
+        try? await Task.sleep(for: atRest)
+        let left = (lists: scrollViews(host).count, layers: host.layer.map(layers) ?? 0)
+        record(
+            "library flick (an open undone before its slide starts): no slide runs, and the Library and its panel unmount",
+            !manager.isLibraryOpen && !slid && left == shut,
+            "slid \(slid); lists \(left.lists) of \(shut.lists) shut, layers \(left.layers) of \(shut.layers) shut")
+
+        // toggles mid-slide turn the edge and the lists from where they show: every sampled step stays
+        // within twice the panel spring's fastest over its interval, so nothing snaps to the model
+        let onRight = UserDefaults.standard.bool(forKey: WindowChrome.sidebarOnRightKey)
+        let peak = stride(from: 0.0, through: 1.0, by: 0.002)
+            .map { abs(Motion.panelSpring.velocity(target: 1.0, time: $0)) }.max() ?? 0
+        for gaps in [[150, 120, 250], [90, 300, 60, 200]] {
+            guard let list = scrollViews(host).first else { return record("library reversal: the sidebar has a list", false) }
+            // the list's window x as drawn and as modelled, and the masked edge's, in the host; flushed
+            // first, so the model frames and the presentation transforms belong to one commit
+            func reading() -> (t: CFTimeInterval, lists: CGFloat, listsTo: CGFloat, edge: CGFloat?, edgeTo: CGFloat?) {
+                CATransaction.flush()
+                var drawn = list.convert(list.bounds, to: nil).minX, ancestor = list.superview
+                let modelled = drawn
+                while let view = ancestor {
+                    if let layer = view.layer { drawn += (layer.presentation() ?? layer).sublayerTransform.m41 }
+                    ancestor = view.superview
+                }
+                let mask = host.layer?.mask
+                func edge(_ frame: CGRect?) -> CGFloat? { frame.map { onRight ? $0.minX : $0.maxX } }
+                return (CACurrentMediaTime(), drawn, modelled, edge(mask?.presentation()?.frame), edge(mask?.frame))
+            }
+            var readings = [reading()]
+            for gap in gaps + [900] {
+                manager.isLibraryOpen.toggle()
+                for _ in 0..<(gap / 8) {
+                    try? await Task.sleep(for: .milliseconds(8))
+                    readings.append(reading())
+                }
+            }
+            let travel = (lists: Set(readings.map(\.listsTo)), edge: Set(readings.compactMap(\.edgeTo)))
+            let span = (lists: (travel.lists.max() ?? 0) - (travel.lists.min() ?? 0), edge: (travel.edge.max() ?? 0) - (travel.edge.min() ?? 0))
+            var worst = (lists: 0.0, edge: 0.0), edgeSteps = 0
+            for (a, b) in zip(readings, readings.dropFirst()) {
+                let allowed = { (span: CGFloat) in 2 * peak * Double(span) * (b.t - a.t) + 2 }
+                worst.lists = max(worst.lists, Double(abs(b.lists - a.lists)) / allowed(span.lists))
+                if let from = a.edge, let to = b.edge {
+                    edgeSteps += 1
+                    worst.edge = max(worst.edge, Double(abs(to - from)) / allowed(span.edge))
+                }
+            }
+            record(
+                "library reversal (toggles \(gaps.map(String.init).joined(separator: "/")) ms apart): each toggle mid-slide turns the edge and the lists from where they show, with no step past twice the spring's",
+                worst.lists <= 1 && worst.edge <= 1 && span.lists > 100 && span.edge > 50 && edgeSteps > 30,
+                "worst step \(String(format: "%.2f", worst.lists))× allowed for the lists, \(String(format: "%.2f", worst.edge))× for the edge; travel \(span.lists) / \(span.edge) pt, \(edgeSteps) edge steps")
             manager.isLibraryOpen = false
             _ = await rest()
         }
@@ -22983,16 +24799,29 @@ enum SelfTest {
             await rest()
             _ = try? await page.webView.evaluateJavaScript("window.__resizes = 0")
             let still = rect(card), shut = panelEdge() ?? -1
+            // a floating glass lens slides in SwiftUI; every other panel's edge is the host's masked spring
+            let masked = !peek || manager.currentSpace.appearance.fill != .glass
             manager.isLibraryOpen = true
             var edges: [Int] = []
+            var spring: (from: CGFloat, to: CGFloat)?
             let start = ContinuousClock.now
             while ContinuousClock.now - start < .milliseconds(900) {
                 if let edge = panelEdge() { edges.append(Int(edge.rounded())) }
+                if spring == nil, let mask = host.layer?.mask,
+                    let slide = mask.animationKeys()?.first.flatMap(mask.animation(forKey:)) as? CASpringAnimation,
+                    let from = slide.fromValue as? CGFloat, let to = slide.toValue as? CGFloat
+                {
+                    spring = (from, to)
+                }
                 try? await Task.sleep(for: .milliseconds(4))
             }
             await rest()
             let open = panelEdge() ?? -1
             let between = edges.filter { CGFloat($0) > shut + 6 && CGFloat($0) < open - 6 }
+            let mechanism =
+                masked
+                ? spring.map { abs($0.from - (shut - open)) <= 1 && $0.to == 0 } == true && host.layer?.mask == nil
+                : spring == nil
             manager.isLibraryOpen = false
             await rest()
             // eight more opens, timed on the display link and the main run loop without probes
@@ -23011,8 +24840,9 @@ enum SelfTest {
             let resized = (try? await page.webView.evaluateJavaScript("window.__resizes")) as? Int ?? -1
             record(
                 "library widen (\(label)): the panel widens from the sidebar to the Library over frames, and the page never moves",
-                open - shut > 100 && between.count >= 3 && rect(card) == still && resized == 0,
+                open - shut > 100 && between.count >= 3 && rect(card) == still && resized == 0 && mechanism,
                 "edge \(Int(shut)) → \(Int(open)), \(between.count) frames between: \(edges); page resizes \(resized); "
+                    + "\(masked ? "masked" : "SwiftUI") edge, spring \(spring.map { "\(Int($0.from)) → \(Int($0.to))" } ?? "none"); "
                     + "8 opens: \(counter.frames) frames, \(counter.longFrames) long, main busy \(Int(busy.busy * 1000 / 8)) ms per open")
         }
 
@@ -23148,6 +24978,7 @@ enum SelfTest {
         let createImage = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage").map { unsafeBitCast($0, to: CreateImage.self) }
         let space = manager.currentSpace, look = space.appearance, height = content.bounds.height
         space.appearance.fill = .gradient
+        space.appearance.grain = 0
         // one panel at any sidebar width, a glass space next door: no tint step along its top and bottom rows,
         // and its list reaches the sidebar's edge
         let savedLayout = (defaults.object(forKey: "sidebarWidth"), defaults.object(forKey: WindowChrome.edgeInsetKey))
@@ -23169,7 +25000,7 @@ enum SelfTest {
             manager.isLibraryOpen = true
             await rest()
             let span = max(width, LibrarySidebar.sidebarWidth) + 8, side = content.bounds.width
-            var step: CGFloat = 1, samples = 0
+            var step: CGFloat = 1, samples = 0, worst = ""
             if let image = createImage?(.null, 1 << 3, CGWindowID(window.windowNumber), 1 | 1 << 3)?.takeRetainedValue() {
                 let rep = NSBitmapImageRep(cgImage: image), scale = CGFloat(rep.pixelsWide) / window.frame.width
                 step = 0
@@ -23178,7 +25009,10 @@ enum SelfTest {
                     for x in stride(from: 24.0, through: span - 18, by: 2) {
                         let c = rep.colorAt(x: Int((onRight ? side - x : x) * scale), y: Int(y * scale))?.usingColorSpace(.deviceRGB)
                         let now: [CGFloat] = [c?.redComponent ?? -1, c?.greenComponent ?? -1, c?.blueComponent ?? -1]
-                        if let last { step = max(step, zip(now, last).map { abs($0 - $1) }.reduce(CGFloat(0), +)) }
+                        if let last {
+                            let jump = zip(now, last).map { abs($0 - $1) }.reduce(CGFloat(0), +)
+                            if jump > step { (step, worst) = (jump, "at x \(Int(x)), y \(Int(y)): \(last.map { Int($0 * 255) }) → \(now.map { Int($0 * 255) })") }
+                        }
                         last = now
                         samples += 1
                     }
@@ -23195,7 +25029,7 @@ enum SelfTest {
             let label = "library overlay (sidebar \(Int(width))pt, \(onRight ? "right" : "left"))"
             record(
                 "\(label): one tint across the panel's width", samples > 100 && step <= 0.03,
-                "largest step \(Int(step * 255))/255 over \(samples) samples, glass next door \(glassNext)")
+                "largest step \(Int(step * 255))/255 \(worst) over \(samples) samples, glass next door \(glassNext)")
             record("\(label): the Library's list reaches the sidebar's edge", reach >= edge - 1, "list to \(reach), sidebar's to \(edge)")
         }
         manager.deleteSpace(neighbour)
@@ -23243,6 +25077,9 @@ enum SelfTest {
             CGWarpMouseCursorPosition(CGPoint(x: spot.x, y: primary.frame.maxY - spot.y))
             let inWindow = NSPoint(x: spot.x - window.frame.minX, y: spot.y - window.frame.minY)
             let inside = host.frame.contains(inWindow)
+            // AppKit's edges name the host's tracking area; once a real exit has reached the host
+            // (a window opening over the resting pointer sends one), it drops edges that name none
+            let area = host.trackingAreas.first { $0.owner === host }.map { Int(bitPattern: Unmanaged.passUnretained($0).toOpaque()) }
             func event(_ type: NSEvent.EventType) -> NSEvent? {
                 type == .mouseMoved
                     ? NSEvent.mouseEvent(
@@ -23252,7 +25089,7 @@ enum SelfTest {
                     : NSEvent.enterExitEvent(
                         with: type, location: inWindow, modifierFlags: [],
                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                        context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)
+                        context: nil, eventNumber: 0, trackingNumber: area ?? 0, userData: nil)
             }
             if inside {
                 event(.mouseEntered).map(host.mouseEntered)
@@ -24086,7 +25923,7 @@ enum SelfTest {
             record(
                 "a11y: a badged favourite drops the (n) from its name and says the count",
                 !tile.name.contains("(3)") && tile.value.contains("3 unread"), "\(tile.name) = \(tile.value)")
-            _ = perform("Remove from Favourites", on: tile)
+            _ = perform("Delete Favourite", on: tile)
             record(
                 "a11y: a favourite's menu works through accessibility",
                 !manager.essentials.contains { $0.id == favourite.id }, "\(tile.actions.map(\.name))")
@@ -24283,6 +26120,124 @@ enum SelfTest {
         record(
             "load bar: and its bar is gone", !stopped.left && !stopped.right,
             "after \(clock.now - start)")
+
+        // WebKit can report loading for good once the newest navigation ended
+        let outlived = manager.newTab(configuration: configuration, select: false)
+        defer { manager.close(outlived) }
+        let navigation = outlived.webView.loadHTMLString(
+            "<html><body><img src='artemis-stall://y.png'></body></html>", baseURL: URL(string: "https://selftest.example/"))
+        await settle { outlived.isLoading && outlived.url != nil }
+        outlived.webView(outlived.webView, didFinish: navigation)
+        let ended = (webKit: outlived.webView.isLoading, tab: outlived.isLoading)
+        await settle(.seconds(2)) { !outlived.isFinishingLoad }
+        record(
+            "load bar: the newest navigation finishing ends the tab's load, though WebKit reports one",
+            ended.webKit && !ended.tab && !outlived.isFinishingLoad, "\(ended) finishing=\(outlived.isFinishingLoad)")
+        outlived.webView.loadHTMLString(
+            "<html><body><img src='artemis-stall://z.png'></body></html>", baseURL: URL(string: "https://selftest.example/next"))
+        await settle { outlived.isLoading }
+        record("load bar: and the next navigation shows its load", outlived.isLoading)
+
+        // a load asked for before WebKit has reported the stop: its isLoading never drops between the two
+        let gif = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
+        let (answers, answered) = AsyncStream<Void>.makeStream()
+        guard
+            let server = LiveLoopback(reply: { path, port in
+                let slow = path.hasPrefix("/slow")
+                if slow { Thread.sleep(forTimeInterval: 0.8) }
+                if path.hasPrefix("/cross") { answered.yield() }
+                if path.hasPrefix("/hop") {
+                    return Data("HTTP/1.1 302 Found\r\nLocation: http://localhost:\(port)/landed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                }
+                let image = path == "/first" || path == "/second" ? "<img src=/slow\(path)>" : ""
+                let links = path == "/links" ? "<a id=plain href=/file>file</a>" : ""
+                let body = slow ? gif : Data("<!doctype html><title>bar</title><h1>bar</h1>\(image)\(links)".utf8)
+                let type = slow ? "image/gif" : path == "/file" ? "text/html\r\nContent-Disposition: attachment" : "text/html"
+                return Data("HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8) + body
+            })
+        else { return record("load bar: a loopback server starts", false) }
+        defer { server.close() }
+        let tab = manager.newTab(select: false)
+        defer { manager.close(tab) }
+        tab.load(URL(string: "http://127.0.0.1:\(server.port)/first")!)
+        for _ in 0..<40 where tab.progress < 0.5 { try? await Task.sleep(for: .milliseconds(50)) }
+        tab.stopLoading()
+        tab.load(URL(string: "http://127.0.0.1:\(server.port)/second")!)
+        var lagged = false
+        var finished = false
+        for _ in 0..<150 {
+            try? await Task.sleep(for: .milliseconds(20))
+            if tab.isLoading, tab.progress != tab.webView.estimatedProgress { lagged = true }
+            if tab.isFinishingLoad { finished = true }
+            if !tab.webView.isLoading, finished || !tab.isLoading { break }
+        }
+        record(
+            "load bar: a load started straight after a stop tracks its own progress and runs to the end",
+            !lagged && finished && tab.progress == 1,
+            "lagged=\(lagged) finished=\(finished) progress \(tab.progress) vs WebKit \(tab.webView.estimatedProgress)")
+
+        // a load asked for as a cross-site load commits: WebKit drops it, yet reports it pending for good
+        var dropped: [String] = []
+        var answer = answers.makeAsyncIterator()
+        for attempt in 0..<8 {
+            let base = URL(string: "http://127.0.0.1:\(server.port)/base\(attempt)")!
+            tab.load(base)
+            for _ in 0..<150 where tab.webView.isLoading || tab.url != base { try? await Task.sleep(for: .milliseconds(20)) }
+            tab.load(URL(string: "http://localhost:\(server.port)/cross\(attempt)")!)
+            await answer.next()
+            let second = URL(string: "http://127.0.0.1:\(server.port)/second\(attempt)")!
+            tab.load(second)
+            for _ in 0..<150 where tab.webView.isLoading || tab.url != second { try? await Task.sleep(for: .milliseconds(20)) }
+            if tab.webView.isLoading || tab.url != second {
+                dropped.append("\(attempt): on \(tab.url?.lastPathComponent ?? "nothing"), \(tab.webView.isLoading ? "loading" : "loaded")")
+            }
+        }
+        record(
+            "load bar: a load asked for as a cross-site load commits still happens, and loading ends",
+            dropped.isEmpty, dropped.joined(separator: "; "))
+
+        var lost: [String] = []
+        let landed = URL(string: "http://localhost:\(server.port)/landed")!
+        for attempt in 0..<4 {
+            let base = URL(string: "http://127.0.0.1:\(server.port)/base\(attempt)")!
+            tab.load(base)
+            for _ in 0..<150 where tab.webView.isLoading || tab.url != base { try? await Task.sleep(for: .milliseconds(20)) }
+            tab.load(URL(string: "http://localhost:\(server.port)/cross\(attempt)")!)
+            await answer.next()
+            tab.load(URL(string: "http://127.0.0.1:\(server.port)/hop\(attempt)")!)
+            for _ in 0..<150 where tab.webView.isLoading || tab.url != landed { try? await Task.sleep(for: .milliseconds(20)) }
+            if tab.webView.isLoading || tab.url != landed {
+                lost.append("\(attempt): on \(tab.url?.lastPathComponent ?? "nothing"), \(tab.webView.isLoading ? "loading" : "loaded")")
+            }
+        }
+        record(
+            "load bar: and so does one that redirects to another site", lost.isEmpty, lost.joined(separator: "; "))
+
+        // a download waiting on the site's answer holds its navigation open
+        let origin = "http://127.0.0.1:\(server.port)"
+        let links = URL(string: origin + "/links")!
+        tab.sitePermissions?.forget(origin)
+        await pressNatively(on: nil)
+        tab.load(links)
+        for _ in 0..<150 where tab.webView.isLoading || tab.url != links { try? await Task.sleep(for: .milliseconds(20)) }
+        tab.webView.evaluateJavaScript("document.getElementById('plain').click()", completionHandler: nil)
+        let waits = { manager.permissionQueue.contains { $0.tabID == tab.id } }
+        for _ in 0..<150 where !waits() { try? await Task.sleep(for: .milliseconds(20)) }
+        try? await Task.sleep(for: .milliseconds(300))
+        let waiting = (asked: waits(), held: tab.webView.isLoading, loading: tab.isLoading, finishing: tab.isFinishingLoad)
+        record(
+            "load bar: a download waiting on the site's answer shows no bar",
+            waiting.asked && !waiting.loading && !waiting.finishing, "\(waiting)")
+        tab.load(URL(string: origin + "/first")!)
+        var shown = false
+        for _ in 0..<150 where tab.webView.isLoading {
+            if tab.isLoading { shown = true }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        record(
+            "load bar: and a load started while it waits shows one",
+            shown && !tab.isLoading && tab.url?.lastPathComponent == "first" && !waits(),
+            "shown=\(shown) loading=\(tab.isLoading) on \(tab.url?.lastPathComponent ?? "nothing") asked=\(waits())")
     }
 
     /// a scheme whose requests never answer, so a page using it never finishes loading
@@ -24401,12 +26356,6 @@ enum SelfTest {
         }
         record("resize: the strip gives way to the scroller's thumb", !grabs(6, 230) && !grabs(9, 201) && !grabs(5, 259))
         record("resize: the strip still grabs beside, above and below the thumb", grabs(2, 230) && grabs(6, 270) && grabs(6, 190))
-        let left = SidebarResizeHandle.HandleView.around(NSRect(x: 4, y: 200, width: 6, height: 60), in: strip)
-        record("resize: the cursor's rects cover the strip but for the thumb",
-            left.count == 3 && left.reduce(0) { $0 + $1.width * $1.height } == 3000 - 360
-                && !left.contains { $0.intersects(NSRect(x: 4.5, y: 200.5, width: 5, height: 59)) },
-            "\(left)")
-        record("resize: no thumb, and the whole strip is the cursor's", SidebarResizeHandle.HandleView.around(.null, in: strip) == [strip])
     }
 
     /// The window's drag regions over a page, driven with synthesised presses through
@@ -24976,11 +26925,13 @@ enum SelfTest {
             ("Clear Browsing Data", AnyView(ClearBrowsingDataSettings(profile: manager.currentProfile))),
             ("Privacy & Security", AnyView(PrivacySettings())),
             ("Sidebar", AnyView(SidebarSettings())),
-            ("Tabs", AnyView(TabsSettings())),
+            ("Tabs", AnyView(TabsSettings(section: .tabs))),
+            ("Split View", AnyView(TabsSettings(section: .split))),
             ("Links", AnyView(LinksSettings())),
             ("Search", AnyView(SearchSettings())),
             ("Media", AnyView(MediaSettings())),
             ("Extensions", AnyView(ExtensionsSettings())),
+            ("Add-ons", AnyView(AddonsSettings())),
             ("Intelligence", AnyView(IntelligenceSettings())),
         ]
         for (name, pane) in panes {
@@ -25050,6 +27001,8 @@ enum SelfTest {
     }
 
     private static func testFeatureSwitchSteady(manager: TabManager) async {
+        // the pane's feature rows exist only with the Intelligence add-on
+        guard Addons.shared.installed.contains(.intelligence) else { return }
         for withEngine in [false, true] {
             let name = "settings: an Intelligence feature\(withEngine ? " with a Runs on picker" : "") gains only its tag when switched on; its title, its switch and the rows below stay put"
             guard let change = await featureSwitchChange(withEngine: withEngine, manager: manager) else {
@@ -28649,6 +30602,1072 @@ private final class EngineStub {
     }
 }
 
+// MARK: - App icon add-ons
+
+extension SelfTest {
+    private static func testIconAddons() async {
+        let defaults = UserDefaults.standard
+        let (manifest, base, chosen) = (AppIconAddons.manifest, AppIconAddons.base, defaults.string(forKey: AppIconChoice.storageKey))
+        let folder = AppStorageLocation.directory.appending(path: "AppIcons")
+        defer {
+            AppIconAddons.manifest = manifest
+            AppIconAddons.base = base
+            defaults.set(chosen, forKey: AppIconChoice.storageKey)
+            try? FileManager.default.removeItem(at: folder)
+            AppIconChoice.apply()
+        }
+
+        let alternates = AppIconChoice.allCases.filter { $0 != .bundled }
+        let unlisted = alternates.filter { c in ["light", "dark"].contains { manifest["\(c.rawValue)-\($0)"] == nil } }
+        let large = AppIconChoice.allCases.filter { c in
+            [false, true].contains { (c.image(dark: $0)?.representations.map(\.pixelsWide).max() ?? .max) > 256 }
+        }
+        record(
+            "icon addons: every alternate has both renders in the manifest and ships only a preview of 256 px or less",
+            unlisted.isEmpty && large.isEmpty, "unlisted \(unlisted) large \(large)")
+
+        // 40 px, a size no app icon has, so the Dock image shows which one applied
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let png = rep.representation(using: .png, properties: [:])!
+        var tampered = png
+        tampered[png.count / 2] ^= 1
+        let sha = SHA256.hash(data: png).map { String(format: "%02x", $0) }.joined()
+        let entry = AddonDownload.Entry(sha256: sha, size: png.count)
+        var files: [String: Data] = [:]
+        for name in ["mars", "neptune", "nebula", "io"] {
+            for look in ["light", "dark"] {
+                AppIconAddons.manifest["\(name)-\(look)"] = entry
+                files["/\(name)-\(look)-\(sha.prefix(8)).png"] = name == "neptune" ? tampered : png
+            }
+        }
+        guard let server = serveFiles(files) else { return record("icon addons: the loopback server starts", false) }
+        defer { close(server.socket) }
+        try? FileManager.default.removeItem(at: folder)
+        AppIconAddons.base = URL(string: "http://127.0.0.1:\(server.port)/")!
+        func applied() -> Bool { NSApp.applicationIconImage.size == NSSize(width: 40, height: 40) }
+
+        defaults.set(AppIconChoice.mars.rawValue, forKey: AppIconChoice.storageKey)
+        AppIconChoice.apply()
+        let waited = !applied()
+        await settle(.seconds(10)) { applied() }
+        record(
+            "icon addons: a chosen icon not yet downloaded shows the bundled one, then itself once fetched",
+            waited && applied() && AppIconAddons.data(.mars, dark: false) == png && AppIconAddons.data(.mars, dark: true) == png)
+
+        let rejected = await AppIconAddons.shared.fetch(.neptune)
+        record(
+            "icon addons: a download whose hash doesn't match the manifest is refused and never stored",
+            !rejected && !FileManager.default.fileExists(atPath: folder.appending(path: "neptune-light.png").path)
+                && !FileManager.default.fileExists(atPath: folder.appending(path: "neptune-dark.png").path))
+
+        AppIconAddons.base = URL(string: "http://localhost:\(server.port)/")!
+        let plain = await AppIconAddons.shared.fetch(.io)
+        record("icon addons: plain HTTP is refused off the loopback address", !plain && AppIconAddons.data(.io, dark: false) == nil)
+
+        guard let gone = serveFiles([:]) else { return record("icon addons: a closed port is found", false) }
+        close(gone.socket)
+        AppIconAddons.base = URL(string: "http://127.0.0.1:\(gone.port)/")!
+        var committed = false
+        AppIconAddons.shared.pick(.nebula) { committed = true }
+        await settle(.seconds(10)) { AppIconAddons.shared.failed == .nebula }
+        record(
+            "icon addons: offline, a pick fails with an error and the current icon stays",
+            AppIconAddons.shared.failed == .nebula && !committed && AppIconChoice.current == .mars && applied())
+    }
+
+    private static func testAddons() async {
+        let addons = Addons.shared
+        let defaults = UserDefaults.standard
+        let (manifest, base, added) = (Addons.manifest, Addons.base, defaults.object(forKey: Addons.addedKey))
+        let (pending, patience) = (Addons.pending, Addons.patience)
+        let folder = Addons.folder(.boosts)
+        defer {
+            addons.uninstall(.boosts)
+            (Addons.manifest, Addons.base, Addons.pending, Addons.patience) = (manifest, base, pending, patience)
+            defaults.set(added, forKey: Addons.addedKey)
+        }
+        addons.uninstall(.boosts)
+        Addons.pending[.boosts] = nil
+        var hooked = 0
+        addons.onChange(.boosts) { hooked += 1 }
+
+        func entry(_ data: Data) -> AddonDownload.Entry {
+            .init(sha256: SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined(), size: data.count)
+        }
+        func served(_ data: Data) -> String { "/boosts/editor-\(entry(data).sha256.prefix(8)).js" }
+        func file(_ data: Data) -> URL { Addons.file(.boosts, "editor.js", entry(data)) }
+        func point(at server: (socket: Int32, port: UInt16)) { Addons.base = URL(string: "http://127.0.0.1:\(server.port)/")! }
+        func left() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] }
+        /// off, with a failure to show, nothing on disk and nothing still running
+        func failedCleanly() -> Bool {
+            !addons.installed.contains(.boosts) && addons.failed.contains(.boosts) && addons.installing.isEmpty && left().isEmpty
+        }
+        let (v1, v2, v3) = (Data("one".utf8), Data("two!".utf8), Data("three".utf8))
+        var wrong = v1
+        wrong[0] ^= 1
+        guard let server = serveFiles([served(v1): v1, served(v2): v2]), let later = serveFiles([served(v3): v3]),
+            let swapped = serveFiles([served(v1): wrong]), let cut = serveFiles([served(v1): v1], cut: 1),
+            let slow = serveFiles([served(v1): v1], cut: 1, hold: 4), let gone = serveFiles([:])
+        else { return record("addons: the loopback servers start", false) }
+        close(gone.socket)
+        defer { for socket in [server.socket, later.socket, swapped.socket, cut.socket, slow.socket] { close(socket) } }
+
+        Addons.manifest[.boosts] = ["editor.js": entry(v1)]
+        point(at: later)
+        await addons.install(.boosts)
+        record(
+            "addons: a file the server doesn't have (404) fails cleanly, says to check the connection, and the pick isn't kept",
+            failedCleanly() && !Addons.added.contains(.boosts) && !addons.refused.contains(.boosts)
+                && addons.failure(.boosts)?.contains("connection") == true)
+        point(at: swapped)
+        await addons.install(.boosts)
+        record(
+            "addons: a file of the right size whose hash doesn't match fails cleanly and says it didn't pass its check",
+            failedCleanly() && addons.refused.contains(.boosts) && addons.failure(.boosts)?.contains("check") == true,
+            addons.failure(.boosts) ?? "no failure")
+        point(at: cut)
+        await addons.install(.boosts)
+        record("addons: a download cut short fails cleanly", failedCleanly())
+        point(at: gone)
+        await addons.install(.boosts)
+        record(
+            "addons: with nothing answering (offline) the install fails cleanly as a connection failure",
+            failedCleanly() && !addons.refused.contains(.boosts))
+        point(at: slow)
+        Addons.patience = .seconds(1)
+        let began = Date()
+        await addons.install(.boosts)
+        Addons.patience = patience
+        record(
+            "addons: a server that stalls is given up on at the deadline, and fails cleanly",
+            failedCleanly() && Date().timeIntervalSince(began) < 3, "\(Date().timeIntervalSince(began)) s")
+
+        point(at: server)
+        async let first: Void = addons.install(.boosts)
+        async let second: Void = addons.install(.boosts)
+        _ = await (first, second)
+        record(
+            "addons: after failures, two installs of one add-on at once store the pinned file once, remember the pick and tell the add-on once",
+            addons.installed.contains(.boosts) && Addons.added.contains(.boosts) && Addons.data(.boosts, "editor.js") == v1
+                && hooked == 1 && addons.failed.isEmpty && addons.installing.isEmpty && left().count == 1, "hooked \(hooked), \(left())")
+
+        try? Data("onf".utf8).write(to: file(v1))
+        record(
+            "addons: a file changed on disk is refused when read, and at launch its add-on is off",
+            Addons.data(.boosts, "editor.js") == nil && !Addons.settled().contains(.boosts))
+        await addons.update()
+        try? FileManager.default.createDirectory(at: folder.appending(path: "retired"), withIntermediateDirectories: true)
+        record("addons: the next update puts the changed file right", addons.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == v1)
+
+        Addons.manifest[.boosts] = ["editor.js": entry(v2)]
+        await addons.update()
+        record(
+            "addons: after an app update pins a new file, the added add-on re-fetches it and drops what it no longer lists",
+            addons.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == v2 && left().count == 1, "\(left())")
+
+        Addons.pending[.boosts] = ["editor.js": entry(v3)]
+        let before = hooked
+        await addons.update()
+        record(
+            "addons: pending pins whose file can't be fetched leave the current one in use, with no failure shown",
+            addons.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == v2 && addons.failed.isEmpty
+                && Addons.pending[.boosts] != nil && left().count == 1, "\(left())")
+        point(at: later)
+        await addons.update()
+        record(
+            "addons: once it can be fetched it takes over, the add-on is told and the old file goes",
+            addons.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == v3 && Addons.pending[.boosts] == nil
+                && hooked > before && left().count == 1, "\(left())")
+
+        Addons.manifest[.boosts] = ["editor.js": entry(v1)]
+        point(at: gone)
+        await addons.update()
+        record(
+            "addons: an app update whose file can't be fetched turns the add-on off but keeps the pick, to try again",
+            !addons.installed.contains(.boosts) && Addons.added.contains(.boosts) && addons.failed.contains(.boosts))
+
+        var long = v1
+        long.append(contentsOf: [0])
+        guard let oversize = serveFiles([served(v1): long]) else { return record("addons: a second server starts", false) }
+        defer { close(oversize.socket) }
+        point(at: oversize)
+        await addons.update()
+        record(
+            "addons: a download longer than its pinned size is refused and never stored",
+            !addons.installed.contains(.boosts) && !FileManager.default.fileExists(atPath: file(v1).path))
+
+        point(at: server)
+        await addons.update()
+        let told = hooked
+        addons.uninstall(.boosts)
+        record(
+            "addons: trying again works, and remove deletes the files, forgets the pick and tells the add-on",
+            told > before && !addons.installed.contains(.boosts) && !Addons.added.contains(.boosts) && addons.failed.isEmpty
+                && !FileManager.default.fileExists(atPath: folder.path) && hooked == told + 1)
+
+        try? FileManager.default.createDirectory(at: file(v1).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? Data("o".utf8).write(to: file(v1))
+        record(
+            "addons: what an install interrupted by quitting left behind is cleared at launch",
+            !Addons.settled().contains(.boosts) && !FileManager.default.fileExists(atPath: folder.path))
+
+        func within(_ seconds: Double, _ holds: () -> Bool) async -> Bool {
+            let end = Date(timeIntervalSinceNow: seconds)
+            while !holds(), Date() < end { try? await Task.sleep(for: .milliseconds(50)) }
+            return holds()
+        }
+        do {
+            Addons.manifest[.boosts] = ["editor.js": entry(v1)]
+            guard let late = serveFiles([served(v1): v1], wait: 2), let liar = serveFiles([served(v1): Data(count: 1 << 16)], cut: 600, hold: 10)
+            else { return record("addons: the delaying servers start", false) }
+            defer { for socket in [late.socket, liar.socket] { close(socket) } }
+            point(at: late)
+            let installing = Task { await addons.install(.boosts) }
+            let busy: Bool = await within(1) { addons.installing.contains(.boosts) }
+            addons.uninstall(.boosts)
+            await installing.value
+            let kept: Bool = addons.installed.contains(.boosts) || Addons.added.contains(.boosts) || !addons.failed.isEmpty
+            record(
+                "addons: removing an add-on while it installs wins: nothing is kept, on disk or as a pick, and no failure shows",
+                busy && !kept && addons.installing.isEmpty && !FileManager.default.fileExists(atPath: folder.path))
+
+            let asked = Date()
+            let url = URL(string: "http://127.0.0.1:\(liar.port)\(served(v1))")!
+            let refused: Bool = await AddonDownload.get(url, cap: 1024, within: .seconds(4)) == nil
+            let waited: Double = Date().timeIntervalSince(asked)
+            record("addons: a reply that says it is longer than allowed is refused before its body is read", refused && waited < 1, "\(waited) s")
+        }
+        do {
+            func peak() -> Int64 {
+                var info = task_vm_info_data_t()
+                var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+                _ = withUnsafeMutablePointer(to: &info) {
+                    $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+                }
+                return info.ledger_phys_footprint_peak
+            }
+            func le(_ value: Int, _ width: Int) -> Data { Data((0..<width).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }) }
+            func joined(_ parts: [Data]) -> Data { parts.reduce(into: Data()) { $0.append($1) } }
+            // 1 GiB of zeros, deflated to about 1 MB, in an entry that says it holds 10 bytes
+            var packed = Data()
+            let filter = try? OutputFilter(.compress, using: .zlib) { packed.append($0 ?? Data()) }
+            let zeros = Data(count: 1 << 20)
+            for _ in 0..<1024 { try? filter?.write(zeros) }
+            try? filter?.finalize()
+            let name = Data("ArtemisDevTools.bundle/bomb".utf8)
+            let local: Data = joined([le(0x0403_4b50, 4), le(20, 2), le(0, 2), le(8, 2), le(0, 8), le(packed.count, 4), le(10, 4), le(name.count, 2), le(0, 2), name, packed])
+            let central: Data = joined([
+                le(0x0201_4b50, 4), le(0x0314, 2), le(20, 2), le(0, 2), le(8, 2), le(0, 8), le(packed.count, 4), le(10, 4),
+                le(name.count, 2), le(0, 6), le(0o100644 << 16, 4), le(0, 4), name,
+            ])
+            let end: Data = joined([le(0x0605_4b50, 4), le(0, 4), le(1, 2), le(1, 2), le(central.count, 4), le(local.count, 4), le(0, 2)])
+            let bomb = FileManager.default.temporaryDirectory.appending(path: "addons-bomb-\(UUID().uuidString)/ArtemisDevTools.zip")
+            try? FileManager.default.createDirectory(at: bomb.deletingLastPathComponent(), withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: bomb.deletingLastPathComponent()) }
+            try? joined([local, central, end]).write(to: bomb)
+            let start = peak()
+            let unpacked: Bool = await AddonDownload.unzip(bomb, root: "ArtemisDevTools.bundle")
+            let grew = Double(peak() - start) / 1_048_576
+            record(
+                "addons: a zip entry that inflates far past the size it states (a zip bomb) is refused without inflating it",
+                !unpacked && grew < 256 && packed.count > 1000, "peak grew \(Int(grew)) MB, \(packed.count) bytes packed")
+        }
+
+        Addons.manifest[.boosts] = ["editor.js": entry(v3)]
+        Addons.added.insert(.boosts)
+        point(at: gone)
+        addons.check(every: .milliseconds(300))
+        let fired = await within(3) { addons.failed.contains(.boosts) }
+        point(at: later)
+        let again = await within(3) { addons.installed.contains(.boosts) }
+        addons.check()
+        record("addons: the scheduled check runs, then runs again on its own and picks up what the first one couldn't fetch", fired && again)
+    }
+
+    /// Web apps, Intelligence and Agent ship in the app: each is taken away and added back, and nothing of it
+    /// may show, run or listen while it is away
+    private static func testBuiltInAddons(manager: TabManager) async {
+        let addons = Addons.shared
+        let defaults = UserDefaults.standard
+        let builtIns = Addons.ID.allCases.filter(\.isBuiltIn)
+        let (catalogue, keys) = (Addons.catalogueURL, [Intelligence.askPageKey, AgentTask.enabledKey])
+        let was = keys.map { defaults.object(forKey: $0) }
+        defer {
+            Addons.catalogueURL = catalogue
+            for (key, value) in zip(keys, was) { defaults.set(value, forKey: key) }
+        }
+        for key in keys { defaults.set(true, forKey: key) }
+        func menuItem(_ titles: String...) -> NSMenuItem? {
+            func walk(_ menu: NSMenu?) -> [NSMenuItem] { (menu?.items ?? []).flatMap { [$0] + walk($0.submenu) } }
+            NSApp.mainMenu.map(AppDelegate.refresh)
+            return walk(NSApp.mainMenu).first { titles.contains($0.title) }
+        }
+        /// the item's action, as clicking it would; true when it offered `id` over the window
+        func offers(_ id: Addons.ID, _ titles: String...) async -> Bool {
+            manager.card = nil
+            await settle { titles.lazy.compactMap({ menuItem($0) }).first?.isEnabled == true }
+            guard let item = titles.lazy.compactMap({ menuItem($0) }).first, item.isEnabled, let action = item.action else { return false }
+            NSApp.sendAction(action, to: item.target, from: item)
+            await settle { manager.card != nil }
+            defer { manager.card = nil }
+            return manager.card == .addon(id)
+        }
+        guard let served = serveLoopback("<title>Absent</title>") else { return record("built-in add-ons: a local page", false) }
+        defer { close(served.socket) }
+        let previous = manager.selectedTabID
+        let page = manager.newTab(url: URL(string: "http://127.0.0.1:\(served.port)/")!, select: true, opensBar: false)
+        defer {
+            manager.close(page)
+            manager.selectedTabID = previous
+        }
+        await settle(.seconds(5)) { page.url != nil }
+
+        // the catalogue is out of reach: a built-in add-on asks nothing of the network
+        Addons.catalogueURL = URL(string: "http://127.0.0.1:9/catalogue.json")
+        for id in builtIns { addons.uninstall(id) }
+        let gone = builtIns.allSatisfy { !addons.installed.contains($0) && !Addons.added.contains($0) }
+        let started = ContinuousClock.now
+        for id in builtIns { await addons.install(id) }
+        let took = ContinuousClock.now - started
+        record(
+            "built-in add-ons: each adds at once with nothing to download, and settles at launch only while added",
+            gone && builtIns.allSatisfy { addons.installed.contains($0) && Addons.added.contains($0) && !addons.failed.contains($0) }
+                && took < .seconds(1) && Addons.settled().isSuperset(of: builtIns)
+                && !FileManager.default.fileExists(atPath: Addons.folder(.agent).path),
+            "\(took)")
+
+        // Intelligence
+        addons.uninstall(.intelligence)
+        let intelligenceRows: [SettingID] = [.onDeviceModel, .addEngine, .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .rulesFromWords]
+        record(
+            "built-in add-ons: without Intelligence no feature runs, its settings and index entries hide, and the pane stays for Agent",
+            !Intelligence.isAdded && !Intelligence.canRun(Intelligence.askPageKey) && !Addons.settled().contains(.intelligence)
+                && intelligenceRows.allSatisfy { !$0.isAvailable } && SettingsPane.intelligence.isListed)
+        let askOffers = await offers(.intelligence, "Ask About This Page…")
+        record(
+            "built-in add-ons: ⌥⌘F without Intelligence offers it over the window", askOffers,
+            "item \(menuItem("Ask About This Page…").map { "enabled \($0.isEnabled)" } ?? "missing")")
+        await addons.install(.intelligence)
+        record(
+            "built-in add-ons: Intelligence added again turns its entries and features back on",
+            Intelligence.isAdded && intelligenceRows.prefix(2).allSatisfy(\.isAvailable)
+                && Intelligence.canRun(Intelligence.askPageKey) == (Intelligence.engine(for: Intelligence.askPageKey) != nil || Intelligence.isReady))
+
+        // Agent
+        let bridge = AgentBridge.shared
+        let bridgeWas = bridge.isEnabled
+        defer { bridge.isEnabled = bridgeWas }
+        bridge.isEnabled = true
+        manager.showAgent()
+        let running = manager.isAgentPanelVisible && manager.agentTask != nil
+            && FileManager.default.fileExists(atPath: AgentSocket.path)
+        addons.uninstall(.agent)
+        let agentRows: [SettingID] = [.builtInAgent, .agentFillsSaved, .agentsEnabled, .agentSetup, .agentSpaces, .connectedAgents]
+        record(
+            "built-in add-ons: removing Agent ends the open task, hides its panel, closes the socket coding agents use, and hides its settings",
+            running && !manager.isAgentPanelVisible && manager.agentTask == nil && !AgentTask.isEnabled
+                && !FileManager.default.fileExists(atPath: AgentSocket.path) && agentRows.allSatisfy { !$0.isAvailable },
+            "running before \(running)")
+        let agentOffers = await offers(.agent, "Ask Agent…", "Hide Agent")
+        record("built-in add-ons: ⌃⌘A without Agent offers it over the window", agentOffers && !manager.isAgentPanelVisible)
+        addons.uninstall(.intelligence)
+        record(
+            "built-in add-ons: with Intelligence and Agent both away, Settings lists no Intelligence pane",
+            !SettingsPane.intelligence.isListed && SettingsPane.addons.isListed)
+        await addons.install(.intelligence)
+        await addons.install(.agent)
+        record(
+            "built-in add-ons: Agent added again listens for coding agents and shows its settings",
+            AgentTask.isEnabled && FileManager.default.fileExists(atPath: AgentSocket.path) && agentRows.allSatisfy(\.isAvailable))
+
+        // Web apps: its plug-in writes and runs the launchers
+        Addons.catalogueURL = catalogue
+        let apps = WebApps.shared
+        let app = apps.install(URL(string: "http://127.0.0.1:9/app")!, name: "Self-Test Absent App", from: manager.currentSpace, icon: nil)
+        defer { apps.remove(app) }
+        let bundle = apps.launcher(of: app)
+        let shimID = "\(Bundle.main.bundleIdentifier ?? "").app.\(app.id.uuidString)"
+        func shimRunning() -> Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: shimID).isEmpty }
+        let launch = (try? Data(contentsOf: bundle.appending(path: "Contents/MacOS/launch"))) ?? Data()
+        let info = NSDictionary(contentsOf: bundle.appending(path: "Contents/Info.plist"))
+        let service: WebAppLaunchers? = AddonPlugins.shared.service(.webApps)
+        record(
+            "web apps add-on: the app carries no launcher helper; the plug-in writes a native launcher that names its app",
+            !FileManager.default.fileExists(atPath: Bundle.main.bundleURL.appending(path: "Contents/Helpers/ArtemisAppShim").path)
+                && service != nil && launch.prefix(4) == Data([0xCF, 0xFA, 0xED, 0xFE])
+                && info?["ArtemisAppID"] as? String == app.id.uuidString && info?["ArtemisShim"] as? Int == 1
+                && service?.isCurrent(bundle) == true && service?.icon(of: bundle) != nil,
+            "service \(service != nil), launch \(launch.count) B, info \(info?.count ?? 0)")
+        apps.open(app)
+        await settle(.seconds(5)) { apps.window(of: app) != nil && shimRunning() }
+        let opened = apps.window(of: app) != nil && shimRunning()
+        addons.uninstall(.webApps)
+        await settle(.seconds(5)) { apps.window(of: app) == nil && !shimRunning() }
+        let stopped = apps.window(of: app) == nil && !shimRunning() && (AddonPlugins.shared.service(.webApps) as WebAppLaunchers?) == nil
+        let launcherClaimed = apps.open(launcher: bundle)
+        await settle { manager.card != nil }
+        let launcherOffers = manager.card == .addon(.webApps) && apps.window(of: app) == nil
+        manager.card = nil
+        record(
+            "web apps add-on: removing it stops the plug-in, quits launchers, closes app windows, and a launcher then offers it",
+            opened && stopped && launcherClaimed && launcherOffers && apps.app(app.id) != nil && FileManager.default.fileExists(atPath: bundle.path),
+            "opened \(opened), stopped \(stopped)")
+        let installOffers = await offers(.webApps, "Install as App…")
+        record(
+            "web apps add-on: without it a page can't be installed, Install as App offers it, and the Apps settings hide",
+            page.url != nil && !WebApps.canInstall(page) && installOffers && !SettingID.webApps.isAvailable)
+        // as after an app update: added, plug-in not yet fetched; a launcher waits for it rather than offering it
+        Addons.added.insert(.webApps)
+        _ = apps.open(launcher: bundle)
+        await settle(.seconds(10)) { apps.window(of: app) != nil }
+        let waited = apps.window(of: app) != nil && manager.card == nil && addons.installed.contains(.webApps)
+        record(
+            "web apps add-on: added but not yet fetched, a launcher fetches the plug-in and opens its app instead of offering it",
+            waited && (AddonPlugins.shared.service(.webApps) as WebAppLaunchers?) != nil)
+        apps.window(of: app)?.performClose(nil)
+        record(
+            "web apps add-on: added again installs pages and keeps the apps it had",
+            WebApps.canInstall(page) && SettingID.webApps.isAvailable && apps.app(app.id) != nil)
+
+        // someone who used a feature before it became an add-on keeps it; a new install starts basic
+        let (added, migrated, builtInMigrated) = (Addons.added, defaults.object(forKey: Addons.migratedKey), defaults.object(forKey: Addons.builtInMigratedKey))
+        let features = Intelligence.featureKeys.map { defaults.object(forKey: $0) }
+        let agents = (defaults.object(forKey: AgentBridge.enabledKey), defaults.object(forKey: IntelligenceEngine.storageKey))
+        defer {
+            Addons.added = added
+            defaults.set(migrated, forKey: Addons.migratedKey)
+            defaults.set(builtInMigrated, forKey: Addons.builtInMigratedKey)
+            for (key, value) in zip(Intelligence.featureKeys, features) { defaults.set(value, forKey: key) }
+            defaults.set(agents.0, forKey: AgentBridge.enabledKey)
+            defaults.set(agents.1, forKey: IntelligenceEngine.storageKey)
+        }
+        func migrate(_ set: () -> Void) -> Set<Addons.ID> {
+            for key in Intelligence.featureKeys + [AgentTask.enabledKey, AgentBridge.enabledKey, IntelligenceEngine.storageKey] {
+                defaults.removeObject(forKey: key)
+            }
+            set()
+            Addons.added = []
+            defaults.set(true, forKey: Addons.migratedKey)
+            defaults.removeObject(forKey: Addons.builtInMigratedKey)
+            Addons.migrate(existing: true)
+            let first = Addons.added
+            defaults.set(true, forKey: Intelligence.tidyTitlesKey)
+            Addons.migrate(existing: true)
+            return Addons.added == first ? first : []
+        }
+        let hasApps = apps.apps.isEmpty ? Set<Addons.ID>() : [.webApps]
+        let fresh = migrate {}
+        let usedAsk = migrate { defaults.set(true, forKey: Intelligence.askPageKey) }
+        let usedAgent = migrate { defaults.set(true, forKey: AgentTask.enabledKey) }
+        let usedBridge = migrate { defaults.set(true, forKey: AgentBridge.enabledKey) }
+        record(
+            "built-in add-ons: once, a Mac that used Intelligence, the agent, coding agents or web apps keeps each; one that didn't starts without them",
+            fresh == hasApps && usedAsk == hasApps.union([.intelligence]) && usedAgent == hasApps.union([.agent])
+                && usedBridge == hasApps.union([.agent]),
+            "fresh \(fresh), ask \(usedAsk), agent \(usedAgent), bridge \(usedBridge)")
+    }
+
+    /// only when named, twice: the first launch is killed mid-download by the script driving it, the second reports
+    private static func testAddonsQuit() async {
+        let addons = Addons.shared, defaults = UserDefaults.standard, key = "selftestAddonsQuit"
+        let folder = Addons.folder(.devTools)
+        func left() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] }
+        guard defaults.bool(forKey: key) else {
+            let body = Data(repeating: 7, count: 1 << 16)
+            let sha = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+            guard let slow = serveFiles(["/devtools/ArtemisDevTools-\(sha.prefix(8)).zip": body], cut: 1 << 12, hold: 600) else {
+                return record("addonsquit: the loopback server starts", false)
+            }
+            Addons.base = URL(string: "http://127.0.0.1:\(slow.port)/")!
+            Addons.manifest[.devTools] = ["ArtemisDevTools.zip": .init(sha256: sha, size: body.count, cdhash: String(repeating: "0", count: 40))]
+            Addons.added.insert(.devTools)
+            defaults.set(true, forKey: key)
+            Task { await addons.update() }
+            while !addons.installing.contains(.devTools) { try? await Task.sleep(for: .milliseconds(50)) }
+            try? await Task.sleep(for: .seconds(1))
+            emit("addonsquit: downloading, on disk: \(left())")
+            while true { try? await Task.sleep(for: .seconds(1)) }
+        }
+        defaults.removeObject(forKey: key)
+        let staged = left().filter { $0.hasPrefix(".staging-") }
+        let end = Date(timeIntervalSinceNow: 15)
+        while !addons.installed.contains(.devTools), Date() < end { try? await Task.sleep(for: .milliseconds(100)) }
+        var pinned = false
+        if let entry: AddonDownload.Entry = Addons.manifest[.devTools]?["ArtemisDevTools.zip"], let cdhash: String = entry.cdhash {
+            pinned = AddonPlugins.valid(Addons.bundle(.devTools, "ArtemisDevTools.zip", entry), cdhash: cdhash)
+        }
+        let whole: Bool = addons.installed.contains(.devTools) && addons.failed.isEmpty && Addons.added.contains(.devTools)
+        let detail: String = "staging \(staged), on disk \(left())"
+        record(
+            "addonsquit: after a quit mid-download the next launch finds nothing half-installed and installs the add-on by itself",
+            staged.isEmpty && whole && pinned, detail)
+        addons.uninstall(.devTools)
+    }
+
+    /// a nightly-packed lab against its served catalogue: the first launch installs Developer tools from the site through
+    /// Settings and the offer card; the second finds it still there, then takes the site's failure paths
+    /// the element labelled `label` in a visible window, sheets first, or in `window`
+    private static func labelled(_ label: String, in window: NSWindow? = nil) -> NSObject? {
+        func elements(_ e: NSObject, _ depth: Int = 0) -> [NSObject] {
+            guard depth < 60 else { return [] }
+            let children = (e.responds(to: Selector(("accessibilityChildren"))) ? e.value(forKey: "accessibilityChildren") as? [Any] : nil) ?? []
+            return [e] + children.compactMap { $0 as? NSObject }.flatMap { elements($0, depth + 1) }
+        }
+        let windows = window.map { [$0] } ?? NSApp.windows.filter(\.isVisible).sorted { $0.isSheet && !$1.isSheet }
+        return windows.compactMap(\.contentView).lazy.flatMap { elements($0) }.first {
+            $0.responds(to: Selector(("accessibilityLabel"))) && $0.value(forKey: "accessibilityLabel") as? String == label
+        }
+    }
+
+    /// presses the control labelled `label`, as VoiceOver would, once it shows
+    private static func tapLabelled(_ label: String, in window: NSWindow? = nil) async -> Bool {
+        await settle(.seconds(10)) { labelled(label, in: window) != nil }
+        return labelled(label, in: window)?.perform(Selector(("accessibilityPerformPress"))) != nil
+    }
+
+    /// Settings › Add-ons as a store: a card per add-on with its picture and words, a detail sheet whose button
+    /// works, the offer card's picture, and a catalogue's picture shown only when it matches its pin
+    private static func testAddonStore(manager: TabManager) async {
+        let addons = Addons.shared, defaults = UserDefaults.standard
+        let all = Addons.ID.allCases
+        let bare = all.filter { NSImage(named: "addon-\($0.rawValue)") == nil || $0.detail.isEmpty || $0.points.isEmpty }
+        record("add-on store: every add-on has a screenshot in the app, a line and a few points", bare.isEmpty, "missing \(bare)")
+
+        let wasAdded = Addons.added.contains(.devTools)
+        addons.uninstall(.devTools)
+        SettingsView.open(.addons)
+        let settings = { NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true } }
+        await settle(.seconds(10)) { labelled("About \(Addons.ID.devTools.title)") != nil }
+        let unlisted = Addons.ID.offered.filter { labelled("About \($0.title)", in: settings()) == nil }
+        record("add-on store: the pane shows a card for every offered add-on", unlisted.isEmpty, "missing \(unlisted)")
+        let opened = await tapLabelled("About \(Addons.ID.devTools.title)")
+        await settle(.seconds(5)) { settings()?.attachedSheet != nil }
+        let sheet = settings()?.attachedSheet
+        let installPressed = await tapLabelled("Install \(Addons.ID.devTools.title)", in: sheet)
+        await settle(.seconds(30)) { addons.installed.contains(.devTools) }
+        let installed = addons.installed.contains(.devTools)
+        let removePressed = await tapLabelled("Remove \(Addons.ID.devTools.title)", in: sheet)
+        await settle(.seconds(5)) { !addons.installed.contains(.devTools) }
+        let removed = !addons.installed.contains(.devTools) && !Addons.added.contains(.devTools)
+        let done = await tapLabelled("Done", in: sheet)
+        await settle(.seconds(5)) { settings()?.attachedSheet == nil }
+        record(
+            "add-on store: a card opens its detail sheet, whose button installs and removes it, and Done closes it",
+            opened && sheet.map { labelled("\(Addons.ID.devTools.title) in use", in: $0) != nil } == true && installPressed && installed
+                && removePressed && removed && done && settings()?.attachedSheet == nil,
+            "opened \(opened), sheet \(sheet != nil), install \(installPressed)/\(installed), remove \(removePressed)/\(removed), done \(done)")
+        settings()?.close()
+
+        manager.card = .addon(.devTools)
+        await settle { labelled("\(Addons.ID.devTools.title) in use", in: BrowserWindows.shared.window(of: manager)) != nil }
+        record(
+            "add-on store: the offer card shows the add-on's picture",
+            labelled("\(Addons.ID.devTools.title) in use", in: BrowserWindows.shared.window(of: manager)) != nil)
+        manager.card = nil
+        if wasAdded { await addons.install(.devTools) }
+
+        // a catalogue's picture: one whose bytes don't match is neither shown nor kept, one that matches replaces the app's own
+        let saved = (Addons.catalogueURL, Addons.catalogueKey, Addons.base, Addons.screenshotPins, Addons.serial, defaults.object(forKey: Addons.seenKey))
+        let stored = AppStorageLocation.directory.appending(path: "Addons/catalogue.json")
+        let hadStored = FileManager.default.fileExists(atPath: stored.path)
+        defer {
+            (Addons.catalogueURL, Addons.catalogueKey, Addons.base, Addons.screenshotPins) = (saved.0, saved.1, saved.2, saved.3)
+            Addons.resetSerial(saved.4)
+            defaults.set(saved.5, forKey: Addons.seenKey)
+            if !hadStored { for file in [stored, stored.appendingPathExtension("sig")] { try? FileManager.default.removeItem(at: file) } }
+        }
+        let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 20, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        guard let picture = bitmap?.representation(using: .jpeg, properties: [:]) else { return record("add-on store: a test picture", false) }
+        var forged = picture
+        forged[forged.count / 2] ^= 1
+        let sha = SHA256.hash(data: picture).map { String(format: "%02x", $0) }.joined()
+        let entry = AddonDownload.Entry(sha256: sha, size: picture.count)
+        let key = Curve25519.Signing.PrivateKey()
+        let catalogue = Data(#"{"serial":\#(max(Addons.serial, defaults.integer(forKey: Addons.seenKey)) + 1),"addons":{},"screenshots":{"devtools":{"sha256":"\#(sha)","size":\#(picture.count)}}}"#.utf8)
+        let signature = Data(try! key.signature(for: catalogue).base64EncodedString().utf8)
+        let path = "/devtools/screenshot-\(sha.prefix(8)).jpg"
+        guard let wrong = serveFiles(["/c.json": catalogue, "/c.json.sig": signature, path: forged]), let right = serveFiles([path: picture])
+        else { return record("add-on store: the loopback servers start", false) }
+        defer { for server in [wrong, right] { close(server.socket) } }
+        Addons.catalogueKey = key.publicKey.rawRepresentation.base64EncodedString()
+        Addons.base = URL(string: "http://127.0.0.1:\(wrong.port)/")!
+        Addons.catalogueURL = Addons.base.appending(path: "c.json")
+        let own = NSImage(named: "addon-devtools")
+        await addons.refreshStore()
+        let file = Addons.screenshotFile(.devTools, entry)
+        let refused = Addons.screenshotPins[.devTools] == entry && addons.screenshot(.devTools) === own
+            && !FileManager.default.fileExists(atPath: file.path)
+        Addons.base = URL(string: "http://127.0.0.1:\(right.port)/")!
+        await addons.refreshStore()
+        let shown = addons.screenshot(.devTools)
+        record(
+            "add-on store: a catalogue's picture is fetched and shown only when it matches its pin",
+            refused && shown != nil && shown !== own && FileManager.default.fileExists(atPath: file.path),
+            "refused \(refused), shown \(shown.map { "\($0.size)" } ?? "none")")
+        Addons.screenshotPins = saved.3
+        await addons.loadScreenshots()
+        record(
+            "add-on store: once no catalogue pins it, the fetched picture is deleted and the app's own is back",
+            addons.screenshot(.devTools) === own && !FileManager.default.fileExists(atPath: file.path))
+    }
+
+    private static func testNightlyCatalogue(manager: TabManager) async {
+        let addons = Addons.shared, plugins = AddonPlugins.shared, defaults = UserDefaults.standard, key = "selftestNightlyCatalogue"
+        let site = Addons.base.deletingLastPathComponent()
+        let entry = Addons.manifest[.devTools]?["ArtemisDevTools.zip"]
+        let title = Addons.ID.devTools.title
+        let page = manager.newTab(url: nil, select: true)
+        defer { manager.close(page) }
+        guard let server = serveLoopback("<html><title>inspect me</title><body>page</body></html>"), let entry, Addons.channel == "nightly"
+        else { return record("nightly catalogue: a nightly lab with the site set and a page server", false, "channel \(Addons.channel ?? "none")") }
+        defer { close(server.socket) }
+        _ = await loadRemote(page, "http://127.0.0.1:\(server.port)/")
+        func inspecting() -> Bool { plugins.commands.first { $0.owner == .devTools }?.command.title(page.webView) == "Close Web Inspector" }
+        func menuItem(_ title: String) -> NSMenuItem? {
+            func walk(_ menu: NSMenu?) -> [NSMenuItem] { (menu?.items ?? []).flatMap { [$0] + walk($0.submenu) } }
+            NSApp.mainMenu.map(AppDelegate.refresh)
+            return walk(NSApp.mainMenu).first { $0.title == title }
+        }
+        func gone() -> Bool { !FileManager.default.fileExists(atPath: Addons.folder(.devTools).path) }
+
+        guard defaults.bool(forKey: key) else {
+            let served = (try? await URLSession.shared.data(from: Addons.catalogueURL!))?.0 ?? Data()
+            let sig = (try? await URLSession.shared.data(from: Addons.catalogueURL!.appendingPathExtension("sig")))?.0 ?? Data()
+            let catalogue = Data(base64Encoded: String(decoding: sig, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+                .flatMap { Addons.signed(served, $0) }
+            record(
+                "nightly catalogue: the served catalogue's Sparkle signature checks out for the nightly channel and pins what the app pins, with no zip in the app",
+                catalogue?.serial == Addons.serial && catalogue?.addons[Addons.ID.devTools.rawValue]?["ArtemisDevTools.zip"] == entry
+                    && Bundle.main.urls(forResourcesWithExtension: "zip", subdirectory: "Addons")?.isEmpty != false,
+                "serial \(catalogue?.serial ?? -1) vs \(Addons.serial)")
+
+            SettingsView.open(.addons)
+            let pressed = await tapLabelled("Install \(title)")
+            await settle(.seconds(60)) { addons.installed.contains(.devTools) && Addons.added.contains(.devTools) }
+            record(
+                "nightly catalogue: Install in Settings › Add-ons downloads Developer tools from the site, checks and loads it",
+                pressed && addons.installed.contains(.devTools) && Addons.added.contains(.devTools) && !addons.failed.contains(.devTools),
+                "pressed \(pressed), installed \(addons.installed), added \(Addons.added), failed \(addons.failed)")
+            NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true }?.close()
+            BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
+            await settle { menuItem("Show Web Inspector ") != nil }
+            press("i", [.command, .option])
+            await settle(.seconds(5)) { inspecting() }
+            let byShortcut = inspecting()
+            press("i", [.command, .option])
+            await settle(.seconds(5)) { !inspecting() }
+            press(String(UnicodeScalar(0xF70F)!), [.function])
+            await settle(.seconds(5)) { inspecting() }
+            let byF12 = inspecting()
+            press(String(UnicodeScalar(0xF70F)!), [.function])
+            await settle(.seconds(5)) { !inspecting() }
+            record("nightly catalogue: ⌥⌘I and F12 each open the Web Inspector", byShortcut && byF12, "⌥⌘I \(byShortcut), F12 \(byF12)")
+
+            SettingsView.open(.addons)
+            let removed = await tapLabelled("Remove \(title)")
+            await settle(.seconds(5)) { !addons.installed.contains(.devTools) }
+            record(
+                "nightly catalogue: Remove in Settings stops it and deletes its files",
+                removed && !addons.installed.contains(.devTools) && !Addons.added.contains(.devTools) && gone()
+                    && !plugins.commands.contains { $0.owner == .devTools })
+            NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true }?.close()
+            BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
+            await settle { menuItem("Show Web Inspector ") == nil && NSApp.keyWindow === BrowserWindows.shared.window(of: manager) }
+
+            press("i", [.command, .option])
+            await settle { manager.card == .addon(.devTools) }
+            let offered = manager.card == .addon(.devTools)
+            let added = await tapLabelled("Add")
+            await settle(.seconds(60)) { manager.card == nil && inspecting() }
+            record(
+                "nightly catalogue: ⌥⌘I without it offers it in place, and Add downloads it from the site and opens the inspector on the page",
+                offered && added && addons.installed.contains(.devTools) && manager.card == nil && inspecting(),
+                "offered \(offered), pressed \(added), card \(String(describing: manager.card)), failure \(addons.failure(.devTools) ?? "none")")
+            press("i", [.command, .option])
+            defaults.set(true, forKey: key)
+            emit("nightly catalogue: relaunch with the same group for the second half")
+            return
+        }
+        defaults.removeObject(forKey: key)
+        record(
+            "nightly catalogue: after a relaunch Developer tools is still added and loaded, from what's on disk",
+            Addons.added.contains(.devTools) && addons.installed.contains(.devTools) && plugins.commands.contains { $0.owner == .devTools })
+
+        let serial = Addons.serial
+        /// installs from `folder` of the site, its catalogue there or not; true when nothing is left behind on a failure
+        func install(from folder: String) async -> Bool {
+            addons.uninstall(.devTools)
+            Addons.base = site.appending(path: "\(folder)/")
+            Addons.catalogueURL = Addons.base.appending(path: "catalogue-nightly.json")
+            await addons.install(.devTools)
+            return addons.installed.contains(.devTools) || (gone() && !Addons.added.contains(.devTools) && addons.installing.isEmpty)
+        }
+        let missingClean = await install(from: "nocatalogue")
+        record(
+            "nightly catalogue: with the catalogue missing (404) the app's own pins still install from the site",
+            missingClean && addons.installed.contains(.devTools) && Addons.serial == serial)
+        let forgedClean = await install(from: "badsignature")
+        record(
+            "nightly catalogue: a newer catalogue with a bad signature is ignored, so it can't re-pin the download",
+            forgedClean && addons.installed.contains(.devTools) && Addons.serial == serial && Addons.pending[.devTools] == nil)
+        let tamperedClean = await install(from: "tampered")
+        record(
+            "nightly catalogue: a tampered zip on the site is refused, says it didn't pass its check, and leaves nothing installed",
+            tamperedClean && !addons.installed.contains(.devTools) && addons.refused.contains(.devTools),
+            addons.failure(.devTools) ?? "no failure")
+        let emptyClean = await install(from: "empty")
+        record(
+            "nightly catalogue: with nothing on the site (404) the install fails as a connection failure and leaves nothing",
+            emptyClean && !addons.installed.contains(.devTools) && addons.failed.contains(.devTools) && !addons.refused.contains(.devTools),
+            addons.failure(.devTools) ?? "no failure")
+        addons.forgive(.devTools)
+    }
+
+    private static func testPlugins() async {
+        let addons = Addons.shared
+        let plugins = AddonPlugins.shared
+        let defaults = UserDefaults.standard
+        let (manifest, base, added) = (Addons.manifest, Addons.base, defaults.object(forKey: Addons.addedKey))
+        let (catalogueURL, catalogueKey, seen) = (Addons.catalogueURL, Addons.catalogueKey, defaults.object(forKey: Addons.seenKey))
+        let (pending, fresh) = (Addons.pending, Addons.freshUntil)
+        let stored = AppStorageLocation.directory.appending(path: "Addons/catalogue.json")
+        let work = FileManager.default.temporaryDirectory.appending(path: "plugins-\(UUID().uuidString)")
+        defer {
+            addons.uninstall(.devTools)
+            addons.uninstall(.boosts)
+            (Addons.manifest, Addons.base, Addons.pending, Addons.freshUntil) = (manifest, base, pending, fresh)
+            (Addons.catalogueURL, Addons.catalogueKey) = (catalogueURL, catalogueKey)
+            defaults.set(added, forKey: Addons.addedKey)
+            defaults.set(seen, forKey: Addons.seenKey)
+            try? FileManager.default.removeItem(at: stored)
+            try? FileManager.default.removeItem(at: stored.appendingPathExtension("sig"))
+            try? FileManager.default.removeItem(at: work)
+        }
+        addons.uninstall(.devTools)
+        func run(_ tool: String, _ arguments: [String]) -> Bool {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: tool)
+            process.arguments = arguments
+            guard (try? process.run()) != nil else { return false }
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }
+        // the app carries its plug-in and pins it, as local builds do
+        let shipped = Bundle.main.urls(forResourcesWithExtension: "zip", subdirectory: "Addons")?
+            .first { $0.lastPathComponent.hasPrefix("ArtemisDevTools-") }
+        let built = work.appending(path: "ArtemisDevTools.bundle")
+        let zip = work.appending(path: "ArtemisDevTools.zip")
+        try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        guard let team = AddonPlugins.team, let shipped, let entry = Addons.manifest[.devTools]?["ArtemisDevTools.zip"],
+            run("/usr/bin/ditto", ["-x", "-k", shipped.path, work.path]), let cdhash = AddonPlugins.cdhash(built)
+        else {
+            return record(
+                "plugins: a team-signed lab app carrying its plug-in", false,
+                "team \(AddonPlugins.team ?? "none"), shipped \(shipped?.lastPathComponent ?? "none")")
+        }
+        let sha = entry.sha256
+        record(
+            "plugins: the app's own catalogue pins the plug-in it carries",
+            (try? Data(contentsOf: shipped)).map(entry.matches) == true && entry.cdhash == cdhash
+                && entry.kit == artemisKitAPI && Addons.serial > 0, "serial \(Addons.serial)")
+        // a zip the app doesn't carry, so it must download: same code, newer file date
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()], ofItemAtPath: built.appending(path: "Contents/Info.plist").path)
+        guard run("/usr/bin/ditto", ["-c", "-k", "--keepParent", built.path, zip.path]), let rezipped = try? Data(contentsOf: zip),
+            rezipped != (try? Data(contentsOf: shipped))
+        else { return record("plugins: a second zip of the plug-in", false) }
+        let rezippedSHA = SHA256.hash(data: rezipped).map { String(format: "%02x", $0) }.joined()
+        let key = Curve25519.Signing.PrivateKey()
+        func catalogue(_ serial: Int, _ entry: AddonDownload.Entry, channel: String = "") -> Data {
+            Data(#"{"serial":\#(serial),\#(channel)"addons":{"devtools":{"ArtemisDevTools.zip":\#(String(decoding: try! JSONEncoder().encode(entry), as: UTF8.self))}}}"#.utf8)
+        }
+        let newer = AddonDownload.Entry(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI)
+        let newerCatalogue = catalogue(Addons.serial + 2, newer)
+        var files = [
+            "/devtools/ArtemisDevTools-\(rezippedSHA.prefix(8)).zip": rezipped,
+            "/newer.json": newerCatalogue,
+            "/newer.json.sig": Data(try! key.signature(for: newerCatalogue).base64EncodedString().utf8),
+            "/forged.json": catalogue(Addons.serial + 5, newer),
+            "/forged.json.sig": Data(try! Curve25519.Signing.PrivateKey().signature(for: newerCatalogue).base64EncodedString().utf8),
+        ]
+        let older = catalogue(Addons.serial + 1, newer)
+        files["/older.json"] = older
+        files["/older.json.sig"] = Data(try! key.signature(for: older).base64EncodedString().utf8)
+        let equal = catalogue(Addons.serial + 2, entry)
+        files["/equal.json"] = equal
+        files["/equal.json.sig"] = Data(try! key.signature(for: equal).base64EncodedString().utf8)
+        let tooNew = catalogue(Addons.serial + 3, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI + 1))
+        files["/toonew.json"] = tooNew
+        files["/toonew.json.sig"] = Data(try! key.signature(for: tooNew).base64EncodedString().utf8)
+        let elsewhere = catalogue(Addons.serial + 6, newer, channel: #""channel":"elsewhere","#)
+        files["/elsewhere.json"] = elsewhere
+        files["/elsewhere.json.sig"] = Data(try! key.signature(for: elsewhere).base64EncodedString().utf8)
+        let rebuilt = catalogue(Addons.serial + 4, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: String(repeating: "0", count: 40), kit: artemisKitAPI))
+        files["/rebuilt.json"] = rebuilt
+        files["/rebuilt.json.sig"] = Data(try! key.signature(for: rebuilt).base64EncodedString().utf8)
+        let extras = [
+            "data": #"{"serial":\#(Addons.serial + 7),"addons":{"boosts":{"editor.js":{"sha256":"\#(rezippedSHA)","size":3}}}}"#,
+            "expired": String(decoding: catalogue(Addons.serial + 8, newer, channel: #""expires":1,"#), as: UTF8.self),
+            "withdrawn": #"{"serial":\#(Addons.serial + 9),"addons":{"devtools":{}}}"#,
+            "fresh": String(decoding: catalogue(Addons.serial + 10, newer), as: UTF8.self),
+        ]
+        for (name, text) in extras {
+            files["/\(name).json"] = Data(text.utf8)
+            files["/\(name).json.sig"] = Data(try! key.signature(for: Data(text.utf8)).base64EncodedString().utf8)
+        }
+        // the same signed bundle with a link beside it that points out of the folder
+        let hostile = work.appending(path: "hostile")
+        let outside = work.appending(path: "outside")
+        try? FileManager.default.createDirectory(at: hostile, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: built, to: hostile.appending(path: "ArtemisDevTools.bundle"))
+        try? FileManager.default.createSymbolicLink(at: hostile.appending(path: "escape"), withDestinationURL: outside)
+        guard run("/usr/bin/ditto", ["-c", "-k", hostile.path, work.appending(path: "hostile.zip").path]),
+            let hostileZip = try? Data(contentsOf: work.appending(path: "hostile.zip"))
+        else { return record("plugins: a zip with a link beside the bundle", false) }
+        let hostileSHA = SHA256.hash(data: hostileZip).map { String(format: "%02x", $0) }.joined()
+        files["/devtools/ArtemisDevTools-\(hostileSHA.prefix(8)).zip"] = hostileZip
+        guard let server = serveFiles(files) else { return record("plugins: the loopback server starts", false) }
+        defer { close(server.socket) }
+        Addons.base = URL(string: "http://127.0.0.1:\(server.port)/")!
+        Addons.catalogueKey = key.publicKey.rawRepresentation.base64EncodedString()
+
+        record("plugins: a bundle signed by another team is refused", !AddonPlugins.valid(built, cdhash: cdhash, team: "ZZZZZZZZZZ"))
+        let developerID = " and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]"
+        record(
+            "plugins: a Developer ID build refuses a plug-in signed with a development certificate, and a revocation check passes a good one",
+            AddonPlugins.issuer.isEmpty && AddonPlugins.valid(built, cdhash: cdhash, revocation: true)
+                && !AddonPlugins.valid(built, cdhash: cdhash, issuer: developerID))
+        let adHoc = work.appending(path: "adhoc/ArtemisDevTools.bundle")
+        try? FileManager.default.createDirectory(at: adHoc.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: built, to: adHoc)
+        record(
+            "plugins: an ad-hoc signed copy is refused",
+            run("/usr/bin/codesign", ["--force", "--sign", "-", adHoc.path])
+                && !AddonPlugins.valid(adHoc, cdhash: AddonPlugins.cdhash(adHoc) ?? cdhash))
+
+        Addons.manifest[.devTools] = ["ArtemisDevTools.zip": .init(sha256: sha, size: entry.size, cdhash: String(repeating: "0", count: 40))]
+        Addons.manifest[.boosts] = ["editor.js": .init(sha256: sha, size: 1)]
+        async let plugin: Void = addons.install(.devTools)
+        async let file: Void = addons.install(.boosts)
+        _ = await (plugin, file)
+        record(
+            "plugins: a validly signed bundle whose cdhash isn't the pinned one never loads; two add-ons failing at once both say so",
+            !addons.installed.contains(.devTools) && addons.failed == [.devTools, .boosts] && plugins.commands.isEmpty
+                && addons.installing.isEmpty, "\(addons.failed)")
+        addons.forgive(.boosts)
+        Addons.manifest[.boosts] = manifest[.boosts]
+
+        Addons.manifest[.devTools] = ["ArtemisDevTools.zip": .init(sha256: hostileSHA, size: hostileZip.count, cdhash: cdhash)]
+        await addons.install(.devTools)
+        let devFolder = Addons.folder(.devTools)
+        record(
+            "plugins: a pinned zip holding anything beside its one bundle is refused and leaves nothing",
+            !addons.installed.contains(.devTools) && addons.failed.contains(.devTools) && plugins.commands.isEmpty
+                && !FileManager.default.fileExists(atPath: devFolder.path))
+        try? FileManager.default.createDirectory(at: work.appending(path: "big"), withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: zip, to: work.appending(path: "big/ArtemisDevTools.zip"))
+        let bigRefused = !(await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "ArtemisDevTools.bundle", cap: 1000))
+        try? FileManager.default.copyItem(at: zip, to: work.appending(path: "big/ArtemisDevTools.zip"))
+        let misnamed = !(await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "Other.bundle"))
+        record(
+            "plugins: a zip that unpacks past its size limit, or whose bundle has another name, is refused",
+            bigRefused && misnamed && !FileManager.default.fileExists(atPath: work.appending(path: "big/Other.bundle").path))
+
+        Addons.manifest[.devTools] = ["ArtemisDevTools.zip": entry]
+        await addons.install(.devTools)
+        let page = WKWebView()
+        let command = plugins.commands.first { $0.owner == .devTools }?.command
+        record(
+            "plugins: install unzips the app's copy, checks and loads the plug-in, which adds its page command",
+            addons.installed.contains(.devTools) && command?.id == "inspector"
+                && command?.title(page) == "Show Web Inspector" && command?.keys.count == 2,
+            "team \(team), commands \(plugins.commands.map(\.id))")
+        // as a key press or opening the menu would, since an item appears only once its menu updates
+        func menuItems(_ title: String) -> [NSMenuItem] {
+            func walk(_ menu: NSMenu?) -> [NSMenuItem] { (menu?.items ?? []).flatMap { [$0] + walk($0.submenu) } }
+            NSApp.mainMenu.map(AppDelegate.refresh)
+            return walk(NSApp.mainMenu).filter { $0.title == title }
+        }
+        await settle { !menuItems("Show Web Inspector ").isEmpty }
+        record(
+            "plugins: the plug-in's command takes over the menu, with its second key (F12) as its own item",
+            menuItems("Show Web Inspector").count == 1 && menuItems("Show Web Inspector ").count == 1
+                && menuItems("Show Web Inspector").first?.keyEquivalentModifierMask == [.command, .option],
+            menuItems("Show Web Inspector").map { "\($0.keyEquivalent.unicodeScalars.map(\.value)) \($0.keyEquivalentModifierMask.rawValue)" }
+                .joined(separator: ", ") + " / F12 items \(menuItems("Show Web Inspector ").count)")
+
+        let installed = Addons.bundle(.devTools, "ArtemisDevTools.zip", entry)
+        let plist = installed.appending(path: "Contents/Info.plist")
+        let original = try? Data(contentsOf: plist)
+        try? ((original ?? Data()) + Data(" ".utf8)).write(to: plist)
+        let tamperedRefused = !AddonPlugins.valid(installed, cdhash: cdhash) && !Addons.settled().contains(.devTools)
+        await addons.update()
+        let leftover = Addons.file(.devTools, "ArtemisDevTools.zip", entry)
+        record(
+            "plugins: a file changed inside the installed bundle fails the check and keeps it off at launch, and the next update replaces it",
+            tamperedRefused && addons.installed.contains(.devTools) && AddonPlugins.valid(installed, cdhash: cdhash)
+                && !FileManager.default.fileExists(atPath: leftover.path))
+        addons.uninstall(.devTools)
+        Addons.added.insert(.devTools)
+        try? FileManager.default.createDirectory(at: installed.appending(path: "Contents"), withIntermediateDirectories: true)
+        try? original?.write(to: plist)
+        try? Data("PK".utf8).write(to: leftover)
+        let halfRefused = !Addons.settled().contains(.devTools)
+        await addons.update()
+        record(
+            "plugins: a half-unpacked bundle and its zip, as quitting mid-install leaves them, stay off at launch and the next update replaces them",
+            halfRefused && addons.installed.contains(.devTools) && AddonPlugins.valid(installed, cdhash: cdhash)
+                && !FileManager.default.fileExists(atPath: leftover.path) && plugins.commands.contains { $0.owner == .devTools })
+
+        addons.uninstall(.devTools)
+        await settle { menuItems("Show Web Inspector ").isEmpty }
+        record(
+            "plugins: remove stops the plug-in, drops its commands and its menu items, and deletes the bundle",
+            plugins.commands.isEmpty && !FileManager.default.fileExists(atPath: installed.path)
+                && menuItems("Show Web Inspector ").isEmpty && menuItems("Show Web Inspector").count == 1)
+        if let manager = BrowserWindows.shared.allManagers.first(where: { $0.kind == .main }),
+            let offer = menuItems("Show Web Inspector").first, let action = offer.action
+        {
+            NSApp.sendAction(action, to: offer.target, from: offer)
+            await settle { manager.card != nil }
+            record("plugins: ⌥⌘I without the add-on offers it over the window", manager.card == .addon(.devTools), "\(String(describing: manager.card))")
+            manager.card = nil
+        } else {
+            record("plugins: ⌥⌘I without the add-on offers it over the window", false, "no window or item")
+        }
+        await addons.install(.devTools)
+        record(
+            "plugins: adding it again in the same run starts it again",
+            plugins.commands.contains { $0.owner == .devTools && $0.command.id == "inspector" })
+
+        let migrated = defaults.object(forKey: Addons.migratedKey)
+        let builtInMigrated = defaults.object(forKey: Addons.builtInMigratedKey)
+        defaults.set(true, forKey: Addons.builtInMigratedKey)
+        defer { defaults.set(builtInMigrated, forKey: Addons.builtInMigratedKey) }
+        defaults.removeObject(forKey: Addons.migratedKey)
+        Addons.added = []
+        Addons.migrate(existing: false)
+        Addons.migrate(existing: true)
+        let freshStaysBasic = Addons.added.isEmpty
+        defaults.removeObject(forKey: Addons.migratedKey)
+        Addons.migrate(existing: true)
+        record(
+            "plugins: someone who used Artemis before add-ons keeps the Web Inspector, once; a new install starts basic",
+            freshStaysBasic && Addons.added == [.devTools])
+        defaults.set(migrated, forKey: Addons.migratedKey)
+        await addons.install(.devTools)
+
+        func offer(_ name: String) async -> Bool {
+            Addons.catalogueURL = Addons.base.appending(path: name)
+            let before = (Addons.serial, Addons.manifest[.devTools])
+            await addons.update()
+            return before != (Addons.serial, Addons.manifest[.devTools])
+        }
+        let forged = await offer("forged.json")
+        let newerTaken = await offer("newer.json")
+        let olderTaken = await offer("older.json")
+        let equalTaken = await offer("equal.json")
+        record("plugins: a signed catalogue with the serial already held is refused", !equalTaken)
+        let elsewhereTaken = await offer("elsewhere.json")
+        let tooNewTaken = await offer("toonew.json")
+        record(
+            "plugins: a catalogue signed with another key, for another channel, an older one, and a plug-in for a newer kit are refused",
+            !forged && !elsewhereTaken && newerTaken && !olderTaken && !tooNewTaken && Addons.manifest[.devTools]?.first?.value == newer
+                && Addons.serial == defaults.integer(forKey: Addons.seenKey)
+                && (try? Data(contentsOf: stored)) == newerCatalogue)
+        _ = await offer("rebuilt.json")
+        record(
+            "plugins: a catalogue with another build of a loaded plug-in waits for a relaunch, and the loaded one stays",
+            Addons.manifest[.devTools]?.first?.value == newer && Addons.pending[.devTools] != nil && addons.failed.isEmpty
+                && addons.installed.contains(.devTools)
+                && plugins.commands.contains { $0.owner == .devTools } && Addons.serial == defaults.integer(forKey: Addons.seenKey))
+        addons.uninstall(.devTools)
+        await addons.install(.devTools)
+        record(
+            "plugins: a newer signed catalogue's plug-in downloads and loads",
+            addons.installed.contains(.devTools) && Addons.manifest[.devTools]?.first?.value == newer
+                && plugins.commands.contains { $0.owner == .devTools })
+
+        let boostPins = Addons.manifest[.boosts]
+        let dataTaken = await offer("data.json")
+        record(
+            "plugins: a fetched catalogue can't re-pin an add-on's plain files, only the app can",
+            dataTaken && Addons.manifest[.boosts] == boostPins && Addons.pending[.boosts] == nil)
+        let expiredTaken = await offer("expired.json")
+        record("plugins: a catalogue past its expiry is refused, and Settings says updates couldn't be checked", !expiredTaken && addons.stale)
+        Addons.freshUntil = fresh
+        let withdrawnTaken = await offer("withdrawn.json")
+        record(
+            "plugins: a catalogue that takes an add-on back stops it at once and no longer offers it, without a failure",
+            withdrawnTaken && !addons.installed.contains(.devTools) && !plugins.commands.contains { $0.owner == .devTools }
+                && !Addons.ID.offered.contains(.devTools) && addons.failed.isEmpty)
+        addons.uninstall(.devTools)
+        Addons.catalogueURL = Addons.base.appending(path: "fresh.json")
+        await addons.install(.devTools)
+        record(
+            "plugins: a first install fetches the catalogue before the files, so it gets the newest build",
+            addons.installed.contains(.devTools) && Addons.manifest[.devTools]?.first?.value == newer
+                && plugins.commands.contains { $0.owner == .devTools })
+
+        func kept(_ serial: Int, signedBy signer: Curve25519.Signing.PrivateKey) -> Bool {
+            let data = catalogue(serial, entry)
+            try? data.write(to: stored)
+            try? signer.signature(for: data).write(to: stored.appendingPathExtension("sig"))
+            Addons.applyStored()
+            return Addons.manifest[.devTools]?.first?.value == entry
+        }
+        let top = Addons.serial
+        defer { Addons.resetSerial(top) }
+        let forgedKept = kept(top + 3, signedBy: Curve25519.Signing.PrivateKey())
+        defaults.set(top + 9, forKey: Addons.seenKey)
+        let rolledBack = kept(top + 2, signedBy: key)
+        defaults.set(top, forKey: Addons.seenKey)
+        record(
+            "plugins: at launch a stored catalogue applies only when signed and no older than any seen",
+            !forgedKept && !rolledBack && kept(top + 1, signedBy: key) && Addons.serial == top + 1)
+    }
+
+    /// serves `files` by request path from loopback until `socket` is closed; anything else is a 404
+    /// `cut` sends only that much of each body, and `hold` then keeps the connection open that many seconds
+    nonisolated private static func serveFiles(_ files: [String: Data], cut: Int? = nil, hold: UInt32 = 0, wait: UInt32 = 0) -> (socket: Int32, port: UInt16)? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
+        }
+        guard bound, listen(fd, 8) == 0 else {
+            close(fd)
+            return nil
+        }
+        Thread.detachNewThread {
+            while true {
+                let client = accept(fd, nil, nil)
+                guard client >= 0 else { return }
+                var request = [UInt8](repeating: 0, count: 4096)
+                let n = read(client, &request, request.count)
+                let path = n > 0 ? String(decoding: request.prefix(n), as: UTF8.self).split(separator: " ").dropFirst().first.map(String.init) : nil
+                let body = path.flatMap { files[$0] }
+                let reply = Data("HTTP/1.1 \(body == nil ? "404 Not Found" : "200 OK")\r\nContent-Length: \(body?.count ?? 0)\r\nConnection: close\r\n\r\n".utf8)
+                    + (body.map { $0.prefix(cut ?? $0.count) } ?? Data())
+                if wait > 0 { sleep(wait) }
+                _ = reply.withUnsafeBytes { write(client, $0.baseAddress, reply.count) }
+                if hold > 0 { sleep(hold) }
+                close(client)
+            }
+        }
+        return (fd, UInt16(bigEndian: address.sin_port))
+    }
+}
+
 // MARK: - Built-in agent
 
 extension SelfTest {
@@ -28989,6 +32008,22 @@ extension SelfTest {
             return own.filter { !$0.isEmpty }
                 + (ax(e, "accessibilityChildren") as? [Any] ?? []).flatMap { ($0 as? NSObject).map { spoken($0, depth: depth + 1) } ?? [] }
         }
+        // the card's answering buttons, as last asked
+        let answering: Set = ["Allow this action", "Always allow actions on this site", "Decline"]
+        var answers: [CGRect] = []
+        func framed(_ e: NSObject, depth: Int = 0) -> [CGRect] {
+            guard depth < 60 else { return [] }
+            let own = (ax(e, "accessibilityLabel") as? String).map(answering.contains) == true
+                ? [(ax(e, "accessibilityFrame") as? NSValue)?.rectValue ?? .zero] : []
+            return own + (ax(e, "accessibilityChildren") as? [Any] ?? []).flatMap { ($0 as? NSObject).map { framed($0, depth: depth + 1) } ?? [] }
+        }
+        // one row on one centre line, or one column of one width
+        func aligned(_ frames: [CGRect]) -> Bool {
+            guard let first = frames.first, frames.count == 3 else { return false }
+            func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1 }
+            return frames.allSatisfy { near($0.height, first.height) }
+                && (frames.allSatisfy { near($0.midY, first.midY) } || frames.allSatisfy { near($0.minX, first.minX) && near($0.width, first.width) })
+        }
         func sheet(_ title: String, _ asking: @escaping @MainActor () async -> Void) async -> [String] {
             let pending = Task { await asking() }
             var read: [String] = []
@@ -28996,6 +32031,7 @@ extension SelfTest {
                 read = BrowserWindows.shared.window(of: manager)?.contentView.map { spoken($0) } ?? []
                 return read.contains { $0.contains(title) } && read.contains("Decline")
             }
+            answers = BrowserWindows.shared.window(of: manager)?.contentView.map { framed($0) } ?? []
             reopened.questions.forEach { reopened.answer($0, .refuse) }
             await pending.value
             return read
@@ -29005,6 +32041,32 @@ extension SelfTest {
         let manual = await sheet("Click button \"Save\"") {
             try? await reopened.may("Click button \"Save\"", ["→ https://shop.selftest.example/save"], at: shop, use: nil, reopened.turn)
         }
+        let wide = answers
+        let panelWidth = UserDefaults.standard.object(forKey: "agentPanelWidth")
+        UserDefaults.standard.set(300.0, forKey: "agentPanelWidth")
+        try? await Task.sleep(for: .milliseconds(500))
+        _ = await sheet("Click button \"Save\"") {
+            try? await reopened.may("Click button \"Save\"", ["→ https://shop.selftest.example/save"], at: shop, use: nil, reopened.turn)
+        }
+        UserDefaults.standard.set(panelWidth, forKey: "agentPanelWidth")
+        // each reply whose text is not wrapped to the width it is drawn at
+        func misfits() -> (replies: Int, misfit: [String]) {
+            func texts(_ view: NSView) -> [MarkdownTextView] { ((view as? MarkdownTextView).map { [$0] } ?? []) + view.subviews.flatMap(texts) }
+            let replies = BrowserWindows.shared.window(of: manager)?.contentView.map(texts) ?? []
+            return (replies.count, replies.compactMap { reply -> String? in
+                guard let container = reply.textContainer, let used = reply.layoutManager?.usedRect(for: container).height else { return "no text" }
+                return abs(container.size.width - reply.bounds.width) <= 0.5 && used <= reply.bounds.height + 0.5
+                    ? nil : "wrapped to \(container.size.width), \(used) tall, in \(reply.bounds.size)"
+            })
+        }
+        try? await Task.sleep(for: .milliseconds(600))
+        let fit = misfits()
+        record(
+            "agent transcript: after the panel is narrowed and widened again, each reply's text is wrapped to the width it is drawn at",
+            fit.replies > 0 && fit.misfit.isEmpty, "\(fit.replies) replies, misfit \(fit.misfit)")
+        record(
+            "agent ask sheet: Allow, Always allow and Decline stand in one row or one column of one width, at the panel's usual width and its narrowest",
+            aligned(wide) && aligned(answers), "at 360 \(wide); at 300 \(answers)")
         let deleting = AgentTask.standing(of: "click", "Click button \"Delete email\"", at: shop)
         let delete = await sheet("Click button \"Delete email\"") {
             try? await reopened.may("Click button \"Delete email\"", [], at: shop, deleting, use: nil, reopened.turn)
@@ -30744,3 +33806,824 @@ extension SelfTest {
             lone.entries.last?.kind == .problem && !lone.isWorking, lone.entries.last?.text ?? "")
     }
 }
+
+// MARK: - htabs: the tab strip
+extension SelfTest {
+    fileprivate static func testStripMath() {
+        typealias L = StripLayout
+        func run(_ n: Int, _ viewport: CGFloat = 1000) -> L { L(items: Array(repeating: .tab, count: n), viewport: viewport) }
+
+        let eight = run(8), nine = run(9), twenty = run(20)
+        record(
+            "stripmath: 8 and 9 tabs share the strip without scrolling",
+            !eight.overflows && !nine.overflows && eight.tabWidth > nine.tabWidth && nine.tabWidth >= L.minTab
+                && eight.frames[0].x == 0 && eight.hidden(at: 0) == (0, 0),
+            "8 → \(eight.tabWidth), 9 → \(nine.tabWidth)")
+        record(
+            "stripmath: 20 tabs stop at the minimum width, scroll, and hide 11",
+            twenty.overflows && twenty.tabWidth == L.minTab && twenty.hidden(at: 0) == (0, 11),
+            "width \(twenty.tabWidth) hidden \(twenty.hidden(at: 0))")
+        let wide = L(items: Array(repeating: .tab, count: 2), viewport: 1000)
+        record("stripmath: few tabs split the whole strip", wide.tabWidth == (1000 - L.gap) / 2, "\(wide.tabWidth)")
+        for n in [50, 200] {
+            let layout = run(n)
+            let end = layout.clamped(.infinity)
+            let counts = [0, end / 2, end].map { layout.visible(at: $0).count }
+            record(
+                "stripmath: \(n) tabs keep at most 11 on screen at any scroll",
+                counts.allSatisfy { $0 > 0 && $0 <= 11 } && layout.visible(at: end).upperBound == n
+                    && end == layout.contentWidth - 1000,
+                "visible \(counts), end \(end)")
+        }
+        record(
+            "stripmath: an overflowing run keeps the edge insets clear; a fitting one starts flush",
+            twenty.frames[0].x == L.edgeInset
+                && twenty.contentWidth - (twenty.frames[19].x + twenty.frames[19].width) == L.edgeInset
+                && !nine.overflows && nine.frames[0].x == 0,
+            "first \(twenty.frames[0].x) content \(twenty.contentWidth)")
+
+        let mixed = L(items: [.tab, .split, .fixed(80)], viewport: 1000)
+        record(
+            "stripmath: a split is 1.5 tabs wide and a chip keeps its width",
+            mixed.frames[1].width == mixed.tabWidth * L.splitWidthFactor && mixed.frames[2].width == 80
+                && mixed.index(at: mixed.frames[1].x - L.gap / 2, offset: 0) == nil,
+            "\(mixed.frames)")
+
+        let fifty = run(50)
+        let reveal = fifty.offset(revealing: 30, from: 0)
+        let target = fifty.frames[30], before = fifty.frames[29], after = fifty.frames[31]
+        record(
+            "stripmath: revealing a tab shows it whole with half of each neighbour, clear of the fades",
+            target.x - before.width / 2 - L.gap - L.edgeInset >= reveal - 0.5
+                && after.x + after.width / 2 + L.edgeInset <= reveal + 1000 + 0.5
+                && fifty.offset(revealing: 3, from: 0) == 0 && fifty.offset(revealing: 49, from: 0) == fifty.clamped(.infinity),
+            "offset \(reveal)")
+
+        // ✕ is 12pt in from a tab's trailing edge
+        func burst(from offset: CGFloat, at index: Int, closes: Int) -> [Int] {
+            var ids = Array(0..<20), layout = run(20), offset = layout.clamped(offset), hit: [Int] = []
+            let pointer = layout.frames[index].x + layout.frames[index].width - 12 - offset
+            for _ in 0..<closes {
+                guard let i = layout.index(at: pointer, offset: offset) else { return hit + [-1] }
+                hit.append(ids[i])
+                ids.remove(at: i)
+                layout = L(items: Array(repeating: .tab, count: ids.count), viewport: 1000, frozen: layout)
+                offset = layout.clamped(offset)
+            }
+            return hit
+        }
+        let middle = burst(from: 300, at: 6, closes: 5)
+        record("stripmath: ✕ under a still pointer closes the next tab each time", middle == [6, 7, 8, 9, 10], "\(middle)")
+        let tail = burst(from: .infinity, at: 19, closes: 4)
+        record(
+            "stripmath: at the end of a scrolled run the run stays right-anchored, so ✕ closes earlier tabs",
+            tail == [19, 18, 17, 16], "\(tail)")
+    }
+
+    /// a file there holds the bar on screen for an outside capture
+    private static let tabBarShotHold = URL.homeDirectory.appending(path: ".cache/artemis/htabs/hold-shot")
+
+    private static let demoDir = URL.homeDirectory.appending(path: ".cache/artemis/htabs/demo")
+
+    /// a stage for recording the bar: a furnished space in Top, with the bar's targets in window points
+    /// (top-left origin) rewritten to demo/layout.json until demo/done appears
+    fileprivate static func demoTabBar(manager: TabManager) async {
+        WindowChrome.offersTop = true
+        defer { WindowChrome.offersTop = false }
+        let files = FileManager.default
+        guard files.fileExists(atPath: demoDir.path), let window = BrowserWindows.shared.window(of: manager) else { return }
+        let defaults = UserDefaults.standard
+        let home = manager.currentSpace
+        let profile = manager.currentProfile.id
+        func page(_ host: String, pinned: Bool = false) -> BrowserTab {
+            BrowserTab(restoring: URL(string: "https://\(host)/")!, pinned: pinned)
+        }
+        let studio = manager.createSpace(
+            name: "Studio", icon: "paintpalette.fill", appearance: SpacePreset.all[2].appearance, profileID: profile)
+        let work = manager.createSpace(
+            name: "Work", icon: "briefcase.fill", appearance: SpacePreset.all[1].appearance, profileID: profile)
+        let personal = manager.createSpace(
+            name: "Personal", icon: "house.fill", appearance: SpacePreset.all[5].appearance, profileID: profile)
+        for space in [studio, work, personal] { space.tabs.removeAll() }
+        let pins = ["linear.app", "figma.com", "notion.so"].map { page($0, pinned: true) }
+        let today = ["apple.com", "en.wikipedia.org", "news.ycombinator.com", "developer.apple.com", "theverge.com"]
+            .map { page($0) }
+        let reading = ["arstechnica.com", "nytimes.com"].map { page($0) }
+        let papers = ["arxiv.org", "nature.com"].map { page($0) }
+        let favourites = ["github.com", "youtube.com", "calendar.google.com"].map { page($0) }
+        studio.tabs += pins + reading + papers + today + favourites
+        studio.normalizeTree()
+        let readingFolder = manager.newFolder(named: "Reading", at: 0, space: studio)!
+        for tab in reading { studio.moveEntry(.tab(tab.id), to: .folder(readingFolder.id), at: readingFolder.children.count) }
+        let papersFolder = manager.newFolder(named: "Papers", in: .folder(readingFolder.id), space: studio)!
+        for tab in papers { studio.moveEntry(.tab(tab.id), to: .folder(papersFolder.id), at: papersFolder.children.count) }
+        studio.normalizeTree()
+        manager.setExpanded(papersFolder, false)
+        manager.setExpanded(readingFolder, false)
+        work.tabs += [page("mail.google.com", pinned: true), page("slack.com"), page("docs.google.com"), page("trello.com")]
+        work.normalizeTree()
+        personal.tabs += [page("open.spotify.com", pinned: true), page("reddit.com"), page("bbc.co.uk")]
+        personal.normalizeTree()
+        manager.selectSpace(studio, animatePosition: false)
+        let earlier = Set(manager.essentials.map(\.id))
+        for tab in favourites { manager.toggleEssential(tab) }
+        defer {
+            manager.selectSpace(studio, animatePosition: false)
+            for tab in manager.essentials where !earlier.contains(tab.id) { manager.toggleEssential(tab) }
+            defaults.set(false, forKey: WindowChrome.tabsOnTopKey)
+            manager.selectSpace(home, animatePosition: false)
+            for space in [studio, work, personal] { manager.deleteSpace(space) }
+        }
+        defaults.set(true, forKey: WindowChrome.tabsOnTopKey)
+        window.setFrame(NSRect(x: 160, y: 120, width: 1280, height: 780), display: true)
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        for space in [work, personal, studio] {
+            manager.selectSpace(space, animatePosition: false)
+            for tab in space.tabs + (space.id == studio.id ? favourites : []) {
+                manager.selectedTabID = tab.id
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+        }
+        manager.selectedTabID = today[0].id
+        manager.isCommandBarVisible = false
+        try? await Task.sleep(for: .seconds(2))
+
+        func strip() -> StripView? {
+            func find(_ view: NSView) -> StripView? { view as? StripView ?? view.subviews.lazy.compactMap(find).first }
+            return window.contentView.flatMap(find)
+        }
+        func host(_ tab: BrowserTab) -> String {
+            (tab.url ?? tab.pendingURL ?? tab.lastAttemptedURL)?.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? "?"
+        }
+        let height = window.frame.height
+        let done = demoDir.appending(path: "done")
+        let layout = demoDir.appending(path: "layout.json")
+        try? files.removeItem(at: done)
+        let deadline = ContinuousClock.now + .seconds(240)
+        var tick = 0
+        while !files.fileExists(atPath: done.path), ContinuousClock.now < deadline {
+            tick += 1
+            if tick % 15 == 0, let bar = strip(), let drop = bar.drop {
+                let rowY = height - bar.convert(NSPoint(x: 0, y: bar.bounds.midY), to: nil).y
+                var points: [String: [CGFloat]] = [:]
+                let (rows, _) = StripView.drilled(manager.currentSpace.rows(in: .today))
+                for index in bar.placement.visible(at: bar.offset) where rows.indices.contains(index) {
+                    let frame = bar.placement.frames[index]
+                    let x = bar.convert(NSPoint(x: frame.x + frame.width / 2 - bar.offset, y: 0), to: nil).x
+                    let name = switch rows[index].kind {
+                    case .tab(let tab): host(tab)
+                    case .folder(let folder): folder.name
+                    case .group: "split"
+                    }
+                    points["strip:" + name] = [x, rowY]
+                }
+                points["ball"] = [(drop.spaceBall.lowerBound + drop.spaceBall.upperBound) / 2, rowY]
+                for (index, space) in manager.spaces.enumerated() {
+                    points["space:" + space.name] = [
+                        drop.spaceBall.lowerBound + (SpaceBall.side - SpaceBall.pitch) / 2 + SpaceBall.pitch * (CGFloat(index) + 0.5), rowY,
+                    ]
+                }
+                let pinned = manager.currentSpace.rows(in: .pinned).filter { $0.depth == 0 }
+                for row in pinned { if let x = drop.pinMids[row.id], let tab = row.tabs.first { points["pin:" + host(tab)] = [x, rowY] } }
+                points["pinGap"] = [(drop.spaceBall.upperBound + (pinned.first.flatMap { drop.pinMids[$0.id] } ?? drop.spaceBall.upperBound + 40)) / 2, rowY]
+                points["favZone"] = [drop.spaceBall.lowerBound - 24, rowY]
+                if let data = try? JSONEncoder().encode(points) { try? data.write(to: layout, options: .atomic) }
+            }
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        try? files.removeItem(at: layout)
+    }
+
+    /// `addonshots`: each add-on in use on a demo site. each "shot <id> x y w h" line (screen points, top-left origin)
+    /// holds until tools/addons/shots.sh has captured that rect and deleted the token file named <id>
+    fileprivate static func stageAddonShots(manager: TabManager) async {
+        let files = FileManager.default, defaults = UserDefaults.standard
+        let tokens = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ARTEMIS_BENCH_DIR"] ?? NSTemporaryDirectory())
+            .appending(path: "addonshots")
+        guard let window = BrowserWindows.shared.window(of: manager) else { return record("addon shots: a browser window", false) }
+        try? files.createDirectory(at: tokens, withIntermediateDirectories: true)
+        let keys = [AgentTask.enabledKey, Intelligence.askPageKey, Intelligence.engineKey(Intelligence.askPageKey)]
+        let (was, engines, catalogue, home) = (keys.map { defaults.object(forKey: $0) }, IntelligenceEngine.all, Addons.catalogueURL, manager.currentSpace)
+        let space = manager.createSpace(
+            name: "Kitchen", icon: "fork.knife", appearance: SpacePreset.all[0].appearance, profileID: manager.currentProfile.id)
+        defer {
+            for (key, value) in zip(keys, was) { defaults.set(value, forKey: key) }
+            (IntelligenceEngine.all, Addons.catalogueURL) = (engines, catalogue)
+            manager.selectSpace(home, animatePosition: false)
+            manager.deleteSpace(space)
+        }
+        // the store's add-ons come from inside the lab, never the network
+        Addons.catalogueURL = URL(string: "http://127.0.0.1:9/catalogue.json")
+        let blank = manager.selectedTab
+        var tabs: [BrowserTab] = []
+        for (html, url) in ShotPages.all.reversed() {
+            let tab = manager.newTab(url: nil, select: true, opensBar: false)
+            await load(tab, html: html, at: url)
+            tabs.insert(tab, at: 0)
+        }
+        if let blank { manager.close(blank) }
+        manager.isCommandBarVisible = false
+        let (recipe, seasons) = (tabs[0], tabs[1])
+        let area = (window.screen ?? NSScreen.screens[0]).visibleFrame
+        window.setFrame(NSRect(x: (area.midX - 508).rounded(), y: (area.midY - 320).rounded(), width: 1016, height: 641), display: true)
+        // inside the rounded corners: window content only
+        let rect = window.frame.insetBy(dx: 8, dy: 8)
+        func front(_ tab: BrowserTab) async {
+            await yieldScreen(emit)
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            manager.selectedTabID = tab.id
+        }
+        func shot(_ name: String, _ ready: Bool, of rect: NSRect = rect) async {
+            record("addon shots: \(name) is staged", ready)
+            try? await Task.sleep(for: .seconds(2))
+            let token = tokens.appending(path: name)
+            files.createFile(atPath: token.path, contents: nil)
+            emit("shot \(name) \(Int(rect.minX)) \(Int(NSScreen.screens[0].frame.maxY - rect.maxY)) \(Int(rect.width)) \(Int(rect.height))")
+            await settle(.seconds(180)) { !files.fileExists(atPath: token.path) }
+        }
+        func shot(_ id: Addons.ID, _ ready: Bool) async { await shot(id.rawValue, ready) }
+
+        await front(seasons)
+        let app = WebApps.shared.install(URL(string: ShotPages.all[2].url)!, name: "Pantry", from: space, icon: nil)
+        ScoutWindow.open(app)
+        let appWindow = WebApps.shared.window(of: app)
+        func appPage() -> BrowserTab? { BrowserWindows.shared.manager(for: appWindow)?.selectedTab }
+        // the app's own load of the unresolvable host must fail first, or it lands over the demo page
+        await settle(.seconds(15)) { appPage()?.loadError != nil }
+        if let page = appPage() { await load(page, html: ShotPages.all[2].html, at: ShotPages.all[2].url) }
+        appWindow?.setFrame(NSRect(x: rect.maxX - 668, y: rect.minY + 28, width: 640, height: 480), display: true)
+        appWindow?.makeKeyAndOrderFront(nil)
+        await shot(.webApps, appPage()?.title == "Weekend market · Pantry")
+        WebApps.shared.remove(app)
+
+        await front(recipe)
+        await Addons.shared.install(.devTools)
+        let toggle = AddonPlugins.shared.commands.first { $0.owner == .devTools }?.command.run
+        toggle?(recipe.webView)
+        try? await Task.sleep(for: .seconds(3))
+        await shot(.devTools, toggle != nil)
+        toggle?(recipe.webView)
+        Addons.shared.uninstall(.devTools)
+
+        await front(recipe)
+        let summary = "A vegetarian tart for six: a blind-baked shortcrust case filled with leeks, peas, spinach and soft herbs, "
+            + "set in an egg and crème fraîche custard. It takes about 70 minutes and is good warm or at room temperature."
+        let reply = try? JSONSerialization.data(withJSONObject: [
+            "choices": [["message": ["content": #"{"summary": "\#(summary)", "action": "none"}"#]]]
+        ])
+        if let served = serveLoopback(String(decoding: reply ?? Data(), as: UTF8.self), type: "application/json") {
+            let engine = IntelligenceEngine(
+                name: "Demo", baseURL: URL(string: "http://127.0.0.1:\(served.port)/v1")!, model: "demo", wordBudget: 1500)
+            IntelligenceEngine.all = [engine]
+            defaults.set(true, forKey: Intelligence.askPageKey)
+            defaults.set(engine.id.uuidString, forKey: Intelligence.engineKey(Intelligence.askPageKey))
+            manager.opensFindBarAsking = true
+            manager.isFindBarVisible = true
+            await settle { window.firstResponder is NSTextView }
+            let field = window.firstResponder as? NSTextView
+            field?.insertText("Summarise this recipe", replacementRange: NSRange(location: NSNotFound, length: 0))
+            field?.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            try? await Task.sleep(for: .seconds(3))
+            await shot(.intelligence, field != nil)
+            manager.isFindBarVisible = false
+            manager.opensFindBarAsking = false
+            close(served.socket)
+        }
+
+        await front(recipe)
+        defaults.set(true, forKey: AgentTask.enabledKey)
+        let chat = AgentChat(
+            id: UUID(), name: "Market list for the tart", space: space.id, updated: Date(),
+            entries: [
+                .init(kind: .user, text: "Add what I need for this tart to my weekend market list"),
+                .init(kind: .step, text: "Read saltmarsh.example", act: "take_snapshot"),
+                .init(kind: .agent, text: "The tart needs eight things. Your list already has **eggs** and **cheese**, so I'll add the other six."),
+                .init(kind: .step, text: "Opened pantry.example", act: "open_tab"),
+                .init(kind: .step, text: "Fill text field \"Add item\"", act: "fill"),
+            ])
+        manager.openAgentChat(chat)
+        let task = manager.agentTask
+        let asking = Task { _ = await task?.ask("Click button \"Save list\"", "pantry.example/lists/weekend", always: true) }
+        await shot(.agent, task != nil && manager.isAgentPanelVisible)
+        task?.questions.forEach { task?.answer($0, .refuse) }
+        await asking.value
+        manager.endAgent()
+        AgentChats.shared.delete(chat.id, in: BrowserCore.shared.profile(of: space))
+
+        await front(recipe)
+        await Addons.shared.install(.boosts)
+        if var boost = BoostStore.shared.create(host: "saltmarsh.example") {
+            boost.style = BoostStyle(tint: 175, tintAmount: 0.6, dark: true, font: "ui-serif")
+            BoostStore.shared.update(boost)
+        }
+        await load(recipe, html: ShotPages.all[0].html, at: ShotPages.all[0].url)
+        manager.boostPane = .style
+        manager.toggleBoostPanel()
+        await shot(.boosts, manager.isBoostPanelVisible)
+        manager.isBoostPanelVisible = false
+        BoostStore.shared.boosts.filter { $0.host == "saltmarsh.example" }.forEach(BoostStore.shared.remove)
+        Addons.shared.uninstall(.boosts)
+
+        // the store itself, for checking: "pane-" shots stay out of the asset catalogue
+        SettingsView.open(.addons)
+        let settings = { NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true } }
+        await settle(.seconds(10)) { labelled("About \(Addons.ID.devTools.title)") != nil }
+        if let pane = settings() {
+            pane.setFrame(NSRect(origin: pane.frame.origin, size: NSSize(width: pane.frame.width, height: 760)), display: true)
+            await shot("pane-store", true, of: pane.frame)
+            let opened = await tapLabelled("About \(Addons.ID.devTools.title)")
+            await settle(.seconds(5)) { pane.attachedSheet != nil }
+            await shot("pane-detail", opened && pane.attachedSheet != nil, of: pane.frame)
+            _ = await tapLabelled("Done", in: pane.attachedSheet)
+            pane.close()
+        }
+    }
+
+    fileprivate static func testTabBar(manager: TabManager) async {
+        WindowChrome.offersTop = true
+        defer { WindowChrome.offersTop = false }
+        let defaults = UserDefaults.standard
+        let home = manager.currentSpace
+        let space = manager.createSpace(
+            name: "Bar SelfTest", icon: "sparkles", appearance: SpacePreset.all[2].appearance,
+            profileID: manager.currentProfile.id)
+        let hosts = ["github.com", "apple.com", "wikipedia.org", "figma.com", "developer.apple.com", "youtube.com",
+            "news.ycombinator.com", "linear.app", "calendar.google.com", "mail.google.com", "notion.so"]
+        let pins = hosts.prefix(3).map { BrowserTab(restoring: URL(string: "https://\($0)/")!, pinned: true) }
+        let today = hosts.dropFirst(3).map { BrowserTab(restoring: URL(string: "https://\($0)/")!, pinned: false) }
+        space.tabs += pins + today
+        space.normalizeTree()
+        manager.selectSpace(space, animatePosition: false)
+        manager.selectedTabID = today[1].id
+        defer {
+            defaults.set(false, forKey: WindowChrome.tabsOnTopKey)
+            manager.selectSpace(home, animatePosition: false)
+            manager.deleteSpace(space)
+        }
+        let wasCollapsed = manager.isSidebarCollapsed
+        defaults.set(true, forKey: WindowChrome.tabsOnTopKey)
+        func strip() -> StripView? {
+            func find(_ view: NSView) -> StripView? {
+                view as? StripView ?? view.subviews.lazy.compactMap(find).first
+            }
+            return BrowserWindows.shared.window(of: manager)?.contentView.flatMap(find)
+        }
+        let rowCount = space.rows(in: .today).count
+        await settle { strip().map { $0.placement.frames.count == rowCount && $0.cellCount > 0 } ?? false }
+        let mounted = strip().map { ($0.placement.frames.count, $0.cellCount, $0.placement.visible(at: $0.offset).count) }
+        record(
+            "tabbar: Top mounts today's strip with a slot per row and a cell per visible one, and the sidebar is a drawer",
+            mounted.map { $0.0 == rowCount && $0.1 == $0.2 } == true && manager.tabsOnTop && manager.isSidebarCollapsed,
+            "rows \(rowCount) strip \(String(describing: mounted)) onTop \(manager.tabsOnTop) collapsed \(manager.isSidebarCollapsed)")
+        record(
+            "tabbar: Top counts as toolbar shown, so ⌘L edits the address in the toolbar",
+            BrowserToolbar.isShown, "isShown \(BrowserToolbar.isShown)")
+        let titles: [String] = strip().flatMap { strip -> [String]? in
+            guard let frame = strip.placement.frames.first, let window = strip.window else { return nil }
+            let at = strip.convert(NSPoint(x: frame.x + frame.width / 2 - strip.offset, y: strip.bounds.midY), to: nil)
+            let click = NSEvent.mouseEvent(
+                with: .rightMouseDown, location: at, modifierFlags: [], timestamp: 0,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            return click.flatMap { strip.menu(for: $0) }?.items.map(\.title)
+        } ?? []
+        record(
+            "tabbar: a right-click on a strip tab offers the sidebar row's menu",
+            titles.contains("Close Tab") && titles.contains("Rename Tab…") && titles.contains("Pin Tab"),
+            "\(titles)")
+
+        if let bar = strip(), let window = bar.window {
+            func drag(row: Int, to x: CGFloat, dwell: Bool = false) async {
+                func event(_ type: NSEvent.EventType, _ localX: CGFloat) -> NSEvent? {
+                    NSEvent.mouseEvent(
+                        with: type, location: bar.convert(NSPoint(x: localX, y: bar.bounds.midY), to: nil),
+                        modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                        eventNumber: 0, clickCount: 1, pressure: 1)
+                }
+                let frame = bar.placement.frames[row]
+                let start = frame.x + frame.width / 2 - bar.offset
+                if let down = event(.leftMouseDown, start) { bar.mouseDown(with: down) }
+                if let nudge = event(.leftMouseDragged, start + 6) { bar.mouseDragged(with: nudge) }
+                if let move = event(.leftMouseDragged, x) { bar.mouseDragged(with: move) }
+                if dwell { try? await Task.sleep(for: .milliseconds(600)) }
+                if let up = event(.leftMouseUp, x) { bar.mouseUp(with: up) }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            func tab(at row: Int) -> BrowserTab? { space.rows(in: .today)[row].tabs.first }
+            func row(of tab: BrowserTab?) -> Int? { space.rows(in: .today).firstIndex { $0.tabs.first?.id == tab?.id } }
+            // the narrow lab strip scrolls, so drags start from its second whole cell on screen
+            func first() -> Int { bar.placement.visible(at: bar.offset).sorted().dropFirst().first ?? 1 }
+            func pitch() -> CGFloat { bar.placement.frames[first() + 1].x - bar.placement.frames[first()].x }
+            func centre() -> CGFloat {
+                bar.placement.frames[first()].x + bar.placement.frames[first()].width / 2 - bar.offset
+            }
+
+            let start = first()
+            let lifted = tab(at: start)
+            await drag(row: start, to: centre() + 2.4 * pitch())
+            record("tabbar: dragging a strip tab past two neighbours drops it two places on", row(of: lifted) == start + 2,
+                "row \(String(describing: row(of: lifted))) from \(start)")
+
+            let (left, right) = (tab(at: first()), tab(at: first() + 1))
+            await drag(row: first(), to: centre() + pitch(), dwell: true)
+            let group = left.flatMap { space.splitGroup(containing: $0.id) }
+            record("tabbar: resting a dragged tab on another's middle splits the two",
+                group.map { group in right.map { group.tabIDs.contains($0.id) } ?? false } ?? false,
+                "group \(String(describing: group?.tabIDs.count))")
+            try? await Task.sleep(for: .milliseconds(250))
+            let glass = bar.subviews.first { $0 is NSGlassEffectView && !$0.isHidden }
+            record("tabbar: the strip's selected glass is as tall as a pinned tab's highlight",
+                glass?.frame.height == 28, "\(String(describing: glass?.frame))")
+            // a pane's title can land a hop before its chip redraws
+            func paneTitles() -> [String] {
+                (group?.tabIDs ?? []).compactMap { id in space.tabs.first { $0.id == id }?.displayTitle }
+            }
+            func labels() -> [String] { bar.subviews.compactMap { ($0 as? StripCell)?.accessibilityLabel() } }
+            await settle { labels().contains(paneTitles().joined(separator: ", ")) }
+            let titles = paneTitles()
+            record("tabbar: a split's chip names each of its panes",
+                titles.count == 2 && labels().contains(titles.joined(separator: ", ")), "\(labels()) want \(titles)")
+            if let group, let third = space.rows(in: .today).last(where: { if case .tab = $0.kind { true } else { false } })?.tabs.first {
+                func chip() -> StripCell? {
+                    bar.subviews.compactMap { $0 as? StripCell }.first { $0.accessibilityLabel()?.hasPrefix(titles[0] + ", ") == true }
+                }
+                func parts() -> Int { chip()?.accessibilityLabel()?.components(separatedBy: ", ").count ?? 0 }
+                manager.addToSplit(group, tab: third)
+                await settle { parts() == 3 }
+                let grew = parts()
+                manager.close(third)
+                await settle { parts() == 2 }
+                record("tabbar: a split's chip follows its panes as they join and leave",
+                    grew == 3 && parts() == 2 && chip().map { $0.pane(at: $0.bounds.width - 1) } == 1,
+                    "grew \(grew) now \(chip()?.accessibilityLabel() ?? "none") members \(group.tabIDs.count)")
+            }
+            if let group { manager.dissolveSplit(group) }
+            try? await Task.sleep(for: .milliseconds(250))
+
+            // a wide window fits the stage's tabs: more until the run overflows
+            var filler: [BrowserTab] = []
+            while bar.placement.contentWidth - bar.bounds.width <= 80, filler.count < 60 {
+                let extra = BrowserTab(restoring: URL(string: "https://filler.selftest.example/")!, pinned: false)
+                filler.append(extra)
+                space.tabs.append(extra)
+                space.normalizeTree()
+                await settle { bar.placement.frames.count == space.rows(in: .today).count }
+            }
+            let room = bar.placement.contentWidth - bar.bounds.width
+            let towardEnd = bar.offset < room / 2
+            let (from, carried) = (bar.offset, tab(at: first()))
+            await drag(row: first(), to: towardEnd ? bar.bounds.width - 4 : 4, dwell: true)
+            record("tabbar: a tab held at an end of an overflowing strip scrolls it",
+                room > 40 && abs(bar.offset - from) > 20, "offset \(from) → \(bar.offset) room \(room)")
+            if let made = carried.flatMap({ space.splitGroup(containing: $0.id) }) { manager.dissolveSplit(made) }
+            for extra in filler { manager.close(extra) }
+            await settle { bar.placement.frames.count == space.rows(in: .today).count }
+            try? await Task.sleep(for: .milliseconds(250))
+
+            // one step: the lifted row's centre comes to rest in the middle of the row two on
+            func step(_ at: Int) async {
+                let next = bar.placement.frames[at + 2]
+                await drag(row: at, to: next.x + next.width / 2 - bar.offset)
+            }
+            func index(_ id: String) -> Int? { space.rows(in: .today).firstIndex { $0.id == id } }
+            if let anchor = tab(at: first()), let at = space.entries(in: .section(.today)).firstIndex(of: .tab(anchor.id)),
+                let folder = manager.newFolder(in: .section(.today), at: at)
+            {
+                let id = "folder-\(folder.id)"
+                await settle { bar.subviews.contains { ($0 as? StripCell)?.accessibilityLabel() == folder.name } }
+                let was = index(id)
+                if let was { await step(was) }
+                record("tabbar: a folder chip drags along the strip", was != nil && index(id) == was.map { $0 + 1 } && !folder.isExpanded,
+                    "row \(String(describing: was)) → \(String(describing: index(id))) open \(folder.isExpanded)")
+                manager.closeFolder(folder)
+                await settle { index(id) == nil }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+            if let a = tab(at: first()), let b = tab(at: first() + 1), let made = manager.createSplit([a, b], anchor: a) {
+                let id = "group-\(made.id)"
+                let label = "\(a.displayTitle), \(b.displayTitle)"
+                await settle { bar.subviews.contains { ($0 as? StripCell)?.accessibilityLabel() == label } }
+                let was = index(id)
+                if let was { await step(was) }
+                record("tabbar: a split's chip drags along the strip as one",
+                    was != nil && index(id) == was.map { $0 + 1 } && made.tabIDs.count == 2,
+                    "row \(String(describing: was)) → \(String(describing: index(id))) panes \(made.tabIDs.count)")
+                manager.dissolveSplit(made)
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+
+            if let inner = tab(at: first()), let outer = tab(at: first() + 1),
+                let at = space.entries(in: .section(.today)).firstIndex(of: .tab(inner.id)),
+                let folder = manager.newFolder(in: .section(.today), at: at)
+            {
+                manager.setExpanded(folder, true)
+                manager.moveTab(inner, to: .folder(folder.id), at: 0)
+                let id = "tab-\(outer.id)"
+                func home() -> SidebarContainer? { space.rows(in: .today).first { $0.id == id }?.container }
+                // a nudge of 0.4 of a cell stays in its slot and crosses the quarter mark
+                func nudge(_ sign: CGFloat) async {
+                    guard let row = index(id) else { return }
+                    let frame = bar.placement.frames[row]
+                    await drag(row: row, to: frame.x + frame.width * (0.5 + 0.4 * sign) - bar.offset)
+                }
+                await settle { index("tab-\(inner.id)") == index("folder-\(folder.id)").map { $0 + 1 } && bar.cellCount > 0 }
+                try? await Task.sleep(for: .milliseconds(250))
+                await nudge(-1)
+                let filed = home()
+                await nudge(1)
+                record("tabbar: at an open folder's end a tab drops in it or after it by where it is held",
+                    filed == .folder(folder.id) && home() == .section(.today),
+                    "in \(String(describing: filed)) then \(String(describing: home()))")
+                manager.moveTab(inner, to: .section(.today), at: at)
+                manager.closeFolder(folder)
+                await settle { index("folder-\(folder.id)") == nil }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+
+            let ball = bar.drop?.spaceBall ?? 0...0
+            let stripX = bar.convert(NSPoint.zero, to: nil).x
+            let toPin = tab(at: first())
+            await drag(row: first(), to: bar.convert(NSPoint(x: (ball.upperBound + stripX) / 2, y: 0), from: nil).x)
+            let pinned = toPin?.isPinned == true
+            record("tabbar: a strip tab dropped between the space ball and the strip is pinned", pinned,
+                "ball \(ball) strip \(stripX)")
+            if pinned, let toPin { manager.togglePin(toPin) }
+            try? await Task.sleep(for: .milliseconds(250))
+
+            let toFavourite = tab(at: first())
+            await drag(row: first(), to: bar.convert(NSPoint(x: ball.lowerBound - 8, y: 0), from: nil).x)
+            let favourited = toFavourite?.isEssential == true
+            record("tabbar: a strip tab dropped left of the space ball becomes a favourite", favourited,
+                "ball \(ball)")
+            if favourited, let toFavourite { manager.toggleEssential(toFavourite) }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+
+        let research = manager.newFolder(named: "Research", at: 0, space: space)!
+        for tab in today.prefix(2) { space.moveEntry(.tab(tab.id), to: .folder(research.id), at: research.children.count) }
+        let papers = manager.newFolder(named: "Papers", in: .folder(research.id), space: space)!
+        for tab in today[2..<4] { space.moveEntry(.tab(tab.id), to: .folder(papers.id), at: papers.children.count) }
+        space.normalizeTree()
+        manager.setExpanded(papers, false)
+        manager.setExpanded(research, false)
+        manager.selectedTabID = today[5].id
+        func shown() -> [String] {
+            let (rows, iconOnly) = StripView.drilled(space.rows(in: .today))
+            return rows.map { row in
+                switch row.kind {
+                case .folder(let folder): iconOnly.contains(row.id) ? "(\(folder.name))" : folder.name
+                case .tab(let tab):
+                    (tab.url ?? tab.pendingURL ?? tab.lastAttemptedURL)?.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 } ?? "?"
+                case .group: "split"
+                }
+            }
+        }
+        strip()?.toggle(research, in: .section(.today))
+        let open = shown()
+        strip()?.toggle(papers, in: .folder(research.id))
+        let drilled = shown()
+        strip()?.toggle(papers, in: .folder(research.id))
+        let back = shown()
+        strip()?.toggle(papers, in: .folder(research.id))
+        strip()?.toggle(research, in: .section(.today))
+        let closed = shown()
+        record(
+            "tabbar: a folder in a folder drills in, the inner chip goes back up, the outer closes it all",
+            open.prefix(4) == ["Research", hosts[3], hosts[4], "Papers"]
+                && drilled.prefix(4) == ["(Research)", "Papers", hosts[5], hosts[6]]
+                && back == open && closed.first == "Research" && !papers.isExpanded
+                && open.dropFirst(4) == drilled.dropFirst(4) && open.dropFirst(4) == closed.dropFirst(1),
+            "open \(open) drilled \(drilled) back \(back) closed \(closed)")
+        strip()?.toggle(research, in: .section(.today))
+
+        if FileManager.default.fileExists(atPath: tabBarShotHold.path) {
+            let holding = tabBarShotHold.deletingLastPathComponent().appending(path: "holding")
+            FileManager.default.createFile(atPath: holding.path, contents: nil)
+            try? await Task.sleep(for: .seconds(15))
+            try? FileManager.default.removeItem(at: holding)
+        }
+
+        manager.toggleSidebar()
+        await settle { strip() == nil }
+        let hid = strip() == nil && manager.isSidebarCollapsed
+        manager.toggleSidebar()
+        await settle { strip() != nil }
+        record(
+            "tabbar: ⌘S in Top puts the bars away and brings them back, the sidebar staying a drawer",
+            hid && strip() != nil && !manager.isTabBarHidden && manager.isSidebarCollapsed,
+            "hid \(hid) back \(strip() != nil)")
+
+        defaults.set(false, forKey: WindowChrome.tabsOnTopKey)
+        await settle { strip() == nil }
+        record(
+            "tabbar: leaving Top takes the strip away and gives the sidebar its own state back",
+            strip() == nil && !manager.tabsOnTop && manager.isSidebarCollapsed == wasCollapsed,
+            "strip \(strip() != nil) onTop \(manager.tabsOnTop) collapsed \(manager.isSidebarCollapsed)")
+    }
+
+    fileprivate static func testStripView(manager: TabManager) async {
+        WindowChrome.offersTop = true
+        defer { WindowChrome.offersTop = false }
+        let home = manager.currentSpace
+        let space = manager.createSpace(
+            name: "Strip SelfTest", icon: "rectangle.split.3x1", appearance: SpacePreset.all[1].appearance,
+            profileID: manager.currentProfile.id)
+        defer {
+            manager.selectSpace(home, animatePosition: false)
+            manager.deleteSpace(space)
+        }
+        let tabs = (0..<200).map { BrowserTab(restoring: URL(string: "https://strip-\($0).selftest.example/")!, pinned: false) }
+        space.tabs += tabs
+        space.normalizeTree()
+        manager.selectSpace(space, animatePosition: false)
+        manager.selectedTabID = tabs[0].id
+
+        let strip = StripView(manager: manager)
+        strip.frame = CGRect(x: 0, y: 0, width: 1000, height: 36)
+        strip.needsLayout = true
+        strip.layoutSubtreeIfNeeded()
+        let first = (cells: strip.cellCount, views: strip.subviews.count, visible: strip.placement.visible(at: strip.offset).count)
+        record(
+            "stripview: 200 tabs build only the cells on screen",
+            first.cells == first.visible && first.views <= first.visible + 2 && first.visible <= 11,
+            "cells \(first.cells) subviews \(first.views) visible \(first.visible)")
+
+        let ends = strip.subviews.compactMap { $0 as? StripCell }.sorted { $0.frame.minX < $1.frame.minX }
+        record(
+            "stripview: cells fade only at an end with more tabs past it",
+            ends.dropLast().allSatisfy { ($0.layer?.mask != nil) == (strip.offset > 0 && $0.frame.minX < 24) }
+                && ends.last?.layer?.mask != nil,
+            "offset \(strip.offset) masked \(ends.map { $0.layer?.mask != nil })")
+
+        if let folder = manager.newFolder(in: .section(.today), at: 0) {
+            await settle { strip.subviews.contains { ($0 as? StripCell)?.accessibilityLabel() == folder.name } }
+            strip.beginRename(folder)
+            let field = strip.subviews.compactMap { $0 as? NSTextField }.first
+            field?.stringValue = "Renamed"
+            if let field { strip.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field)) }
+            record(
+                "stripview: a folder chip renames in place",
+                field != nil && folder.name == "Renamed" && !strip.subviews.contains { $0 is NSTextField },
+                "field \(field != nil) name \(folder.name) row \(space.rows(in: .today).firstIndex { $0.id == "folder-\(folder.id)" } as Any) cells \(strip.cellCount) labels \(strip.subviews.compactMap { ($0 as? StripCell)?.accessibilityLabel() }.prefix(3))")
+            manager.closeFolder(folder)
+            await settle { strip.placement.frames.count == tabs.count }
+        }
+        if let tab = space.rows(in: .today).first?.tabs.first {
+            strip.beginRename(tab)
+            let field = strip.subviews.compactMap { $0 as? NSTextField }.first
+            field?.stringValue = "Named"
+            if let field { strip.controlTextDidEndEditing(Notification(name: NSControl.textDidEndEditingNotification, object: field)) }
+            await settle { strip.subviews.contains { ($0 as? StripCell)?.accessibilityLabel() == "Named" } }
+            record(
+                "stripview: a tab chip renames in place",
+                field != nil && tab.customName == "Named" && !strip.subviews.contains { $0 is NSTextField }
+                    && strip.subviews.contains { ($0 as? StripCell)?.accessibilityLabel() == "Named" },
+                "field \(field != nil) name \(String(describing: tab.customName))")
+            manager.rename(tab, to: nil)
+        }
+
+        manager.selectedTabID = tabs[150].id
+        await settle { strip.subviews.contains { ($0 as? StripCell)?.isSelected == true } }
+        let cell = strip.subviews.compactMap { $0 as? StripCell }.first { $0.isSelected }
+        let glass = strip.subviews.first { $0 is NSGlassEffectView }
+        record(
+            "stripview: selecting an off-screen tab scrolls it in, reuses cells, and moves the glass to it",
+            cell != nil && strip.cellCount <= 11 && strip.subviews.count <= strip.cellCount + 2
+                && glass?.isHidden == false && cell.map { glass!.frame.minX == $0.frame.minX && strip.bounds.contains($0.frame) } == true,
+            "cells \(strip.cellCount) cell \(cell?.frame ?? .null) glass \(glass?.frame ?? .null)")
+
+        let before = strip.placement.frames.count
+        strip.close(tabs[150])
+        await settle { strip.placement.frames.count == before - 1 }
+        record(
+            "stripview: a close from the strip holds the tab width until the pointer leaves",
+            !space.tabs.contains { $0 === tabs[150] } && strip.placement.tabWidth == StripLayout.minTab
+                && strip.placement.frames.count == before - 1,
+            "width \(strip.placement.tabWidth) items \(strip.placement.frames.count)")
+    }
+
+    fileprivate static func testTabLayoutSetting(manager: TabManager) async {
+        WindowChrome.offersTop = true
+        defer { WindowChrome.offersTop = false }
+        let defaults = UserDefaults.standard
+        let keys = [WindowChrome.tabsOnTopKey, WindowChrome.sidebarOnRightKey]
+        let saved = keys.map { defaults.object(forKey: $0) }
+        func stored(_ key: String) -> Binding<Bool> {
+            Binding(get: { defaults.bool(forKey: key) }, set: { defaults.set($0, forKey: key) })
+        }
+        let layout = TabLayout.binding(onTop: stored(keys[0]), onRight: stored(keys[1]))
+        var seen: [String] = []
+        for (pick, expect) in [(TabLayout.right, (false, true)), (.top, (true, true)), (.left, (false, false)), (.top, (true, false))] {
+            layout.wrappedValue = pick
+            let got = (defaults.bool(forKey: keys[0]), defaults.bool(forKey: keys[1]))
+            if got != expect || WindowChrome.tabLayout != pick { seen.append("\(pick) → \(got) reads \(WindowChrome.tabLayout)") }
+        }
+        record("tablayout: each pick stores its pair, Top keeps the drawer's side", seen.isEmpty, seen.joined(separator: "; "))
+
+        func items(_ menu: NSMenu?) -> [NSMenuItem] {
+            guard let menu else { return [] }
+            menu.delegate?.menuNeedsUpdate?(menu)
+            menu.update()
+            return menu.items.flatMap { [$0] + items($0.submenu) }
+        }
+        layout.wrappedValue = .right
+        await settle { items(NSApp.mainMenu).first { $0.title == "Right" && $0.state == .on } != nil }
+        let picker = items(NSApp.mainMenu).first { $0.title == "Tab Layout" }
+        let options = picker?.submenu?.items.map { "\($0.title)\($0.state == .on ? "✓" : "")" } ?? []
+        record("tablayout: View ▸ Tab Layout lists Left, Right ✓, Top", options == ["Left", "Right✓", "Top"], "\(options)")
+
+        WindowChrome.offersTop = false
+        layout.wrappedValue = .left
+        defaults.set(true, forKey: keys[0])
+        await settle { items(NSApp.mainMenu).first { $0.title == "Left" && $0.state == .on } != nil }
+        let channelOptions = items(NSApp.mainMenu).first { $0.title == "Tab Layout" }?.submenu?.items.map(\.title) ?? []
+        record(
+            "tablayout: a beta build offers no Top and lays out a sidebar over a stored Top",
+            channelOptions == ["Left", "Right"] && WindowChrome.tabLayout == .left
+                && !manager.tabsOnTop,
+            "\(channelOptions) reads \(WindowChrome.tabLayout)")
+
+        for (key, value) in zip(keys, saved) {
+            if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+        }
+    }
+}
+
+/// `addonshots`' demo sites: invented, self-contained, nothing fetched
+private enum ShotPages {
+    private static func icon(_ letter: String, _ fill: String) -> String {
+        "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23\(fill)'/>"
+            + "<text x='16' y='23' font-size='19' font-family='Georgia' text-anchor='middle' fill='white'>\(letter)</text></svg>"
+    }
+
+    private static func page(_ title: String, icon: String, _ body: String) -> String {
+        """
+        <!doctype html><html><head><meta charset=utf-8><title>\(title)</title><link rel=icon href="\(icon)"><style>
+        body{margin:0;font:15px/1.55 -apple-system,system-ui,sans-serif;color:#1f2a24;background:#fbf8f1}
+        header{display:flex;align-items:center;justify-content:space-between;padding:16px 32px;border-bottom:1px solid #e9e2d2}
+        .brand{font:600 19px ui-serif,Georgia,serif}nav a{margin-left:20px;color:#5d6b62;font-size:14px}
+        @media (max-width:640px){nav{display:none}.cols{grid-template-columns:1fr!important}}
+        main{padding:0 32px 32px;max-width:780px}h1{font:700 36px/1.1 ui-serif,Georgia,serif;margin:22px 0 8px}
+        h2{font:600 17px ui-serif,Georgia,serif;margin:0 0 6px}.meta{color:#5d6b62;font-size:14px;display:flex;gap:16px}
+        .cols{display:grid;grid-template-columns:1fr 1.4fr;gap:28px;margin-top:18px}ul,ol{margin:0;padding-left:20px}li{margin:3px 0}
+        .hero{display:block;width:calc(100% - 64px);height:200px;margin:24px 32px 0;border-radius:16px}
+        .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;margin-top:18px}
+        .card{background:#fff;border:1px solid #ece5d6;border-radius:14px;padding:14px}.dot{width:44px;height:44px;border-radius:50%;margin-bottom:10px}
+        </style></head><body>\(body)</body></html>
+        """
+    }
+
+    private static let kitchen = "<header><div class=brand>Saltmarsh Kitchen</div><nav><a>Recipes</a><a>Seasons</a><a>Pantry</a><a>About</a></nav></header>"
+    private static let green = icon("S", "2f7d5b")
+
+    private static let tart = """
+        <svg class=hero viewBox="0 0 700 200" preserveAspectRatio="xMidYMid slice"><rect width="700" height="200" fill="#dfe8d3"/>
+        <circle cx="90" cy="40" r="60" fill="#cbdcbc"/><circle cx="640" cy="170" r="80" fill="#cbdcbc"/>
+        <circle cx="350" cy="100" r="86" fill="#c4863f"/><circle cx="350" cy="100" r="74" fill="#f0d488"/>
+        <g fill="#5f9e45"><circle cx="318" cy="72" r="8"/><circle cx="372" cy="66" r="8"/><circle cx="392" cy="112" r="8"/>
+        <circle cx="336" cy="128" r="8"/><circle cx="300" cy="104" r="8"/><circle cx="362" cy="148" r="7"/><circle cx="352" cy="96" r="7"/></g>
+        <g fill="#2f6b3a"><ellipse cx="330" cy="98" rx="16" ry="6" transform="rotate(-30 330 98)"/>
+        <ellipse cx="380" cy="88" rx="15" ry="6" transform="rotate(40 380 88)"/><ellipse cx="372" cy="128" rx="14" ry="5" transform="rotate(-10 372 128)"/></g>
+        <g fill="#8db872"><circle cx="190" cy="140" r="9"/><circle cx="214" cy="152" r="9"/><circle cx="520" cy="56" r="9"/><circle cx="545" cy="44" r="9"/></g>
+        <path d="M470 150 q30 -50 70 -60" stroke="#3f7f4a" stroke-width="4" fill="none"/>
+        <g fill="#3f7f4a"><ellipse cx="500" cy="118" rx="12" ry="5" transform="rotate(-50 500 118)"/>
+        <ellipse cx="522" cy="102" rx="12" ry="5" transform="rotate(20 522 102)"/></g></svg>
+        """
+
+    /// recipe, produce calendar, market list (a web app's), guide
+    static let all: [(html: String, url: String)] = [
+        (page("Spring Greens Tart · Saltmarsh Kitchen", icon: green, kitchen + tart + """
+            <main><h1>Spring Greens Tart</h1><div class=meta><span>Serves 6</span><span>1 hr 10 min</span><span>Vegetarian</span></div>
+            <p>A crisp, buttery case filled with leeks, peas and soft herbs, set with a light custard of eggs and crème fraîche.
+            Good warm or at room temperature, so it travels well to a picnic.</p>
+            <div class=cols><section><h2>Ingredients</h2><ul><li>1 sheet shortcrust pastry</li><li>2 leeks, finely sliced</li>
+            <li>150 g peas</li><li>A handful of spinach</li><li>3 eggs</li><li>200 ml crème fraîche</li><li>Dill, mint and chives</li>
+            <li>50 g grated hard cheese</li></ul></section><section><h2>Method</h2><ol>
+            <li>Line a 23 cm tin with the pastry and chill for 30 minutes.</li><li>Bake blind at 190 °C for 20 minutes.</li>
+            <li>Soften the leeks in butter, then stir in the peas and spinach until just wilted.</li>
+            <li>Whisk the eggs, crème fraîche, herbs and cheese, and season well.</li>
+            <li>Fill the case and bake for 25 to 30 minutes, until just set.</li></ol></section></div></main>
+            """), "https://saltmarsh.example/recipes/spring-greens-tart"),
+        (page("In Season: May · Saltmarsh Kitchen", icon: green, kitchen + "<main><h1>In season: May</h1><p class=meta>What the market has most of this month, and what to make with it.</p><div class=grid>"
+            + [("Asparagus", "7fa65a"), ("Peas", "5f9e45"), ("Radishes", "d0566b"), ("Rhubarb", "c94f5d"), ("Spinach", "3f7f4a"),
+               ("Strawberries", "e0484f"), ("Wild garlic", "8db872"), ("New potatoes", "d9b77a")]
+                .map { "<div class=card><div class=dot style='background:#\($0.1)'></div><b>\($0.0)</b><br><small>12 recipes</small></div>" }.joined()
+            + "</div></main>"), "https://saltmarsh.example/seasons/may"),
+        (page("Weekend market · Pantry", icon: icon("P", "c4863f"), """
+            <style>body{background:#fff}.list{max-width:520px;margin:28px auto;padding:0 28px}h1{font-size:30px;margin:0 0 4px}
+            .row{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid #eee}.box{width:20px;height:20px;border-radius:50%;
+            border:2px solid #c4863f}.done .box{background:#c4863f}.done span{color:#9a9a9a;text-decoration:line-through}
+            .add{display:flex;gap:10px;margin-top:18px}.add div{flex:1;border:1px solid #ddd;border-radius:10px;padding:9px 12px;color:#9a9a9a}
+            .add b{background:#c4863f;color:#fff;border-radius:10px;padding:9px 16px;font-weight:600}</style>
+            <div class=list><h1>Weekend market</h1><p class=meta>Saturday · 9 items</p>
+            """ + ["Eggs", "Hard cheese"].map { "<div class='row done'><div class=box></div><span>\($0)</span></div>" }.joined()
+            + ["Sourdough loaf", "Strawberries", "Asparagus", "Radishes", "Leeks", "Peas", "Crème fraîche"]
+                .map { "<div class=row><div class=box></div><span>\($0)</span></div>" }.joined()
+            + "<div class=add><div>Add item</div><b>Save list</b></div></div>"), "https://pantry.example/lists/weekend"),
+        (page("Sourdough Basics · Saltmarsh Kitchen", icon: green, kitchen
+            + "<main><h1>Sourdough basics</h1><p>Flour, water, salt and a lively starter: everything else is timing.</p></main>"),
+            "https://saltmarsh.example/guides/sourdough"),
+    ]
+}
+#endif

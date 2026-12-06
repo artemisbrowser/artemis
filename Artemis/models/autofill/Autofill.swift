@@ -52,8 +52,8 @@ struct AutofillOffer: Identifiable {
     var shown = false
 }
 
-/// the rows under a focused field: what the field holds narrows them by prefix, and ↑ and ↓ in the page
-/// move `highlighted`
+/// the rows under a focused field: only choices holding a value for it, narrowed by prefix to what the field
+/// holds; ↑ and ↓ in the page move `highlighted`
 @MainActor
 @Observable
 final class AutofillList {
@@ -69,8 +69,7 @@ final class AutofillList {
 
     var choices: [AutofillChoice] {
         let wanted = Self.fold(query)
-        guard !wanted.isEmpty else { return all }
-        return all.filter { values(of: $0).contains { Self.fold($0).hasPrefix(wanted) } }
+        return all.filter { values(of: $0).contains { !$0.isEmpty && Self.fold($0).hasPrefix(wanted) } }
     }
 
     private static func fold(_ text: String) -> String {
@@ -401,7 +400,7 @@ struct AutofillSuggestions: View {
                 switch choice {
                 case .address(let address):
                     SuggestionRow(
-                        icon: "house", title: address.name.isEmpty ? address.summary : address.name,
+                        icon: address.streetLines.isEmpty ? "person" : "house", title: address.name.isEmpty ? address.summary : address.name,
                         detail: address.name.isEmpty ? nil : address.summary, isHighlighted: list.highlighted == index
                     ) { pick(choice) }
                 case .card(let card):

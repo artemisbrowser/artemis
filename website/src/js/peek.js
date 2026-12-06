@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import { root, mq, go } from "./core.js";
-import { download } from "./download.js";
 
 const peek = document.getElementById("peek");
 const panel = peek.querySelector(".peek-panel");
@@ -140,8 +139,7 @@ peek.addEventListener("keydown", (e) => {
   f.at(i < 0 ? 0 : (i + (e.shiftKey ? -1 : 1)) % f.length).focus();
 });
 
-const LINKS = 'a[href^="#"], [data-peek], a[data-get]';
-const getTpl = document.getElementById("peek-get");
+const LINKS = 'a[href^="#"], [data-peek]';
 
 document.addEventListener("click", (e) => {
   const a = e.target.closest?.(LINKS);
@@ -151,12 +149,6 @@ document.addEventListener("click", (e) => {
   if (a.dataset.peek) {
     e.preventDefault();
     openPeek(a.dataset.peek, from);
-  } else if (a.hasAttribute("data-get") && getTpl) {
-    e.preventDefault();
-    openPeek("get", from);
-    download(content.querySelector("[data-dmg]").href, [
-      ...content.querySelectorAll(".steps video"),
-    ]);
   } else if (href.startsWith("#") && href.length > 1) {
     const sec = document.getElementById(href.slice(1));
     if (!sec) return;

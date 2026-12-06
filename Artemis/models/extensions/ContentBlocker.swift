@@ -90,6 +90,9 @@ final class ContentBlocker {
     /// installs without converting the lists again
     private static let compiledIdentifiersKey = "contentBlockingCompiledIDs"
     private static let compiledStatsKey = "contentBlockingCompiledStats"
+    private static let compileLogKey = "contentBlockingCompiles"
+    /// what last switched the subscribed set: a switch, a site or an incognito choice
+    @ObservationIgnored private var resubscribedBy = "switch"
     /// fingerprint of the converter and `siteFixes` the compiled list was built with; a mismatch
     /// forces a rebuild
     private static let compiledFixesKey = "contentBlockingCompiledFixes"
@@ -112,7 +115,7 @@ final class ContentBlocker {
         didSet {
             guard oldValue != isEnabled else { return }
             UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
-            resubscribe()
+            resubscribe("switch")
         }
     }
 
@@ -227,7 +230,7 @@ final class ContentBlocker {
             if siteChoices[site]?.isEmpty == true { siteChoices[site] = nil }
             saveSiteChoices()
         }
-        if enabledLists != before { resubscribe() }
+        if enabledLists != before { resubscribe(ephemeral ? "incognito" : "site") }
     }
 
     func forgetSite(_ site: String) {
@@ -235,14 +238,14 @@ final class ContentBlocker {
         siteChoices[site] = nil
         ephemeralChoices[site] = nil
         saveSiteChoices()
-        if enabledLists != before { resubscribe() }
+        if enabledLists != before { resubscribe("site") }
     }
 
     /// the last incognito window closed: its choices go with it
     func forgetEphemeral() {
         let before = enabledLists
         ephemeralChoices = [:]
-        if enabledLists != before { resubscribe() }
+        if enabledLists != before { resubscribe("incognito") }
     }
 
     private func saveSiteChoices() {
@@ -266,12 +269,13 @@ final class ContentBlocker {
     func setList(_ list: Blocklist, enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: list.enabledKey)
         if enabled { switchedOn.insert(list.id) } else { switchedOn.remove(list.id) }
-        resubscribe()
+        resubscribe("switch")
     }
 
     /// a switch changed: the compiled set no longer matches, so neither launch nor an
     /// unchanged download may reuse it
-    private func resubscribe() {
+    private func resubscribe(_ cause: String) {
+        resubscribedBy = cause
         UserDefaults.standard.removeObject(forKey: Self.compiledIdentifiersKey)
         if !isActive { uninstall() }
         Task { await updateLists(force: false) }
@@ -468,13 +472,14 @@ final class ContentBlocker {
         }
         guard sources.values.contains(where: { !$0.lists.isEmpty }) else {
             lastError = lastError ?? "no lists available offline"
-            await install([.ads: Sources(lists: [Self.starterList], pages: sources[.ads]?.pages)], reloadTabs: reloadTabs)
+            await install(
+                [.ads: Sources(lists: [Self.starterList], pages: sources[.ads]?.pages)], reloadTabs: reloadTabs, cause: "offline")
             return
         }
         lastUpdated = enabledLists.compactMap(checked).max()
         let resubscribed = UserDefaults.standard.object(forKey: Self.compiledIdentifiersKey) == nil
         guard changed || installed.isEmpty || resubscribed else { return }
-        await install(sources, reloadTabs: reloadTabs)
+        await install(sources, reloadTabs: reloadTabs, cause: resubscribed ? resubscribedBy : changed ? "update" : "nothing installed")
     }
 
     /// one kind's filter lists, and the host list whose pages it blocks whole
@@ -523,22 +528,27 @@ final class ContentBlocker {
 
     /// convert, compile and install each kind on its own, converting off the main actor. a kind's
     /// `pages` host list is blocked whole, in a rule list of its own
-    private func install(_ sources: [BlockingKind: Sources], reloadTabs: Bool) async {
+    private func install(_ sources: [BlockingKind: Sources], reloadTabs: Bool, cause: String) async {
         let fixes = Self.siteFixes
         let qos: QualityOfService = reloadTabs ? .userInitiated : .utility
         let priority: TaskPriority = reloadTabs ? .userInitiated : .utility
         var compiled: [WKContentRuleList] = []
         var converted = FilterConverter.Result()
+        let stored = Set((try? await WKContentRuleListStore.default()?.availableIdentifiers()) ?? [])
         for kind in BlockingKind.allCases {
             guard let part = sources[kind] else { continue }
+            let before = compiled.count
             let built = await Task.detached(priority: priority) {
                 Self.builtByHelper(part.lists, pages: part.pages, kind: kind, qos: qos)
             }.value
             let result: FilterConverter.Result
+            let helped: Bool
             if let built, let lists = await Self.storedLists(built.identifiers) {
                 result = built.counts
                 compiled += lists
+                helped = true
             } else {
+                helped = false
                 let (fresh, pageRule) = await Task.detached(priority: priority) {
                     (FilterConverter.convert(part.lists, extraExceptions: fixes), part.pages.flatMap(FilterConverter.pageBlock))
                 }.value
@@ -546,6 +556,9 @@ final class ContentBlocker {
                 for json in [result.json, pageRule].compactMap(\.self) {
                     if let list = await compile(json, kind) { compiled.append(list) }
                 }
+            }
+            if compiled[before...].contains(where: { !stored.contains($0.identifier) }) {
+                Self.noteCompile(kind, cause: cause, inHelper: helped)
             }
             converted.ruleCount += result.ruleCount
             converted.droppedCount += result.droppedCount
@@ -557,7 +570,7 @@ final class ContentBlocker {
         }
         guard !compiled.isEmpty else {
             if installed.isEmpty, sources[.ads]?.lists != [Self.starterList] {
-                await install([.ads: Sources(lists: [Self.starterList])], reloadTabs: reloadTabs)
+                await install([.ads: Sources(lists: [Self.starterList])], reloadTabs: reloadTabs, cause: "offline")
             }
             return
         }
@@ -574,7 +587,7 @@ final class ContentBlocker {
         UserDefaults.standard.set(Self.fixesFingerprint, forKey: Self.compiledFixesKey)
         UserDefaults.standard.set(
             [converted.ruleCount, converted.droppedCount, converted.overCeilingCount], forKey: Self.compiledStatsKey)
-        await pruneStaleCompiledLists(keeping: Set(compiled.map(\.identifier)))
+        await pruneStaleCompiledLists(keeping: Set(compiled.map(\.identifier)), of: Set(sources.keys))
         debugLog("blocklists installed: \(converted.ruleCount) rules in \(compiled.count) lists")
     }
 
@@ -597,6 +610,11 @@ final class ContentBlocker {
     /// while it is still current
     private func rebuild() async {
         guard !enabledLists.isEmpty else { return await removeLists(reloadTabs: false) }
+        let defaults = UserDefaults.standard
+        let cause =
+            defaults.array(forKey: Self.compiledIdentifiersKey) == nil ? "launch, no record"
+            : defaults.string(forKey: Self.compiledFixesKey) != Self.fixesFingerprint ? "launch, new rules version"
+            : "launch, list missing from store"
         if await installPreviouslyCompiled() { return }
         await installStarter()
 
@@ -607,7 +625,7 @@ final class ContentBlocker {
             }
         }
         guard sources.values.contains(where: { !$0.lists.isEmpty }) else { return }
-        await install(sources, reloadTabs: true)
+        await install(sources, reloadTabs: true, cause: cause)
     }
 
     /// the built-in list, converted in-process: small enough for held pages to wait on
@@ -679,7 +697,7 @@ final class ContentBlocker {
         overCeilingCount = 0
         UserDefaults.standard.removeObject(forKey: Self.compiledIdentifiersKey)
         UserDefaults.standard.removeObject(forKey: Self.compiledStatsKey)
-        await pruneStaleCompiledLists(keeping: [])
+        await pruneStaleCompiledLists(keeping: [], of: Set(BlockingKind.allCases))
     }
 
     private func replaceInstalled(with lists: [WKContentRuleList]) {
@@ -690,13 +708,55 @@ final class ContentBlocker {
         installed = lists
     }
 
-    /// every compile stores a new blob under its content hash, so the superseded ones are removed
-    private func pruneStaleCompiledLists(keeping identifiers: Set<String>) async {
+    /// every compile stores a new blob under its content hash, so the superseded ones of `kinds` are
+    /// removed; a kind left out keeps its newest, so a site switching it back on compiles nothing
+    private func pruneStaleCompiledLists(keeping identifiers: Set<String>, of kinds: Set<BlockingKind>) async {
         guard let store = WKContentRuleListStore.default() else { return }
         let existing = (try? await store.availableIdentifiers()) ?? []
         for identifier in existing
-        where identifier.hasPrefix("artemis-block") && !identifiers.contains(identifier) {
+        where kinds.contains(where: { identifier.hasPrefix(Self.prefix($0)) }) && !identifiers.contains(identifier) {
             try? await store.removeContentRuleList(forIdentifier: identifier)
+        }
+        Self.sweepUnfinishedCompiles()
+    }
+
+    /// the default store's folder; WebKit names a list's file "ContentRuleList-<identifier>"
+    static var storeDirectory: URL? {
+        Bundle.main.bundleIdentifier.flatMap { id in
+            FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("WebKit/\(id)/ContentRuleLists", isDirectory: true)
+        }
+    }
+
+    /// removes the mkstemp "ContentRuleListXXXXXX" files an interrupted compile leaves behind. an hour
+    /// old at least, so the conversion helper's compile in flight is never touched
+    private static func sweepUnfinishedCompiles() {
+        guard let folder = storeDirectory,
+            let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+        else { return }
+        for name in names where name.wholeMatch(of: /ContentRuleList[A-Za-z0-9]{6}/) != nil {
+            let file = folder.appendingPathComponent(name)
+            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let modified, Date().timeIntervalSince(modified) > 3600 { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+
+    /// each fresh compile as "time|kind|helper or app|cause"; the last week, never a host or a URL
+    private static func noteCompile(_ kind: BlockingKind, cause: String, inHelper: Bool) {
+        let now = Date().timeIntervalSince1970
+        let log = (UserDefaults.standard.stringArray(forKey: compileLogKey) ?? [])
+            .filter { ($0.split(separator: "|").first.flatMap { Double($0) } ?? 0) > now - 7 * 86_400 }
+        let entry = "\(Int(now))|\(kind.rawValue)|\(inHelper ? "helper" : "app")|\(cause)"
+        UserDefaults.standard.set(Array((log + [entry]).suffix(200)), forKey: compileLogKey)
+    }
+
+    /// the day's compiles counted by "kind, where, cause", for a report's diagnostics
+    static var compilesToday: [String: Int] {
+        let since = Date().timeIntervalSince1970 - 86_400
+        return (UserDefaults.standard.stringArray(forKey: compileLogKey) ?? []).reduce(into: [:]) { counts, entry in
+            let parts = entry.split(separator: "|", maxSplits: 3).map(String.init)
+            guard parts.count == 4, (Double(parts[0]) ?? 0) > since else { return }
+            counts[parts[1...].joined(separator: ", "), default: 0] += 1
         }
     }
 

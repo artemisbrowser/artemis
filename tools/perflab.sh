@@ -11,6 +11,7 @@
 # --run seeds the lists and returns once their rules are compiled; a self-test launch gets neither
 # PERF_ID=PerfB keeps a second arm beside the first (own bundle id and container)
 # PERF_CONFIG=Debug builds Debug instead, for iterating on a lab test
+# PERF_CONDITIONS="ARTEMIS_MACS_ONLY" adds compilation conditions
 # PERF_COVERAGE=1 adds coverage counters and ARTEMIS_COVERAGE (tools/test-impact-map.sh)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -63,7 +64,11 @@ fi
 if [[ "${1-}" != "--run" ]]; then
   if [[ "${1-}" != "--copy" ]]; then
     coverage=()
+    # always relinked, as in deploy.sh, so the dSYM isn't regenerated from a stripped binary
+    rm -f ".build/Build/Products/$CONFIG/Artemis.app/Contents/MacOS/Artemis"
     [[ -n "${PERF_COVERAGE-}" ]] && coverage=(CLANG_COVERAGE_MAPPING=YES CLANG_ENABLE_CODE_COVERAGE=YES 'OTHER_SWIFT_FLAGS=$(inherited) -DARTEMIS_COVERAGE')
+    # a Debug lab without DWARF compiles SelfTest.swift in ~13 GB instead of 20-25 GB
+    [[ $CONFIG == Debug ]] && coverage+=(GCC_GENERATE_DEBUGGING_SYMBOLS=NO)
     xcodebuild -scheme Artemis -configuration "$CONFIG" -derivedDataPath .build build \
       ${coverage[@]+"${coverage[@]}"} \
       | grep -E "error:|BUILD" | tee /dev/stderr | grep -q "BUILD SUCCEEDED"
@@ -71,6 +76,9 @@ if [[ "${1-}" != "--run" ]]; then
   rm -rf "$APP" && mkdir -p ".build/$ID"
   cp -R ".build/Build/Products/$CONFIG/Artemis.app" "$APP"
   mv "$APP/Contents/MacOS/Artemis" "$APP/Contents/MacOS/Artemis $ID"
+  # Release is stripped: `sample` names the lab's frames from a dSYM beside its bundle
+  rm -rf ".build/$ID/Artemis.app.dSYM"
+  [[ ! -d ".build/Build/Products/$CONFIG/Artemis.app.dSYM" ]] || cp -R ".build/Build/Products/$CONFIG/Artemis.app.dSYM" ".build/$ID/"
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BID" \
     -c "Set :CFBundleExecutable Artemis $ID" -c "Set :CFBundleName Artemis $ID" \
     -c "Delete :CFBundleURLTypes" -c "Delete :CFBundleDocumentTypes" "$APP/Contents/Info.plist" || true
@@ -87,7 +95,8 @@ if [[ "${1-}" != "--run" ]]; then
     -c "Add :com.apple.security.temporary-exception.files.absolute-path.read-write array" \
     -c "Add :com.apple.security.temporary-exception.files.absolute-path.read-write:0 string $OUT/" \
     "$PERF_ENTITLEMENTS"
-  codesign --force --deep --sign "$IDENTITY" \
+  tools/addons/pack.sh "$APP" ".build/Build/Products/$CONFIG" ".build/$ID/addons" "$IDENTITY" --embed
+  codesign --force --deep --options runtime --sign "$IDENTITY" \
     --entitlements "$PERF_ENTITLEMENTS" --generate-entitlement-der "$APP"
 fi
 
