@@ -17,6 +17,10 @@ enum TooltipStyle {
 /// anywhere else (a popover, a sheet) it moves to a panel above every window
 @Observable
 final class TooltipState {
+    #if ARTEMIS_LAB
+        /// keyboard monitors the bubbles' keycaps hold
+        static var keycapMonitors = 0
+    #endif
     struct Active: Equatable, Identifiable {
         let id: UUID
         var text: String
@@ -124,6 +128,9 @@ final class TooltipState {
         guard active?.id == id else { return }
         clear?.cancel()
         clear = nil
+        cooldown?.cancel()
+        cooldown = nil
+        warm = false
         active = nil
     }
 
@@ -182,6 +189,12 @@ private struct TooltipModifier: ViewModifier {
         labelled(decorated(content))
     }
 
+    private func leave(_ state: TooltipState) {
+        hovering = false
+        showTask?.cancel()
+        state.hide(id: id)
+    }
+
     private func labelled(_ view: some View) -> some View {
         view
             .accessibilityLabel(text)
@@ -192,15 +205,20 @@ private struct TooltipModifier: ViewModifier {
     private func decorated(_ content: Content) -> some View {
         if let state {
             content
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { place.frame = $0 }
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
+                    place.frame = frame
+                    if hovering, !place.pointerInside { leave(state) }
+                }
                 .onContinuousHover(coordinateSpace: .global) { phase in
                     switch phase {
                     case .active(let loc):
+                        let mouse = NSEvent.mouseLocation
+                        place.shift = CGPoint(x: mouse.x - loc.x, y: mouse.y + loc.y)
                         place.cursor = loc
                         // a shown bubble rides the pointer rather than staying
                         // where it was first summoned
                         if state.active?.id == id { state.active?.cursor = loc }
-                        guard !hovering else { return }
+                        guard !hovering, place.pointerInside else { return }
                         hovering = true
                         place.window = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
                         showTask?.cancel()
@@ -211,16 +229,15 @@ private struct TooltipModifier: ViewModifier {
                             showTask = Task {
                                 try? await Task.sleep(for: .milliseconds(Self.delayMS))
                                 guard !Task.isCancelled else { return }
-                                state.show(bubble)
+                                if place.pointerInside { state.show(bubble) } else { hovering = false }
                             }
                         }
                     case .ended:
-                        hovering = false
-                        showTask?.cancel()
-                        state.hide(id: id)
+                        leave(state)
                     }
                 }
                 .onDisappear {
+                    place.frame = .null
                     showTask?.cancel()
                     state.hideNow(id: id)
                 }
@@ -248,6 +265,13 @@ private final class AnchorBox {
     /// the window under the pointer as the hover began, which is the control's
     var window = 0
     var text = ""
+    /// screen minus global on x, screen plus global on y, as of the last hover event
+    var shift: CGPoint = .zero
+    /// the pointer is on the control as it stands now; never once it has gone (frame .null)
+    var pointerInside: Bool {
+        let mouse = NSEvent.mouseLocation
+        return frame.contains(CGPoint(x: mouse.x - shift.x, y: shift.y - mouse.y))
+    }
 }
 
 /// the bubble itself, at its natural size plus room for its shadow in the panel;
@@ -274,7 +298,7 @@ private struct TooltipBubble: View {
             .onGeometryChange(for: CGSize.self, of: { $0.size }) { size = $0 }
             .padding(inline ? 0 : Self.shadowPad)
             .allowsHitTesting(false)
-            .onAppear { press.start(keys: active.keys) }
+            .onAppear { press.update(active.keys) }
             .onChange(of: active.keys) { _, keys in press.update(keys) }
             .onDisappear { press.stop() }
     }
@@ -283,7 +307,7 @@ private struct TooltipBubble: View {
         let shape = shape(flipped: flipped)
         return HStack(spacing: 7) {
             Text(active.text)
-                .font(.system(size: 13, weight: .medium))
+                .font(.body.weight(.medium))
                 .foregroundStyle(light ? SpaceAppearance.darkInk : .white)
                 .lineLimit(1)
                 .fixedSize()
@@ -328,8 +352,8 @@ private struct TooltipBubble: View {
         let bottomLip: CGFloat = down ? 1 : 2.5
         // brackets render large in SF — shrink them a touch and nudge left 0.5pt
         let bracket = key == "[" || key == "]"
-        let face = RoundedRectangle(cornerRadius: 4, style: .continuous)
-        let outer = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        let face = RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous)
+        let outer = RoundedRectangle(cornerRadius: Radius.glyph + 1, style: .continuous)
         return Text(key)
             .font(.system(size: bracket ? 10.5 : 12, weight: .semibold))
             .foregroundStyle(capEdge)
@@ -579,9 +603,14 @@ private final class KeycapPressTracker {
     /// the keycaps currently shown as pressed
     private(set) var pressed: Set<String> = []
 
-    private var keys: [String] = []
-    private var monitor: Any?
-    private var releases: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var keys: [String] = []
+    @ObservationIgnored private var monitor: Any?
+    @ObservationIgnored private var releases: [String: Task<Void, Never>] = [:]
+
+    deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        releases.values.forEach { $0.cancel() }
+    }
 
     /// glyph → modifier flag, for the caps that track held state continuously
     private static let mods: [(String, NSEvent.ModifierFlags)] = [
@@ -589,8 +618,11 @@ private final class KeycapPressTracker {
     ]
     private static let modGlyphs = Set(mods.map(\.0))
 
-    func start(keys: [String]) {
+    /// the shown tooltip changed — adopt its keys, drop stale presses, reseed mods.
+    /// the keyboard is watched only while there are keys
+    func update(_ keys: [String]) {
         self.keys = keys
+        guard !keys.isEmpty else { return stop() }
         if monitor == nil {
             monitor = NSEvent.addLocalMonitorForEvents(
                 matching: [.flagsChanged, .keyDown, .keyUp]
@@ -598,19 +630,21 @@ private final class KeycapPressTracker {
                 self?.handle(event)
                 return event
             }
+            #if ARTEMIS_LAB
+                TooltipState.keycapMonitors += 1
+            #endif
         }
-        syncModifiers(NSEvent.modifierFlags)
-    }
-
-    /// the shown tooltip changed — adopt its keys, drop stale presses, reseed mods
-    func update(_ keys: [String]) {
-        self.keys = keys
         pressed = pressed.intersection(Set(keys))
         syncModifiers(NSEvent.modifierFlags)
     }
 
     func stop() {
-        if let monitor { NSEvent.removeMonitor(monitor) }
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            #if ARTEMIS_LAB
+                TooltipState.keycapMonitors -= 1
+            #endif
+        }
         monitor = nil
         releases.values.forEach { $0.cancel() }
         releases.removeAll()

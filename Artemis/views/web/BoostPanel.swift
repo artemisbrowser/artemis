@@ -87,10 +87,10 @@ struct BoostPanel: View {
     }
 
     private var paneSwitch: some View {
-        GlassSwitch(
-            label: "Section", options: BoostPane.allCases.map { ($0, $0.rawValue) },
-            selection: Binding { tabManager.boostPane } set: { tabManager.boostPane = $0 }
-        )
+        GlassSegments(
+            title: "Section", selection: Binding { tabManager.boostPane } set: { tabManager.boostPane = $0 },
+            options: BoostPane.allCases.map { ($0, $0.rawValue) })
+        .modifier(ChromeGlassScheme())
         .frame(maxWidth: .infinity)
     }
 
@@ -205,7 +205,7 @@ extension BoostStore {
     }
 }
 
-/// Zap: pick elements to hide, and put back what was hidden
+/// Zap: pick elements to hide, and put back what was hidden. hovering a row shows that element on the page
 private struct BoostZapPane: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(\.chromeInk) private var ink
@@ -235,30 +235,84 @@ private struct BoostZapPane: View {
             .buttonStyle(.glass)
             .modifier(ChromeGlassScheme())
             .disabled(BoostStore.site(of: tabManager.selectedTab?.url) == nil)
+            .frame(maxWidth: .infinity)
         }
         let zaps = boost.zaps ?? []
-        if zaps.isEmpty {
+        let once = tabManager.selectedTab?.onceZaps ?? []
+        if zaps.isEmpty, once.isEmpty {
             Text("Nothing is hidden here.")
                 .font(.system(size: 12))
                 .foregroundStyle(ink.opacity(0.6))
         }
         ForEach(zaps, id: \.self) { zap in
-            HStack(spacing: 6) {
-                Text(zap)
-                    .font(.system(size: 11, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-                HoverIconButton("xmark", size: 10, boxSize: 20) {
-                    change(true) { boost in
-                        boost.zaps?.removeAll { $0 == zap }
-                        if boost.zaps?.isEmpty == true { boost.zaps = nil }
-                    }
+            ZapRow(name: boost.zapTitle(zap), selector: zap) {
+                change(true) { boost in
+                    boost.zaps?.removeAll { $0 == zap }
+                    boost.zapNames?[zap] = nil
+                    if boost.zaps?.isEmpty == true { (boost.zaps, boost.zapNames) = (nil, nil) }
                 }
-                .tooltip("Show it again")
-                .accessibilityLabel("Show \(zap) again")
             }
         }
+        if !once.isEmpty, let tab = tabManager.selectedTab {
+            Text("Until Reload")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(ink.opacity(0.6))
+                .padding(.top, 4)
+            ForEach(once, id: \.selector) { pick in
+                ZapRow(name: pick.name, selector: pick.selector) {
+                    BoostZap.unhide(pick.selector, in: tab)
+                    tab.onceZaps.removeAll { $0 == pick }
+                }
+            }
+        }
+    }
+}
+
+private struct ZapRow: View {
+    @Environment(TabManager.self) private var tabManager
+    @Environment(\.chromeInk) private var ink
+    let name: String
+    let selector: String
+    let show: () -> Void
+    /// the tab the peek went to, so ending it reaches the same page
+    @State private var peeking: BrowserTab?
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(name)
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 0)
+            HoverIconButton("xmark", size: 10, boxSize: 20) {
+                end()
+                show()
+            }
+            .tooltip("Show it again")
+            .accessibilityLabel("Show \(name) again")
+        }
+        .padding(.horizontal, 6)
+        .background(ink.opacity(isHovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: Radius.row))
+        .padding(.horizontal, -6)
+        .contentShape(Rectangle())
+        .tooltip(selector)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(name)
+        .onHover { inside in
+            isHovered = inside
+            end()
+            guard inside, let tab = tabManager.selectedTab else { return }
+            BoostZap.peek(selector, on: true, in: tab)
+            peeking = tab
+        }
+        .onDisappear(perform: end)
+    }
+
+    private func end() {
+        guard let tab = peeking else { return }
+        BoostZap.peek(selector, on: false, in: tab)
+        peeking = nil
     }
 }
 
@@ -289,8 +343,8 @@ private struct BoostCodePane: View {
                 }
             } else {
                 if !everySite {
-                    GlassSwitch(label: "Language", options: [(false, "CSS"), (true, "Script")], selection: $isScript)
-                        .frame(maxWidth: .infinity)
+                    GlassSegments(title: "Language", selection: $isScript, options: [(false, "CSS"), (true, "Script")])
+                        .modifier(ChromeGlassScheme())
                 }
                 if isScript, !everySite { script } else { sheet }
             }
@@ -348,46 +402,7 @@ private struct BoostCodePane: View {
             }
         }
         .frame(minHeight: 260)
-        .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-    }
-}
-
-/// choices on a flat track, the picked one in a lit glass capsule as the selected tab is in the sidebar
-struct GlassSwitch<Value: Hashable>: View {
-    @Environment(\.chromeInk) private var ink
-    @Namespace private var glass
-    let label: String
-    let options: [(Value, String)]
-    @Binding var selection: Value
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.0) { value, title in
-                let picked = selection == value
-                Button {
-                    withAnimation(Motion.hover) { selection = value }
-                } label: {
-                    Text(title)
-                        .font(.system(size: 12, weight: picked ? .semibold : .medium))
-                        .foregroundStyle(ink.opacity(picked ? 1 : 0.65))
-                        .padding(.horizontal, 16)
-                        .frame(height: 28)
-                        .contentShape(.capsule)
-                        .matchedGeometryEffect(id: value, in: glass)
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(picked ? .isSelected : [])
-            }
-        }
-        .background {
-            Color.clear
-                .chromeGlass(in: .capsule, lit: true)
-                .matchedGeometryEffect(id: selection, in: glass, isSource: false)
-        }
-        .padding(3)
-        .background(ink.opacity(0.07), in: .capsule)
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel(label)
+        .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: Radius.field))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.field))
     }
 }

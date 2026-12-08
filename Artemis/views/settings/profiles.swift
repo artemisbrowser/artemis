@@ -97,25 +97,22 @@ private struct ProfileList: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
-                    Text("Your Profiles").font(.system(size: 13, weight: .bold))
-                    InfoButton("Profiles keep your data separate across spaces: logins, cookies, history, favourites and passwords. Any profile can be used by one or more spaces.")
-                }
-                .padding(.leading, 10)
-                VStack(spacing: 2) {
-                    ForEach(tabManager.profiles) { profile in
-                        ProfileListRow(
-                            profile: profile, spaces: spaces(of: profile),
-                            isSelected: profile.id == selection,
-                            select: { selection = profile.id },
-                            menu: { showMenu(for: profile) })
+                SettingsCard(title: "Your Profiles", info: "Profiles keep your data separate across spaces: logins, cookies, history, favourites and passwords. Any profile can be used by one or more spaces.") {
+                    VStack(spacing: 2) {
+                        ForEach(tabManager.profiles) { profile in
+                            ProfileListRow(
+                                profile: profile, spaces: spaces(of: profile),
+                                isSelected: profile.id == selection,
+                                select: { selection = profile.id },
+                                menu: { showMenu(for: profile) })
+                        }
                     }
+                    // the card pads a row by 10; these rows carry their own selection fill 6 from its edge
+                    .padding(-4)
                 }
-                .padding(6)
-                .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14, style: .continuous))
                 Button(action: add) {
                     Label("New Profile", systemImage: "plus")
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.body.weight(.medium))
                         .padding(.horizontal, 10)
                         .frame(height: 28)
                         .contentShape(.rect)
@@ -188,10 +185,10 @@ private struct ProfileListRow: View {
                     .background(profileTint(spaces).gradient, in: .circle)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(profile.name)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(.body.weight(.medium))
                         .lineLimit(1)
                     Text(spaces.isEmpty ? "Not used" : spaces.count == 1 ? "1 space" : "\(spaces.count) spaces")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
@@ -200,15 +197,15 @@ private struct ProfileListRow: View {
             .padding(.horizontal, 8)
             .frame(height: 44)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .fill(isSelected ? Color.accentColor.opacity(0.22) : .primary.opacity(isHovering ? 0.05 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         }
         .buttonStyle(.plain)
         .overlay(alignment: .trailing) {
             Button(action: menu) {
                 Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .bold))
+                    .font(.callout.weight(.bold))
                     .foregroundStyle(.secondary)
                     .frame(width: 26, height: 26)
                     .background(.primary.opacity(0.08), in: .circle)
@@ -267,9 +264,13 @@ private struct ProfileDetail: View {
             }
 
             SettingsCard(title: "Search") {
+                // an engine whose bang is gone stays listed, so the row never reads blank
+                let engines = SearchEngine.allCases + Bangs.custom.map { SearchEngine.bang($0.trigger) }
                 SettingsPopUp(
-                    title: "Search engine", selection: bind(\.searchEngine, "Search Engine"),
-                    options: SearchEngine.allCases.map { (value: $0, label: $0.label) }
+                    title: "Search engine", info: "Add your own, like a self-hosted SearXNG, in Search.",
+                    selection: bind(\.searchEngine, "Search Engine"),
+                    options: (engines.contains(profile.searchEngine) ? engines : engines + [profile.searchEngine])
+                        .map { (value: $0, label: $0.label) }
                 )
                 .settingsAnchor(.searchEngine)
                 // the ⓘ stays outside the disabled toggle: it's what says why it's off
@@ -329,10 +330,10 @@ private struct ProfileDetail: View {
                 SpaceGlyph(icon: profile.icon, size: 28)
                     .foregroundStyle(.white)
                     .frame(width: 64, height: 64)
-                    .background(profileTint(spaces).gradient, in: .rect(cornerRadius: 18, style: .continuous))
+                    .background(profileTint(spaces).gradient, in: .rect(cornerRadius: Radius.card, style: .continuous))
                     .overlay(alignment: .bottomTrailing) {
                         Image(systemName: "pencil")
-                            .font(.system(size: 10, weight: .bold))
+                            .font(.caption.weight(.bold))
                             .frame(width: 22, height: 22)
                             .background(.regularMaterial, in: .circle)
                             .offset(x: 5, y: 5)
@@ -363,11 +364,11 @@ private struct ProfileDetail: View {
                             .onChange(of: nameFocused) { _, focused in if !focused { commitName() } }
                     } else {
                         Text(profile.name)
-                            .font(.system(size: 22, weight: .bold))
+                            .font(.title.weight(.bold))
                             .lineLimit(1)
                         Button { beginRename() } label: {
                             Image(systemName: "pencil")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.callout.weight(.semibold))
                                 .foregroundStyle(.secondary)
                                 .frame(width: 24, height: 24)
                                 .contentShape(.rect)
@@ -383,7 +384,7 @@ private struct ProfileDetail: View {
                         Text("Not used by a space yet").foregroundStyle(.secondary)
                         InfoButton("Choose it from the profile button at the bottom right of the sidebar, or in a space's settings.")
                     }
-                    .font(.system(size: 12))
+                    .font(.callout)
                 } else {
                     FlowLayout(spacing: 6) {
                         ForEach(spaces) { space in SpaceChip(space: space) }
@@ -504,7 +505,7 @@ private struct SpaceChip: View {
             Text(space.name)
                 .lineLimit(1)
         }
-        .font(.system(size: 12))
+        .font(.callout)
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
         .background(Capsule().fill(.primary.opacity(0.07)))
@@ -559,19 +560,19 @@ private struct DataRow: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(width: 26, height: 26)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint.gradient))
+                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(tint.gradient))
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
                     if let detail {
-                        Text(detail).font(.system(size: 11)).foregroundStyle(.secondary)
+                        Text(detail).font(.subheadline).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
             .contentShape(Rectangle())
@@ -641,13 +642,13 @@ struct ClearBrowsingDataSettings: View {
                 toggle("Site permissions", .permissions).settingsAnchor(.clearPermissions)
                 if targets.contains(.siteData) {
                     Label("Signs \(profile.name) out of sites.", systemImage: "exclamationmark.triangle")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.orange)
+                        .font(.subheadline)
+                        .foregroundStyle(.warning)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let siteCount {
                     Text(siteCount == 1 ? "1 site storing data" : "\(siteCount) sites storing data")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -665,7 +666,7 @@ struct ClearBrowsingDataSettings: View {
             HStack {
                 if let clearedAt {
                     Text("Cleared \(clearedAt.formatted(date: .omitted, time: .shortened)).")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()

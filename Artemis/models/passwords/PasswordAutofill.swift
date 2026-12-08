@@ -43,6 +43,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             tab.webView === webView, let body = message.body as? [String: Any],
             let type = body["type"] as? String
         else { return }
+        if type == "focus" || type == "pick", tab.nativeInputUntil > Date() { return }
         let frame = message.frameInfo
         let origin = SitePermissionStore.originString(frame.securityOrigin)
         switch type {
@@ -190,11 +191,12 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     }
 
     /// refused unless `login` is one this target's origin is offered. An agent's fill takes a device-owner
-    /// check of its own, whatever window is open, and nothing is read or filled unless `stillWanted` after it
+    /// check of its own, whatever window is open, and nothing is read or filled unless `stillWanted` after it;
+    /// with `home`, only forms posting to that site are filled
     @discardableResult
     func fill(
-        _ login: SavedLogin, into target: LoginTarget, in tab: BrowserTab, forAgent: Bool = false,
-        stillWanted: () -> Bool = { true }
+        _ login: SavedLogin, into target: LoginTarget, in tab: BrowserTab, forAgent: Bool = false, home: String? = nil,
+        stillWanted: () async -> Bool = { true }
     ) async -> Bool {
         let store = PasswordStore.shared
         guard tab.offersCredentials(to: target.origin),
@@ -202,9 +204,9 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             await forAgent
                 ? OwnerUnlock.check("let the agent fill your password for \(login.username) on \(login.host)")
                 : OwnerUnlock.authenticate(.passwords, "fill your password for \(login.host)"),
-            stillWanted(),
+            await stillWanted(),
             let password = store.password(for: login),
-            await fill(username: login.username, password: password, into: target, in: tab)
+            await fill(username: login.username, password: password, into: target, in: tab, home: home)
         else { return false }
         if !tab.isPrivate { store.markUsed(login) }
         return true
@@ -215,17 +217,19 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     /// so framework-bound fields see them.
     @discardableResult
     func fill(
-        username: String, password: String, generated: Bool = false, into target: LoginTarget, in tab: BrowserTab
+        username: String, password: String, generated: Bool = false, into target: LoginTarget, in tab: BrowserTab,
+        home: String? = nil
     ) async -> Bool {
         guard tab.offersCredentials(to: target.origin) else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(target.origin, in: tab) {
+        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
             return false
         }
+        if tab.agentName != nil { tab.holdsAgentFill = true }
         let result = try? await tab.webView.callAsyncJavaScript(
-            "return globalThis.__artemisPasswords?.fill(origin, username, password, generated, minimum) ?? false",
+            "return globalThis.__artemisPasswords?.fill(origin, username, password, generated, minimum, home) ?? false",
             arguments: [
                 "origin": target.origin, "username": username, "password": password, "generated": generated,
-                "minimum": PasswordPage.minimumShown,
+                "minimum": PasswordPage.minimumShown, "home": home ?? NSNull(),
             ],
             in: target.frame, contentWorld: PasswordPage.world)
         return result as? Bool == true
@@ -234,8 +238,8 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     /// the current code of a login this target's website is offered, into the focused code field
     @discardableResult
     func fillCode(
-        _ login: SavedLogin, into target: LoginTarget, in tab: BrowserTab, forAgent: Bool = false,
-        stillWanted: () -> Bool = { true }
+        _ login: SavedLogin, into target: LoginTarget, in tab: BrowserTab, forAgent: Bool = false, home: String? = nil,
+        stillWanted: () async -> Bool = { true }
     ) async -> Bool {
         let store = PasswordStore.shared
         guard tab.offersCredentials(to: target.origin),
@@ -244,15 +248,16 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
                 ? OwnerUnlock.check(
                     "let the agent fill your \(login.host) verification code for \(login.username) on \(URL(string: target.origin)?.host() ?? target.origin)")
                 : OwnerUnlock.authenticate(.passwords, "fill your verification code for \(login.host)"),
-            stillWanted(),
+            await stillWanted(),
             let code = store.oneTimeCode(for: login)?.code()
         else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(target.origin, in: tab) {
+        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
             return false
         }
+        if tab.agentName != nil { tab.holdsAgentFill = true }
         let result = try? await tab.webView.callAsyncJavaScript(
-            "return globalThis.__artemisPasswords?.fillCode(origin, code, minimum) ?? false",
-            arguments: ["origin": target.origin, "code": code, "minimum": PasswordPage.minimumShown],
+            "return globalThis.__artemisPasswords?.fillCode(origin, code, minimum, home) ?? false",
+            arguments: ["origin": target.origin, "code": code, "minimum": PasswordPage.minimumShown, "home": home ?? NSNull()],
             in: target.frame, contentWorld: PasswordPage.world)
         return result as? Bool == true
     }
@@ -268,17 +273,22 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
         return kind as? String == "username"
     }
 
-    /// whether an iframe on `origin` shows in the top document; true when none can be found there
-    func frameIsShown(_ origin: String, in tab: BrowserTab) async -> Bool {
-        let script = """
-            const boxes = [...document.querySelectorAll("iframe")].filter(f => {
-              try { return new URL(f.src || location.href, location.href).origin === origin; } catch (e) { return false; }
-            }).map(f => f.getBoundingClientRect());
-            return !boxes.length || boxes.some(b => Math.min(b.right, innerWidth) - Math.max(b.left, 0) >= minimum
-              && Math.min(b.bottom, innerHeight) - Math.max(b.top, 0) >= minimum);
-            """
-        let shown = try? await tab.webView.callAsyncJavaScript(
-            script, arguments: ["origin": origin, "minimum": PasswordPage.minimumShown], in: nil, contentWorld: PasswordPage.world)
+    /// whether `frame` shows through every iframe between it and the top, each measured in its parent.
+    /// every frame expects the nonce before `frame` posts it to its parent, which hears only the first
+    /// post, so a page that sees it can't vouch for another frame
+    func frameIsShown(_ frame: WKFrameInfo, in tab: BrowserTab) async -> Bool {
+        guard let frames = await PageTranslation.allFrames(in: tab.webView) else { return false }
+        let nonce = UUID().uuidString, webView = tab.webView
+        for each in frames {
+            _ = try? await webView.callAsyncJavaScript(
+                "globalThis.__artemisPasswords?.expect(nonce, minimum)",
+                arguments: ["nonce": nonce, "minimum": PasswordPage.minimumShown], in: each, contentWorld: PasswordPage.world)
+        }
+        _ = try? await webView.callAsyncJavaScript(
+            "globalThis.__artemisPasswords?.announce(nonce)", arguments: ["nonce": nonce], in: frame, contentWorld: PasswordPage.world)
+        let shown = try? await webView.callAsyncJavaScript(
+            "return await globalThis.__artemisPasswords?.frameShown(nonce) ?? false", arguments: ["nonce": nonce],
+            in: nil, contentWorld: PasswordPage.world)
         return shown as? Bool == true
     }
 
@@ -599,7 +609,7 @@ struct LoginSuggestions: View {
         .padding(6)
         .frame(width: 260)
         .background(VisualEffectView(material: .menu, blending: .behindWindow))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }
 
@@ -629,9 +639,9 @@ struct SuggestionRow: View {
                 .font(.system(size: 12, weight: .medium))
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 0) {
-                Text(title).font(.system(size: 13)).lineLimit(1)
+                Text(title).font(.body).lineLimit(1)
                 if let detail {
-                    Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detail).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
             Spacer(minLength: 0)
@@ -640,9 +650,9 @@ struct SuggestionRow: View {
         .padding(.vertical, 5)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .fill(.primary.opacity(isHovering || isHighlighted ? 0.1 : 0)))
-        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .animation(Motion.hover, value: isHovering)
     }
 }

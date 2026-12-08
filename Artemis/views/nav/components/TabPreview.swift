@@ -305,15 +305,15 @@ struct TabPreviewCardView: View {
     private static let width: CGFloat = 300
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text(card.heading)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .lineLimit(1)
                 if let count = card.count {
                     Text(count)
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -383,19 +383,19 @@ private struct TabPreviewLine: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(line.title)
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.body.weight(.medium))
                             .lineLimit(1)
                         Spacer(minLength: 0)
                         if let date = line.date {
                             Text(TabPreviewCard.age(of: date))
-                                .font(.system(size: 11))
+                                .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }
                     }
                     if !line.detail.isEmpty {
                         Text(line.detail)
-                            .font(.system(size: 12))
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
@@ -405,7 +405,7 @@ private struct TabPreviewLine: View {
             .padding(.vertical, 5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(isHovering ? 0.08 : 0)))
+                RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(Color.primary.opacity(isHovering ? 0.08 : 0)))
             .contentShape(.rect)
         }
         .buttonStyle(.plain)

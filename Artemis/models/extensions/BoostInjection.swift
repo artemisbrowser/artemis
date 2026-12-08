@@ -14,6 +14,19 @@ enum BoostInjection {
     /// how the address bar marks a page an enabled Boost covers
     static let indicatorKey = "boostIndicator"
     enum Indicator: String, CaseIterable { case dot, bolt, tint }
+    /// how Dark turns a page dark
+    static let darkKey = "boostDark"
+    enum Dark: String { case filter, recolour }
+    static var dark: Dark { Dark(rawValue: UserDefaults.standard.string(forKey: darkKey) ?? "") ?? .recolour }
+    private static func bundled(_ name: String) -> String {
+        guard let url = Bundle.main.url(forResource: name, withExtension: "js"),
+            let source = try? String(contentsOf: url, encoding: .utf8)
+        else { preconditionFailure("\(name).js missing from the app bundle") }
+        return source
+    }
+    private static let recolourSource = bundled("recolour")
+    /// Dark by filtering's judge: leaves a page that is already dark, and its dark regions, unfiltered
+    private static let judgeSource = bundled("darkjudge")
 
     static let world = WKContentWorld.world(name: "Artemis.Boosts")
     private static let addSheet = NSSelectorFromString("_addUserStyleSheet:")
@@ -39,8 +52,9 @@ enum BoostInjection {
     private static var trusted: [UUID: String] =
         AppStorageLocation.loadDurable([UUID: String].self, from: trustFile) ?? [:]
 
-    /// local builds only until the design is signed off; the self-test plays a channel build
-    static var offered = Updates.buildChannel == nil
+    /// local and nightly builds only; the self-test plays a channel build
+    static var offered = offers(Updates.buildChannel)
+    static func offers(_ channel: String?) -> Bool { channel == nil || channel == "nightly" }
     /// offered and its add-on installed: Boosts' settings show, and Boosts may apply
     static var isAvailable: Bool { offered && Addons.shared.installed.contains(.boosts) }
     /// available and on in Settings
@@ -60,8 +74,25 @@ enum BoostInjection {
         SharedWebContent.everywhere(apply)
     }
 
+    /// a Boost's Dark covers `url`; such a page is asked for its own dark scheme first
+    static func darkens(_ url: URL?, profile: UUID) -> Bool {
+        guard isEnabled, let host = url?.host() else { return false }
+        let page = Boost(host: host)
+        return BoostStore.shared.boosts.filter { $0.isEnabled && BoostStore.isUsable(host: $0.host) && $0.reaches(profile) && $0.covers(page) }
+            .sorted { rank($0).0 > rank($1).0 }
+            .lazy.compactMap { $0.style?.dark }.first == true
+    }
+
     static func refresh() {
         for controller in SharedWebContent.all { apply(to: controller) }
+        // an open page's main frame takes Dark on or off now; its other frames on their next load
+        for tab in BrowserWindows.shared.allManagers.flatMap(\.allTabs) {
+            let on = darkens(tab.url, profile: tab.loginProfile)
+            guard on != tab.boostDark else { continue }
+            tab.boostDark = on
+            let source = dark == .recolour ? (on ? recolourSource : "window.__artemisRecolour?.stop()") : on ? judgeSource : nil
+            if let source { tab.webView.evaluateJavaScript(source, in: nil, in: world) }
+        }
     }
 
     /// a Boost's own CSS and script apply only as this Mac's owner last approved them
@@ -104,29 +135,50 @@ enum BoostInjection {
         SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func rank(_ boost: Boost) -> (Int, String) { (boost.host == Boost.everySite ? 0 : boost.host.count, boost.id.uuidString) }
+
     /// the sheets in cascade order: every site, then site Boosts outermost first, each Boost's quick
-    /// style before its own CSS. a change re-adds only the sheets from the first one that differs
+    /// style before its own CSS. a change re-adds only the sheets from the first one that differs;
+    /// every key names its host, so a Boost moved to another site moves its sheets and script
     private static func apply(to controller: WKUserContentController) {
         guard available, let owner = SharedWebContent.owner(of: controller) else { return }
-        func rank(_ boost: Boost) -> (Int, String) { (boost.host == Boost.everySite ? 0 : boost.host.count, boost.id.uuidString) }
         var sheets: [(key: String, make: () -> AnyObject)] = []
         var scripts: [String: () -> WKUserScript] = [:]
-        for boost in (isEnabled ? BoostStore.shared.boosts : []).sorted(by: { rank($0) < rank($1) })
-        where boost.isEnabled && BoostStore.isUsable(host: boost.host) && boost.reaches(owner.profile) {
+        let active = (isEnabled ? BoostStore.shared.boosts : []).sorted(by: { rank($0) < rank($1) })
+            .filter { $0.isEnabled && BoostStore.isUsable(host: $0.host) && $0.reaches(owner.profile) }
+        let styled = active.filter { $0.style != nil }
+        let recolours = dark == .recolour
+        for boost in active {
             let everySite = boost.host == Boost.everySite
             let include = [everySite ? "*://*/*" : "*://*.\(boost.host)/*"]
             let exclude = everySite ? storePatterns : nil
-            let quick = boost.quickCSS
-            if !quick.isEmpty {
-                sheets.append(("quick\(boost.id)\n\(quick)", { sheet(quick, include, exclude) }))
+            // one style sheet per page: each Boost's style takes in what outer ones set, and leaves inner ones' pages
+            if var style = boost.style {
+                style = styled.filter { $0.covers(boost) && rank($0) < rank(boost) }.reversed().reduce(style) { $0.over($1.style!) }
+                let inner = styled.filter { $0.host != boost.host && boost.covers($0) }.map { "*://*.\($0.host)/*" }
+                let skip = (exclude ?? []) + inner
+                if style.dark == true, recolours {
+                    style.dark = nil
+                    scripts["dark\(boost.host)\(skip)"] = { script(recolourSource, include, skip, start: true, world: world) }
+                } else if style.dark == true {
+                    scripts["judge\(boost.host)\(skip)"] = { script(judgeSource, include, skip, start: true, world: world) }
+                }
+                let css = style.css
+                if !css.isEmpty {
+                    sheets.append(("style\(boost.id)\(boost.host)\(skip)\n\(css)", { sheet(css, include, skip.isEmpty ? nil : skip, mainFrameOnly: true) }))
+                }
+            }
+            let zaps = boost.zapCSS
+            if !zaps.isEmpty {
+                sheets.append(("zaps\(boost.id)\(boost.host)\n\(zaps)", { sheet(zaps, include, exclude) }))
             }
             let trusted = isTrusted(boost)
             if !boost.css.isEmpty, trusted {
-                sheets.append(("css\(boost.id)\n\(boost.css)", { sheet(boost.css, include, exclude) }))
+                sheets.append(("css\(boost.id)\(boost.host)\n\(boost.css)", { sheet(boost.css, include, exclude) }))
             }
             if !boost.js.isEmpty, !everySite, trusted, !owner.isPrivate || boost.inPrivate == true {
                 let page = boost.pageAccess == true
-                scripts["js\(boost.id)\(page)\n\(boost.js)"] = { script(boost.js, include, page: page) }
+                scripts["js\(boost.id)\(boost.host)\(page)\n\(boost.js)"] = { script(boost.js, include, storePatterns, world: page ? .page : world) }
             }
         }
         let held = installed.object(forKey: controller) ?? Held()
@@ -151,19 +203,23 @@ enum BoostInjection {
         var scripts: [String: WKUserScript] = [:]
     }
 
-    /// author level: the page wins a tie, `!important` beats the page
-    private static func sheet(_ css: String, _ include: [String], _ exclude: [String]?) -> AnyObject {
+    /// author level: the page wins a tie, `!important` beats the page. a style keeps to the main frame,
+    /// where Dark's counter-filter on a frame already shows the frame as it is
+    private static func sheet(_ css: String, _ include: [String], _ exclude: [String]?, mainFrameOnly: Bool = false) -> AnyObject {
         unsafeBitCast(NSClassFromString("_WKUserStyleSheet"), to: StyleSheetSPI.Type.self).init(
-            source: css, forWKWebView: nil, forMainFrameOnly: false, includeMatchPatternStrings: include,
+            source: css, forWKWebView: nil, forMainFrameOnly: mainFrameOnly, includeMatchPatternStrings: include,
             excludeMatchPatternStrings: exclude, baseURL: nil, level: 1, contentWorld: world)
     }
 
-    private static func script(_ js: String, _ include: [String], page: Bool) -> WKUserScript {
+    /// a Boost's script runs at document end; Dark's at document start. both run in every frame
+    private static func script(_ js: String, _ include: [String], _ exclude: [String], start: Bool = false, world: WKContentWorld)
+        -> WKUserScript
+    {
         unsafeBitCast(WKUserScript.self, to: UserScriptSPI.Type.self).init(
-            source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: false,
+            source: js, injectionTime: start ? .atDocumentStart : .atDocumentEnd, forMainFrameOnly: false,
             includeMatchPatternStrings: include,
-            excludeMatchPatternStrings: storePatterns, associatedURL: nil,
-            contentWorld: page ? .page : world
+            excludeMatchPatternStrings: exclude, associatedURL: nil,
+            contentWorld: world
         ) as! WKUserScript
     }
 }
@@ -174,7 +230,7 @@ enum BoostInjection {
         excludeMatchPatternStrings: [String]?, baseURL: URL?, level: Int, contentWorld: WKContentWorld?)
 }
 
-@objc private protocol UserScriptSPI {
+@objc protocol UserScriptSPI {
     @objc(_initWithSource:injectionTime:forMainFrameOnly:includeMatchPatternStrings:excludeMatchPatternStrings:associatedURL:contentWorld:)
     init(
         source: String, injectionTime: WKUserScriptInjectionTime, forMainFrameOnly: Bool,

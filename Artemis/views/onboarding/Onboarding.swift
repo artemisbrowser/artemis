@@ -472,6 +472,7 @@ private struct IntroChrome: View {
                     withAnimation(.easeOut(duration: 0.3)) { held = 0 }
                 } else if !event.isARepeat {
                     withAnimation(.linear(duration: 1)) { held = 1 }
+                    hold?.cancel()
                     hold = Task {
                         try? await Task.sleep(for: .seconds(1))
                         if !Task.isCancelled { skip() }
@@ -480,7 +481,10 @@ private struct IntroChrome: View {
                 return nil
             }
         }
-        .onDisappear { monitor.map(NSEvent.removeMonitor) }
+        .onDisappear {
+            monitor.map(NSEvent.removeMonitor)
+            hold?.cancel()
+        }
     }
 }
 

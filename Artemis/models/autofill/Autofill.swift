@@ -76,11 +76,11 @@ final class AutofillList {
         text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil).trimmingCharacters(in: .whitespaces)
     }
 
-    /// what a choice offers this field: a card its holder and last four, an address the field type's value
+    /// what a choice offers this field: a card its holder, last four and nickname, an address the field type's value
     private func values(of choice: AutofillChoice) -> [String] {
         let a: SavedAddress
         switch choice {
-        case .card(let card): return [card.holder, card.last4]
+        case .card(let card): return [card.holder, card.last4, card.nickname]
         case .address(let address): a = address
         }
         let lines = a.streetLines
@@ -131,6 +131,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
         guard let webView = message.webView, let tab = webView.navigationDelegate as? BrowserTab,
             tab.webView === webView, let body = message.body as? [String: Any], let type = body["type"] as? String
         else { return }
+        if type == "focus" || type == "pick", tab.nativeInputUntil > Date() { return }
         let frame = message.frameInfo
         let origin = SitePermissionStore.originString(frame.securityOrigin)
         let shown = suggestions?.tab == tab.id ? suggestions : nil
@@ -140,6 +141,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
             tab.autofillFrames[LoginKeys.key(frame)] =
                 kinds.isEmpty ? nil : AutofillFrame(frame: frame, origin: origin, kinds: kinds)
         case "focus":
+            tab.cardFocus = body["kind"] as? String == "card" ? LoginKeys.key(frame) : nil
             suggest(body, into: AutofillTarget(frame: frame, origin: origin), in: tab)
         case "dismiss":
             ticket += 1
@@ -177,6 +179,7 @@ final class Autofill: NSObject, WKScriptMessageHandler {
     func pageDidCommit(in tab: BrowserTab) {
         if suggestions?.tab == tab.id { closeSuggestions() }
         tab.autofillFrames = [:]
+        tab.cardFocus = nil
         if let offer = tab.autofillOffer, Date().timeIntervalSince(offer.at) > 5 { tab.autofillOffer = nil }
     }
 
@@ -197,13 +200,31 @@ final class Autofill: NSObject, WKScriptMessageHandler {
         return PasswordStore.isSecure(origin) && PasswordStore.isSecure(top) && tab.offersCredentials(to: origin)
     }
 
-    /// Fills `choice` into the section it was picked from; a card also fills other frames on that frame's origin
-    /// that show through every iframe up to the top. Nothing crosses origins. A card needs a secure frame and page.
-    /// The owner is asked as the kind's unlock policy says, every time for an agent; a card fills only if `stillWanted` after.
+    /// where the card popover fills: the card form the person last focused, else the main frame's, else the shown
+    /// frames' when they share one origin. Nil when that frame or the page can't take a card
+    func cardTarget(in tab: BrowserTab) async -> AutofillTarget? {
+        await refresh(tab)
+        let forms = tab.autofillFrames.filter { $0.value.kinds["card"] != nil }
+        var pick = tab.cardFocus.flatMap { forms[$0] } ?? forms.values.first { $0.frame.isMainFrame }
+        if pick == nil {
+            var shown: [AutofillFrame] = []
+            for form in forms.values where await isShown(form.frame, in: tab) { shown.append(form) }
+            if Set(shown.map(\.origin)).count == 1 { pick = shown.first }
+        }
+        guard let pick, takesCards(pick.origin, in: tab) else { return nil }
+        return AutofillTarget(frame: pick.frame, origin: pick.origin)
+    }
+
+    /// who asked for a fill; only the card popover fills a security code
+    enum Filler { case list, popover, agent }
+
+    /// Fills `choice` into the section it was picked from, and a card into shown frames on that origin; nothing crosses origins.
+    /// A card needs a secure frame and page. The owner is asked per the kind's policy, every time for an agent or the popover
+    /// into another site's frame; a card fills only if `stillWanted` after. With `home`, only forms posting to that site are filled
     @discardableResult
     func fill(
-        _ choice: AutofillChoice, into target: AutofillTarget, in tab: BrowserTab, forAgent: Bool = false,
-        stillWanted: () -> Bool = { true }
+        _ choice: AutofillChoice, into target: AutofillTarget, in tab: BrowserTab, by filler: Filler = .list,
+        home: String? = nil, stillWanted: () -> Bool = { true }
     ) async -> Bool {
         let store = AutofillStore.shared
         let values: [String: Any]
@@ -222,22 +243,31 @@ final class Autofill: NSObject, WKScriptMessageHandler {
                 takesCards(target.origin, in: tab)
             else { return false }
             let place = URL(string: target.origin)?.host() ?? target.origin, page = tab.url?.host() ?? place
-            guard await forAgent
-                ? OwnerUnlock.check("let the agent fill your \(card.label) on \(place)" + (page == place ? "" : ", inside a page of \(page)"))
-                : OwnerUnlock.authenticate(.cards, "fill your \(card.label)")
-            else { return false }
-            guard stillWanted(), let number = store.number(for: card) else { return false }
+            let framed = target.origin != SitePermissionStore.originString(tab.webView.url)
+            let allowed: Bool
+            switch filler {
+            case .list: allowed = await OwnerUnlock.authenticate(.cards, "fill your \(card.label)")
+            case .popover:
+                allowed = await OwnerUnlock.authenticate(
+                    .cards, "fill your \(card.label)" + (framed ? " on \(place), inside a page of \(page)" : ""), everyTime: framed)
+            case .agent:
+                allowed = await OwnerUnlock.check(
+                    "let the agent fill your \(card.label) on \(place)" + (page == place ? "" : ", inside a page of \(page)"))
+            }
+            guard allowed, stillWanted(), let number = store.number(for: card) else { return false }
+            let code = filler == .popover ? store.securityCode(for: card) : nil
             values = [
                 "name": card.holder, "number": number, "month": card.expiryMonth, "year": card.expiryYear,
-                "brand": card.brand.name,
+                "brand": card.brand.name, "csc": code ?? "",
             ]
         }
+        if choice.kind == "card", tab.agentName != nil { tab.holdsAgentFill = true }
         let asked = LoginKeys.key(target.frame)
-        var filled = await fill(values, kind: choice.kind, in: target.frame, origin: target.origin, of: tab)
+        var filled = await fill(values, kind: choice.kind, in: target.frame, origin: target.origin, home: home, of: tab)
         for (key, other) in tab.autofillFrames
         where choice.kind == "card" && key != asked && other.origin == target.origin && other.kinds["card"] != nil {
             if !other.frame.isMainFrame, await !isShown(other.frame, in: tab) { continue }
-            filled += await fill(values, kind: choice.kind, in: other.frame, origin: other.origin, of: tab)
+            filled += await fill(values, kind: choice.kind, in: other.frame, origin: other.origin, home: home, of: tab)
         }
         guard filled > 0 else { return false }
         if !tab.isPrivate {
@@ -249,8 +279,6 @@ final class Autofill: NSObject, WKScriptMessageHandler {
         return true
     }
 
-    /// whether the top document shows `frame` through each iframe between them; the frame names itself to the top
-    /// by a trusted postMessage, so no other frame on its origin can stand in for it
     /// rescans every frame now, so `tab.autofillFrames` holds this moment's forms rather than the last report.
     /// a frame that can't answer keeps its last report
     func refresh(_ tab: BrowserTab) async {
@@ -264,6 +292,8 @@ final class Autofill: NSObject, WKScriptMessageHandler {
         }
     }
 
+    /// whether the top document shows `frame` through each iframe between them; the frame names itself to the top
+    /// by a trusted postMessage, so no other frame on its origin can stand in for it
     func isShown(_ frame: WKFrameInfo, in tab: BrowserTab) async -> Bool {
         let nonce = UUID().uuidString
         _ = try? await tab.webView.callAsyncJavaScript(
@@ -276,11 +306,11 @@ final class Autofill: NSObject, WKScriptMessageHandler {
     }
 
     private func fill(
-        _ values: [String: Any], kind: String, in frame: WKFrameInfo, origin: String, of tab: BrowserTab
+        _ values: [String: Any], kind: String, in frame: WKFrameInfo, origin: String, home: String?, of tab: BrowserTab
     ) async -> Int {
         let result = try? await tab.webView.callAsyncJavaScript(
-            "return globalThis.__artemisAutofill?.fill(origin, values, kind) ?? 0",
-            arguments: ["origin": origin, "values": values, "kind": kind],
+            "return globalThis.__artemisAutofill?.fill(origin, values, kind, home) ?? 0",
+            arguments: ["origin": origin, "values": values, "kind": kind, "home": home ?? NSNull()],
             in: frame, contentWorld: AutofillPage.world)
         return result as? Int ?? 0
     }
@@ -417,6 +447,6 @@ struct AutofillSuggestions: View {
         .padding(6)
         .frame(width: 260)
         .background(VisualEffectView(material: .menu, blending: .behindWindow))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
     }
 }

@@ -4,12 +4,12 @@
 import AppKit
 import SwiftUI
 
-/// a mesh-gradient canvas: tap to drop a blob, drag one to move it, tap it to
+/// a mesh-gradient canvas: click to drop a colour, drag one to move it, click it to
 /// select, again to recolour, ⌫ to remove. edits reach `appearance` live; the
 /// SpaceEditor decides when they reach the window
 struct MeshEditor: View {
     @Binding var appearance: SpaceAppearance
-    var canvasHeight: CGFloat = 150
+    let canvasHeight: CGFloat
 
     @State private var draft: [MeshPoint] = []
     @State private var sharpness: Double = 4
@@ -22,10 +22,13 @@ struct MeshEditor: View {
     private let space = "meshCanvas"
 
     var body: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             canvas
-            sharpnessRow
-            hint
+            HStack(spacing: 10) {
+                Text("Sharpness")
+                Slider(value: $sharpness, in: 1...10).accessibilityLabel("Sharpness")
+                InfoButton("Click to add a colour. Click one twice to change it. Press ⌫ to remove it.")
+            }
         }
         .onAppear { loadDraft(); startKeyMonitor() }
         .onDisappear { stopKeyMonitor() }
@@ -55,27 +58,17 @@ struct MeshEditor: View {
             .coordinateSpace(name: space)
         }
         .frame(height: canvasHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(.white.opacity(0.12), lineWidth: 1)
-        )
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                .strokeBorder(.primary.opacity(0.1)))
     }
 
-    /// a draggable control ring (rainbow = "this is a colour"); the selected one
-    /// grows and gains a white halo
+    /// a draggable knob wearing its colour; the selected one grows
     private func ring(for point: MeshPoint, in size: CGSize) -> some View {
         let isSelected = point.id == selectedID
-        return Circle()
-            .fill(point.color.color)
-            .frame(width: 15, height: 15)
-            .overlay(
-                Circle().stroke(
-                    AngularGradient(colors: Self.rainbow, center: .center), lineWidth: 2.5)
-            )
-            .overlay(Circle().strokeBorder(.white.opacity(isSelected ? 0.95 : 0), lineWidth: 1.5))
-            .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-            .scaleEffect(isSelected ? 1.25 : 1)
+        return ColorPickerPanel.knob(point.color.color)
+            .scaleEffect(isSelected ? 1.3 : 1)
             .position(x: point.x * size.width, y: point.y * size.height)
             .animation(Motion.pop, value: isSelected)
             // moves by translation from the grab point, so a plain tap never
@@ -116,21 +109,6 @@ struct MeshEditor: View {
                     ColorPickerPanel(color: binding)
                 }
             }
-    }
-
-    // MARK: Controls
-
-    private var sharpnessRow: some View {
-        HStack(spacing: 8) {
-            Text("Sharpness").font(.system(size: 13))
-            Slider(value: $sharpness, in: 1...10)
-        }
-    }
-
-    private var hint: some View {
-        Text("Tap to add · click a blob to recolour · ⌫ to remove")
-            .font(.caption).foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     // MARK: Draft ↔ appearance
@@ -213,8 +191,4 @@ struct MeshEditor: View {
     }
 
     private func clamp(_ v: CGFloat) -> Double { Double(min(max(v, 0), 1)) }
-
-    private static let rainbow: [Color] = [
-        .red, .orange, .yellow, .green, .cyan, .blue, .purple, .pink, .red,
-    ]
 }

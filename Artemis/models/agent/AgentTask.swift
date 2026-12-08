@@ -96,6 +96,8 @@ final class AgentTask: Identifiable {
         let choices: [String]
         /// a page's permission request: Allow or Don't Allow, answered by the user alone
         let permission: Bool
+        /// the tab that asked, when `permission` is true
+        let tabID: BrowserTab.ID?
         fileprivate let answer: (Answer) -> Void
     }
 
@@ -170,8 +172,12 @@ final class AgentTask: Identifiable {
     /// whether Claude Code's auto-mode classifier judges its calls; nil until Claude Code answers
     @ObservationIgnored private(set) var classifies: Bool?
     @ObservationIgnored private var input: FileHandle?
+    @ObservationIgnored private var outputs: [FileHandle] = []
     @ObservationIgnored private var output = Data()
     @ObservationIgnored private var complaints = Data()
+    /// an unterminated line past this is dropped; stderr keeps only its tail
+    private static let maxOutputBytes = 16 << 20
+    private static let maxComplaintBytes = 16 << 10
 
     /// nil in a locked space, and in a window that isn't a browser window. A reopened chat starts in Manual
     init?(in manager: TabManager, throwaway: Bool = false, reopening chat: AgentChat? = nil) {
@@ -266,12 +272,15 @@ final class AgentTask: Identifiable {
         host.count > 60 ? "…" + host.suffix(60) : host
     }
 
-    func ask(_ title: String, _ detail: String = "", always: Bool = false, choices: [String] = [], permission: Bool = false) async -> Answer {
+    func ask(
+        _ title: String, _ detail: String = "", always: Bool = false, choices: [String] = [],
+        permission: Bool = false, tabID: BrowserTab.ID? = nil
+    ) async -> Answer {
         await withCheckedContinuation { waiting in
             let detail = detail.split(separator: "\n", omittingEmptySubsequences: false).map { Self.plain(String($0)) }
             let question = Question(
                 title: String(Self.plain(title).prefix(240)), detail: detail.joined(separator: "\n"), always: always,
-                choices: choices.map(Self.plain), permission: permission
+                choices: choices.map(Self.plain), permission: permission, tabID: tabID
             ) { waiting.resume(returning: $0) }
             if let answers { question.answer(answers(question)) } else {
                 questions.append(question)
@@ -282,14 +291,25 @@ final class AgentTask: Identifiable {
 
     /// a page in one of its tabs asks to `what`: the user answers in the panel while the task's calls wait,
     /// and the agent hears only whether it was allowed
-    func permit(_ what: String, from origin: String) async -> Bool {
+    func permit(_ what: String, from origin: String, tabID: BrowserTab.ID? = nil) async -> Bool {
         let site = origin.replacing(/^https?:\/\//, with: "")
         permitting += 1
-        let allowed = await ask("\(site) wants to \(what)", permission: true) == .once
+        let allowed = await ask("\(site) wants to \(what)", permission: true, tabID: tabID) == .once
         permitting -= 1
         note(.step, "\(allowed ? "Allowed" : "Didn't allow") \(site) to \(what)", act: "permission")
         told += "[\(site) asked to \(what). The user \(allowed ? "allowed" : "denied") it.]\n"
         return allowed
+    }
+
+    /// refuses the unanswered permission questions of a tab that navigated or closed
+    func denyPermissions(for tabID: BrowserTab.ID) {
+        let doomed = questions.filter { $0.permission && $0.tabID == tabID }
+        questions.removeAll { $0.permission && $0.tabID == tabID }
+        for question in doomed { question.answer(.refuse) }
+    }
+
+    func pendingPermission(for tabID: BrowserTab.ID) -> Question? {
+        questions.first { $0.permission && $0.tabID == tabID }
     }
 
     /// waits while a page's permission request is with the user, then hands over what was answered
@@ -517,6 +537,7 @@ final class AgentTask: Identifiable {
     func close() {
         isClosed = true
         stop()
+        unhook()
         process?.terminate()
         AgentBridge.shared.end(self)
         try? FileManager.default.removeItem(at: folder)
@@ -551,12 +572,15 @@ final class AgentTask: Identifiable {
         process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
+            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(data) } }
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.complaints.append(data) } }
+            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.complained(data) } }
         }
+        outputs = [stdout.fileHandleForReading, stderr.fileHandleForReading]
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended() } }
         }
@@ -567,6 +591,7 @@ final class AgentTask: Identifiable {
             try JSONSerialization.data(withJSONObject: servers).write(to: config)
             try process.run()
         } catch {
+            unhook()
             AgentBridge.shared.end(self)
             note(.problem, "Claude Code couldn't start: \(error.localizedDescription)")
             return false
@@ -584,7 +609,7 @@ final class AgentTask: Identifiable {
     static let unasked = ["take_snapshot", "screenshot", "list_tabs", "list_spaces", "scroll", "hover", "wait_for", "show_tab", "close_tab"]
         .map { "mcp__artemis__\($0)" }.joined(separator: ",")
     /// the Claude Code release whose auto mode, permission asks and denial limit Artemis was checked against
-    static let checkedRelease = "2.1.334"
+    static let checkedRelease = "2.1.337"
 
     /// Auto runs under Claude Code's auto mode, whose classifier sees the user's messages and the
     /// calls; Manual and Bypass under its default mode, where Artemis answers each permission ask
@@ -617,9 +642,21 @@ final class AgentTask: Identifiable {
         try? input?.write(contentsOf: AgentSocket.line(object))
     }
 
+    private func unhook() {
+        for handle in outputs { handle.readabilityHandler = nil }
+        outputs = []
+    }
+
+    private func complained(_ data: Data) {
+        complaints.append(data)
+        if complaints.count > Self.maxComplaintBytes { complaints = Data(complaints.suffix(Self.maxComplaintBytes)) }
+    }
+
     private func received(_ data: Data) {
         output.append(data)
-        for line in output.takeLines() {
+        let lines = output.takeLines()
+        if output.count > Self.maxOutputBytes { output = Data() }
+        for line in lines {
             guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
             switch event["type"] as? String {
             case "system" where event["subtype"] as? String == "permission_denied":
@@ -648,6 +685,9 @@ final class AgentTask: Identifiable {
                 isWorking = false
                 if interrupted {
                     interrupted = false
+                } else if (event["errors"] as? [String])?.last?.hasSuffix("[auto_mode_unchecked]") == true {
+                    // `result` here is the reply already shown, not the error
+                    note(.problem, "Auto mode couldn't check some actions, so they didn't run. Ask again, or switch to Manual to approve each one.")
                 } else if event["is_error"] as? Bool == true { note(.problem, event["result"] as? String ?? "Claude Code reported an error.") }
             default:
                 break
@@ -656,6 +696,7 @@ final class AgentTask: Identifiable {
     }
 
     private func ended() {
+        unhook()
         if isWorking {
             let said = String(decoding: complaints.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             note(.problem, said.isEmpty ? "Claude Code stopped." : "Claude Code stopped: \(said)")

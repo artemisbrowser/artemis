@@ -19,6 +19,8 @@ struct UrlField: View {
     private var showsToolbar: Bool { showsToolbarSetting || tabsOnTop }
     @AppStorage(BrowserToolbar.fullURLKey) private var showsFullURL = false
     var inToolbar = false
+    /// the toolbar row a developer page brought: the address without the page's buttons
+    var alone = false
 
     var body: some View {
         #if ARTEMIS_LAB
@@ -27,9 +29,9 @@ struct UrlField: View {
         let locked = SpaceLock.shared.isLocked(tabManager.currentSpace)
         let tab = tabManager.unlockedContentTab
         HStack(spacing: 6) {
-            if inToolbar, let tab { CopyURLButton(tab: tab, standalone: true) }
+            if inToolbar, !alone, let tab { CopyURLButton(tab: tab, standalone: true) }
             pill(tab)
-            if inToolbar { PageActions(tab: tab) }
+            if inToolbar, !alone { PageActions(tab: tab) }
         }
         .disabled(tab == nil && locked)
     }
@@ -39,23 +41,27 @@ struct UrlField: View {
     private func pill(_ tab: BrowserTab?) -> some View {
         let pinned = extensions.enabledExtensions(in: tabManager).contains(where: \.isPinned)
         return HStack(spacing: 6) {
-            Text(Self.displayText(for: tab, full: inToolbar && showsFullURL))
-                .font(.system(size: 13))
-                .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
-                .lineLimit(1)
-                // a host cut short loses its start, never the registrable domain at its end
-                .truncationMode(inToolbar && showsFullURL ? .tail : .head)
-                .contentTransition(.opacity)
+            Group {
+                if tab?.isDevPage == true {
+                    DevAddress(tab: tab, showsScheme: inToolbar)
+                } else {
+                    Text(Self.displayText(for: tab, full: inToolbar && showsFullURL))
+                        .font(.body)
+                        .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
+                        .lineLimit(1)
+                        // a host cut short loses its start, never the registrable domain at its end
+                        .truncationMode(inToolbar && showsFullURL ? .tail : .head)
+                        .contentTransition(.opacity)
+                }
+            }
                 .frame(maxWidth: inToolbar ? nil : .infinity, alignment: .leading)
-                .accessibilityLabel("Address")
-                .accessibilityValue(tab?.url?.absoluteString ?? "")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { tabManager.editAddress() }
+                .accessibilityHidden(true)
             if !inToolbar, let tab {
                 ReaderButton(tab: tab)
                 PageTranslationButton(tab: tab)
                 PasswordKeyButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
                 AutofillOfferButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+                CardVaultButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
             }
             PinnedExtensionsBar()
             if !inToolbar {
@@ -64,9 +70,25 @@ struct UrlField: View {
             }
         }
         .modifier(PillChrome(hugs: inToolbar, endsInButton: !inToolbar || pinned))
+        .alignmentGuide(.address) { $0[HorizontalAlignment.center] }
         // the whole pill is tappable, not just the text
         .contentShape(Rectangle())
         .onTapGesture { tabManager.editAddress() }
+        // the address as one element behind the pill's buttons, so its focus ring is the pill's outline
+        .background {
+            Color.clear
+                .contentShape(.focusEffect, .capsule)
+                .focusable(interactions: .activate)
+                .onKeyPress(keys: [.return, .space]) { _ in
+                    tabManager.editAddress()
+                    return .handled
+                }
+                .accessibilityElement()
+                .accessibilityLabel("Address")
+                .accessibilityValue(tab?.url?.absoluteString ?? "")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { tabManager.editAddress() }
+        }
         .contextMenu {
             if !tabsOnTop {
                 Button(showsToolbarSetting ? "Hide Toolbar" : "Show Toolbar") { showsToolbarSetting.toggle() }
@@ -86,7 +108,7 @@ struct UrlField: View {
             }
         }
         // moving between sidebar and toolbar, the outgoing pill may leave after the new one lands
-        .onDisappear { if inToolbar == showsToolbar { tabManager.urlPillFrame = nil } }
+        .onDisappear { if alone || inToolbar == showsToolbar { tabManager.urlPillFrame = nil } }
         // the address bar draws this pill's stand-in while it grows and shrinks
         .opacity(tabManager.addressBarOrigin == nil ? 1 : 0)
         .animation(Motion.fade, value: tabManager.addressBarOrigin == nil)
@@ -157,20 +179,28 @@ struct PageActions: View {
     let tab: BrowserTab?
 
     var body: some View {
-        // 22pt buttons whose highlight is a bar-tall circle: spaced and inset
-        // so one button alone makes a circle matching the nav buttons
-        HStack(spacing: 14) {
+        ActionCapsule {
             if let tab {
                 ReaderButton(tab: tab)
                 PageTranslationButton(tab: tab)
                 PasswordKeyButton(tab: tab)
                 AutofillOfferButton(tab: tab)
+                CardVaultButton(tab: tab)
             }
             SiteSettingsButton(tab: tab)
         }
-        .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
-        .frame(height: SidebarMetrics.glassSide)
-        .chromeGlass(in: .capsule, interactive: true)
+    }
+}
+
+/// the toolbar row's 22pt buttons in one glass capsule; a button alone makes a circle matching the nav buttons
+struct ActionCapsule<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 14) { content }
+            .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
+            .frame(height: SidebarMetrics.glassSide)
+            .chromeGlass(in: .capsule, interactive: true)
     }
 }
 
@@ -246,7 +276,7 @@ private struct PageTranslationButton: View {
                 }
                 .frame(width: 22, height: 22)
                 .background(UrlBarHighlight(fill: ink.opacity(isHovering ? 0.13 : 0)))
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .animation(Motion.hover, value: isHovering)
             }
             .buttonStyle(.plain)
@@ -261,7 +291,7 @@ private struct PageTranslationButton: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(status)
-                .font(.system(size: 13))
+                .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
             if let languages = tab.pageTranslation.languages {
                 Picker("Translate to", selection: target(languages.to)) {
@@ -387,15 +417,15 @@ private struct AutofillOfferPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.system(size: 13, weight: .semibold))
+            Text(title).font(.body.weight(.semibold))
             if let address = offer.address {
                 Text([address.name, address.summary].filter { !$0.isEmpty }.joined(separator: "\n"))
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
             if let card = offer.card {
                 Text("\(card.label), expires \(card.expiry)")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
             HStack {
@@ -441,9 +471,9 @@ private struct PasswordPanel: View {
         if let offer = tab.loginOffer {
             VStack(alignment: .leading, spacing: 10) {
                 Text(offer.replacing == nil ? "Save password for \(offer.host)?" : "Update password for \(offer.host)?")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                 Text(offer.username.isEmpty ? "No username" : offer.username)
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("Never for This Site") {
@@ -451,7 +481,7 @@ private struct PasswordPanel: View {
                         close()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(isHoveringNever ? .primary : .secondary)
                     .onHover { isHoveringNever = $0 }
                     .animation(Motion.hover, value: isHoveringNever)
@@ -494,9 +524,9 @@ private struct PasswordPanel: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .frame(width: 24, height: 24)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                         .fill(.primary.opacity(hoveringMore == login.id ? 0.1 : 0)))
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("More")
@@ -679,7 +709,17 @@ struct TwoKnobs: Shape {
 
 /// the site-settings popover: extensions, connection security and data clearing,
 /// site permissions and the Chrome disguise
-private struct SiteSettingsPanel: View {
+/// every row's icon in one 18 pt column, so the titles share a leading edge
+private struct IconColumn: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon.frame(width: 18)
+            configuration.title
+        }
+    }
+}
+
+struct SiteSettingsPanel: View {
     @Environment(\.dismiss) private var dismiss
     let tab: BrowserTab?
     @State private var secureHover = false
@@ -712,6 +752,16 @@ private struct SiteSettingsPanel: View {
             {
                 SiteBlockingRows(tab: tab, host: host)
                 ChromeDisguiseRow(tab: tab, host: host)
+                if DevMode.isEnabled, !tab.isPrivate {
+                    HStack {
+                        Label("Developer Mode", systemImage: "hammer").font(.system(size: 12))
+                        Spacer()
+                        Toggle("Developer Mode", isOn: Binding { DevMode.isOn(url) } set: { _ in DevMode.toggle(for: tab) })
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                    }
+                }
                 if BoostInjection.isAvailable, let manager = tab.manager, manager.kind != .scout,
                     let site = BoostStore.site(of: url)
                 {
@@ -719,6 +769,7 @@ private struct SiteSettingsPanel: View {
                 }
             }
         }
+        .labelStyle(IconColumn())
         .padding(12)
         .frame(width: 260)
     }
@@ -745,10 +796,10 @@ private struct SiteSettingsPanel: View {
                 .padding(.horizontal, 12)
                 .frame(height: 30)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                         .fill(.primary.opacity(secureHover ? 0.14 : 0.08))
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
                 .animation(Motion.hover, value: secureHover)
             }
             .buttonStyle(.plain)
@@ -769,10 +820,10 @@ private struct SiteSettingsPanel: View {
                     .foregroundStyle(.primary.opacity(menuHover ? 0.9 : 0.55))
                     .frame(width: 30, height: 30)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                             .fill(.primary.opacity(menuHover ? 0.18 : 0))
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
                     .animation(Motion.hover, value: menuHover)
             }
             .buttonStyle(.plain)
@@ -915,7 +966,7 @@ private struct SiteBlockingRows: View {
                         .font(.system(size: 12))
                     if kind == BlockingKind.allCases.first {
                         InfoButton("For \(ContentBlocker.site(of: host)) only. Other sites follow Settings › Privacy & Security.")
-                            .font(.system(size: 11))
+                            .font(.subheadline)
                     }
                     Spacer()
                     Toggle(
@@ -977,6 +1028,9 @@ private struct ChromeDisguiseRow: View {
             HStack {
                 Label("Pretend to be Chrome", systemImage: "theatermasks")
                     .font(.system(size: 12))
+                if isEligible {
+                    InfoButton("For sites that only work in Chrome. Never used on Google sign-in pages, which block browsers that do this.")
+                }
                 Spacer()
                 Toggle("Pretend to be Chrome", isOn: Binding {
                     isOn
@@ -990,16 +1044,12 @@ private struct ChromeDisguiseRow: View {
                 .controlSize(.mini)
                 .disabled(!isEligible)
             }
-            Text(
-                isEligible
-                    ? "For sites that only work in Chrome. Never used on Google sign-in pages, "
-                        + "which block browsers that do this."
-                    : "Unavailable on Google sign-in pages: Google blocks browsers that "
-                        + "pretend to be Chrome there."
-            )
-            .font(.system(size: 10))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            if !isEligible {
+                Text("Unavailable on Google sign-in pages: Google blocks browsers that pretend to be Chrome there.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         // the popover outlives a redirect to another host
         .onChange(of: host, initial: true) { isOn = ChromeDisguise.isOn(for: host, ephemeral: tab.isPrivate) }
@@ -1020,7 +1070,7 @@ struct PopoverActionRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .frame(width: 16)
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(.body)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.primary.opacity(isHovering ? 0.95 : 0.8))
@@ -1028,10 +1078,10 @@ struct PopoverActionRow: View {
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isHovering ? 0.13 : 0))
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .animation(Motion.hover, value: isHovering)
         }
         .buttonStyle(.plain)

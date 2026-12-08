@@ -38,6 +38,7 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
             let added = !name.isEmpty && manager.installed.contains { $0.name.lowercased() == name }
             reply(added ? "added" : "ready", "")
         case "install":
+            if (webView.navigationDelegate as? BrowserTab)?.nativeInputUntil ?? .distantPast > Date() { return }
             reply("adding", "")
             Task {
                 do {
@@ -57,8 +58,9 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
 
     private static let source = """
     (() => {
-      const host = location.hostname;
-      const isAMO = host.endsWith("addons.mozilla.org");
+      if (location.protocol !== "https:") return;
+      const host = location.hostname.toLowerCase();
+      const isAMO = host === "addons.mozilla.org";
       const isCWS = host === "chromewebstore.google.com" || host === "chrome.google.com";
       if (!isAMO && !isCWS) return;
       const post = m => webkit.messageHandlers.\(handlerName).postMessage(m);
@@ -143,6 +145,7 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
 
       // capture on window runs before the store's own handlers, which would open its "get Chrome/Firefox" flow
       window.addEventListener("click", e => {
+        if (!e.isTrusted) return;
         const button = e.target.closest?.("[data-artemis-store]");
         if (!button) return;
         e.preventDefault();

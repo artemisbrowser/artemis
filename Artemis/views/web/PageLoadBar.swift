@@ -74,7 +74,7 @@ struct PageLoadBar: View {
             // a reload over the last load's tail starts again from the left
             fill = new
         } else {
-            withAnimation(.easeOut(duration: 0.25)) { fill = new }
+            withAnimation(Motion.progress) { fill = new }
         }
         if !shown, reveal == nil {
             reveal = Task {
@@ -124,7 +124,7 @@ final class LoadBarTrace {
         format.dateFormat = "HH:mm:ss.SSS"
         return format
     }()
-    private var lines: [String] = []
+    private(set) var lines: [String] = []
     /// the main frame's last navigation finished or failed, and none has started since
     var mainFrameEnded = false
 

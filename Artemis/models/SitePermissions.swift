@@ -82,14 +82,12 @@ final class SitePermissionStore {
     }
 
     /// the remembered answer, or nil if the site has never been asked. incognito
-    /// answers take precedence over, then fall back to, the saved ones
+    /// answers take precedence over the saved ones, of which only a refusal carries over
     func decision(for origin: String, _ permission: SitePermission, ephemeral isEphemeral: Bool)
         -> PermissionDecision?
     {
-        if isEphemeral, let record = ephemeral[origin], let decision = record.decisions[permission] {
-            return decision
-        }
-        return records[origin]?.decisions[permission]
+        guard isEphemeral else { return records[origin]?.decisions[permission] }
+        return ephemeral[origin]?.decisions[permission] ?? records[origin]?.decisions[permission].flatMap { $0 == .deny ? $0 : nil }
     }
 
     func set(

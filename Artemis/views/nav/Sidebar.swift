@@ -36,6 +36,38 @@ private struct NewTabBoundaryKey: PreferenceKey {
     }
 }
 
+/// what heads a space's tabs; an incognito window always shows the name
+nonisolated enum SpaceHeaderStyle: String, CaseIterable {
+    case name, line, nothing
+
+    static let storageKey = "sidebarSpaceHeader"
+
+    var label: String {
+        switch self {
+        case .name: "Name"
+        case .line: "Line"
+        case .nothing: "Nothing"
+        }
+    }
+
+    /// carries over the show/hide switch this replaced: hidden becomes `.nothing`
+    static func adoptSwitch() {
+        let defaults = UserDefaults.standard, legacy = "sidebarShowsSpaceHeader"
+        guard let shown = defaults.object(forKey: legacy) as? Bool else { return }
+        defaults.removeObject(forKey: legacy)
+        if !shown { defaults.set(nothing.rawValue, forKey: storageKey) }
+    }
+}
+
+/// the sidebar's section hairline: between pinned and today, under a scrolled header, and as the space header's line
+private struct SectionRule: View {
+    @Environment(\.chromeInk) private var ink
+
+    var body: some View {
+        Rectangle().fill(ink.opacity(0.12)).frame(height: 1).padding(.horizontal, 4)
+    }
+}
+
 /// where a drop would land: a slot among a container's own children (the line
 /// shows it, indented to that container's depth), or inside a folder's row
 private enum DropResolution: Equatable {
@@ -59,7 +91,8 @@ private struct MergePreview: Equatable {
 }
 
 /// the sidebar — artemis has no top toolbar; navigation, url and tabs all live here
-struct Sidebar: View {
+/// equal on its inputs, so a parent re-render skips the body; its own state and observation still update it
+struct Sidebar: View, Equatable {
     @Environment(TabManager.self) private var tabManager
     private var isSidebarCollapsed: Bool { tabManager.isSidebarCollapsed }
     /// the window rim, read here (not via WindowChrome's static) so dragging the
@@ -70,6 +103,7 @@ struct Sidebar: View {
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
     private var showsToolbar: Bool { showsToolbarSetting || tabsOnTop }
+    @AppStorage(SpaceHeaderStyle.storageKey) private var headerStyle = SpaceHeaderStyle.name
     @Environment(\.layoutDirection) private var layoutDirection
 
     private let metrics = SidebarMetrics.standard
@@ -182,13 +216,17 @@ struct Sidebar: View {
     /// changes rather than on every move of the drag
     @State private var folderTarget: TabFolder.ID?
     /// the spaces the pager last came to rest on; the built panels trail a switch
-    @State private var settledIndex: Int?
-    @State private var previousSettledIndex: Int?
+    @State private var settledSpace: Space.ID?
+    @State private var previousSettledSpace: Space.ID?
+    /// false until the window is on screen: its first frame builds only the shown panel
+    @State private var buildsNeighbours = false
 
     var width: Double = 250
     /// the rig's width as its page-side edge heads, when a render-server mask draws that edge;
     /// the top row and bottom bar glide to it, while the frame stays as wide as the slide reaches
     var edgeWidth: CGFloat?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.width == rhs.width && lhs.edgeWidth == rhs.edgeWidth }
 
     /// below this width the toggle folds into the nav's … menu: where its box
     /// would touch the nav group (lights 69 + gap + toggle + nav + 12 insets)
@@ -328,7 +366,9 @@ struct Sidebar: View {
         .overlay { Live { dragOverlay }.environment(\.layoutDirection, .leftToRight) }
         .onAppear {
             // each step re-posts the pointer, so the drop line follows the rows scrolling under it
-            drag.onMove = { [scroll, drag] point in scroll.follow(point) { drag.location = drag.location } }
+            drag.onMove = { [weak scroll, weak drag] point in
+                scroll?.follow(point) { if let drag { drag.location = drag.location } }
+            }
         }
         .onChange(of: tabManager.renamingTab) { _, tab in
             if let tab {
@@ -520,7 +560,6 @@ struct Sidebar: View {
     /// only the live one reports frames and pointer to the shared state
     private func tabArea(_ space: Space, live: Bool) -> some View {
         let selectedID = live ? tabManager.selectedTabID : tabManager.shownPage(in: space)?.id
-        let ink = live ? self.ink : space.appearance.chromeInk
         return ScrollView {
             VStack(spacing: metrics.tabSpacing) {
                 if !space.pinnedCollapsed {
@@ -532,10 +571,7 @@ struct Sidebar: View {
                 }
 
                 if !space.pinnedTabs.isEmpty {
-                    Rectangle()
-                        .fill(ink.opacity(0.12))
-                        .frame(height: 1)
-                        .padding(.horizontal, 4)
+                    SectionRule()
                         // equal breathing room on both sides of the divider,
                         // independent of the uniform tab-to-tab spacing
                         .padding(.vertical, metrics.pinnedDividerGap - metrics.tabSpacing)
@@ -616,13 +652,10 @@ struct Sidebar: View {
                 }
             }
         }
-        // a hairline under the header, fading in once tabs scroll beneath it
+        // a hairline under the header, fading in once tabs scroll beneath it; a line header is one already
         .overlay(alignment: .top) {
-            Rectangle()
-                .fill(ink.opacity(0.12))
-                .frame(height: 1)
-                .padding(.horizontal, 4)
-                .opacity(scrolledSpaces.contains(space.id) ? 1 : 0)
+            SectionRule()
+                .opacity(scrolledSpaces.contains(space.id) && !(headerStyle == .line && tabManager.kind == .main) ? 1 : 0)
         }
         .environment(\.isLivePanel, live)
     }
@@ -646,7 +679,21 @@ struct Sidebar: View {
             } label: {
                 Label("New Live Folder…", systemImage: "antenna.radiowaves.left.and.right").labelStyle(.titleAndIcon)
             }
+            Divider()
+            MenuEntriesView(entries: Self.headerMenuEntries(tabManager.currentSpace, in: tabManager))
         }
+    }
+
+    /// the space header's own actions, on the sidebar's menu in every header style
+    static func headerMenuEntries(_ space: Space, in tabManager: TabManager) -> [MenuEntry] {
+        var entries: [MenuEntry] = [.button("Edit Space…", "pencil") { tabManager.editSpacePending = space.id }]
+        if !space.pinnedTabs.isEmpty {
+            entries.append(
+                .button(space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", space.pinnedCollapsed ? "pin" : "pin.slash") {
+                    withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
+                })
+        }
+        return entries
     }
 
     /// where the click that opened the menu landed. read in the action: the menu's content is built
@@ -757,11 +804,11 @@ struct Sidebar: View {
         .frame(height: metrics.rowHeight)
         // unshown split lights as one row on hover, like a normal tab
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(ink.opacity(!pills && hoveredSplitID == group.id && !drag.isDragging ? 0.09 : 0)))
         .padding(.leading, indent(row.depth))
         .opacity(groupDragging ? 0.6 : 1)
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .onHover { hovering in
             if hovering { hoveredSplitID = group.id }
             else if hoveredSplitID == group.id { hoveredSplitID = nil }
@@ -953,7 +1000,7 @@ struct Sidebar: View {
     }
 
     private var greyPlaceholder: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
+        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
             .fill(ink.opacity(0.12))
             .frame(maxWidth: .infinity)
             .frame(height: metrics.rowHeight)
@@ -1228,7 +1275,7 @@ struct Sidebar: View {
                 case .list(_, _, let lineY, let depth) = dropTarget
             {
                 let inset = indent(depth)
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                Capsule()
                     .fill(ink.opacity(0.85))
                     .frame(width: max(measured.tabContentRect.width - inset - 8, 0), height: 3)
                     .position(x: measured.tabContentRect.midX + inset / 2, y: lineY)
@@ -1671,11 +1718,15 @@ struct Sidebar: View {
                 tabManager.backdropPosition = Double(currentIndex)
             }
             .onChange(of: w) { _, new in panelWidth = new }
+            .task {
+                await tabManager.untilWindowVisible()
+                buildsNeighbours = true
+            }
             .task(id: currentIndex) {
                 try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled, settledIndex != currentIndex else { return }
-                previousSettledIndex = settledIndex
-                settledIndex = currentIndex
+                guard !Task.isCancelled, settledSpace != tabManager.selectedSpaceID else { return }
+                previousSettledSpace = settledSpace
+                settledSpace = tabManager.selectedSpaceID
             }
         }
     }
@@ -1684,12 +1735,22 @@ struct Sidebar: View {
     /// space and its neighbours, and the space settled before. a run of quick
     /// swipes keeps only the live panel and the run's own reach
     private var builtSlots: Set<Int> {
+        guard buildsNeighbours || !PerfFlags.buildsShownPanelFirst else { return [currentIndex] }
         if let chainBase { return [currentIndex, chainBase - 1, chainBase, chainBase + 1] }
+        let strip = tabManager.stripSpaces
         let from = currentIndex + (tabManager.spaceSwitchForward ? -1 : 1)
-        let settled = settledIndex ?? currentIndex
-        var built: Set<Int> = [currentIndex, from, settled - 1, settled, settled + 1]
+        var built: Set<Int> = [currentIndex, from]
+        // settled spaces by identity: a jump's glide swaps which space sits in which slot
+        let order = tabManager.spaces
+        if let settled = settledSpace.flatMap({ id in order.firstIndex { $0.id == id } }) {
+            for space in order[max(settled - 1, 0)...min(settled + 1, order.count - 1)] {
+                if let slot = strip.firstIndex(where: { $0.id == space.id }) { built.insert(slot) }
+            }
+        } else {
+            built.formUnion([currentIndex - 1, currentIndex + 1])
+        }
         if !tabManager.switchSlides { built.formUnion([currentIndex - 1, currentIndex + 1]) }
-        if let previousSettledIndex { built.insert(previousSettledIndex) }
+        if let slot = previousSettledSpace.flatMap({ id in strip.firstIndex { $0.id == id } }) { built.insert(slot) }
         return built
     }
 
@@ -1767,8 +1828,10 @@ struct Sidebar: View {
         }
 
         guard wasSwiping else { return }
-        let base = swipeBase
-        let last = tabManager.spaces.count - 1
+        // spaces can go mid-swipe (a sync, a shortcut), so a chained base may be past the end
+        let last = tabManager.stripSpaces.count - 1
+        guard last >= 0 else { return }
+        let base = min(swipeBase, last)
 
         // already at the leftmost space and swiping further right → open the
         // Library (Archive/Downloads/History), arc's "swipe past the edge" feel
@@ -1776,8 +1839,8 @@ struct Sidebar: View {
             // a run of quick swipes lands on the first space before the Library covers it
             if chainBase != nil {
                 if base != currentIndex {
-                    settledIndex = base
-                    previousSettledIndex = nil
+                    settledSpace = tabManager.stripSpaces[base].id
+                    previousSettledSpace = nil
                     tabManager.selectSpace(tabManager.stripSpaces[base], animatePosition: false)
                 } else {
                     tabManager.endContentSwitch()
@@ -1831,8 +1894,8 @@ struct Sidebar: View {
             if tabManager.selectedSpaceID == origin {
                 if target != currentIndex {
                     if chainBase != nil {
-                        settledIndex = target
-                        previousSettledIndex = nil
+                        settledSpace = landing.id
+                        previousSettledSpace = nil
                     }
                     tabManager.selectSpace(landing)  // model catches up; panel reslots
                 } else {
@@ -1918,11 +1981,34 @@ private struct SpaceHeader: View {
     @State private var clickMonitor: Any?
     @State private var editHover = false
     @State private var chevronHover = false
+    @FocusState private var lineFocus: LineControl?
+    @AppStorage(SpaceHeaderStyle.storageKey) private var style = SpaceHeaderStyle.name
+
+    private enum LineControl { case chevron, edit }
 
     var body: some View {
         #if ARTEMIS_LAB
             let _ = Bench.tick("SpaceHeader")
         #endif
+        Group {
+            switch tabManager.kind == .main ? style : .name {
+            case .name: header
+            case .line: line
+            // a zero-height strip stays as the editor's anchor and the favourites drop landmark
+            case .nothing: Color.clear.frame(height: 0)
+            }
+        }
+        // the bottom icons' "Edit Space…" routes here so there's only ever one editor
+        .onAppear { takePendingEdit(space) }
+        .onChange(of: tabManager.editSpacePending) { takePendingEdit(space) }
+        // anchored to the stable row, not the hover-only button, so moving onto
+        // the popover doesn't unhover and dismiss it
+        .popover(isPresented: $isEditing) {
+            SpaceEditor(space: space)
+        }
+    }
+
+    @ViewBuilder private var header: some View {
         // a drag passing over the header must not trigger hover UI, and an
         // incognito window's space is not one you edit
         let hoverActive = isHovering && !drag.isDragging && tabManager.kind == .main
@@ -2004,11 +2090,11 @@ private struct SpaceHeader: View {
         .padding(.trailing, metrics.rowTrailingPadding)
         .padding(.vertical, metrics.headerVPadding)  // 22 + padding = rowHeight, matching a tab row
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(ink.opacity(active ? 0.08 : 0))
         )
         .animation(Motion.hover, value: active)
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         // its buttons only appear on hover, so they're offered as actions instead
         .accessibilityElement(children: isRenaming ? .contain : .ignore)
         .accessibilityLabel(space.name)
@@ -2033,14 +2119,65 @@ private struct SpaceHeader: View {
             renaming ? startClickMonitor(space) : stopClickMonitor()
         }
         .onDisappear { stopClickMonitor() }
-        // the bottom icons' "Edit Space…" routes here so there's only ever one editor
-        .onAppear { takePendingEdit(space) }
-        .onChange(of: tabManager.editSpacePending) { takePendingEdit(space) }
-        // anchored to the stable row, not the hover-only button, so moving onto
-        // the popover doesn't unhover and dismiss it
-        .popover(isPresented: $isEditing) {
-            SpaceEditor(space: space)
+    }
+
+    /// the pinned/today rule in the header's place, `pinnedDividerGap` clear of what's above and below;
+    /// its controls stay in the accessibility tree and key loop, drawn only on hover or focus
+    private var line: some View {
+        let shown = (isHovering && !drag.isDragging) || isEditing || lineFocus != nil
+        let top = metrics.pinnedDividerGap - metrics.urlToTabsGap
+        return SectionRule()
+            .padding(.horizontal, shown ? Self.lineControlWidth + 4 : 0)
+            .padding(.top, top)
+            .padding(.bottom, metrics.pinnedDividerGap)
+            .overlay(alignment: .top) {
+                HStack(spacing: 0) {
+                    lineButton(
+                        "chevron.down", rotation: space.pinnedCollapsed ? -90 : 0,
+                        label: space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", shown: shown,
+                        hover: $chevronHover, focus: .chevron
+                    ) {
+                        withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
+                    }
+                    Spacer(minLength: 0)
+                    lineButton("pencil", label: "Edit Space…", shown: shown, hover: $editHover, focus: .edit) { isEditing = true }
+                }
+                .padding(.horizontal, 4)
+                // centred on the rule
+                .offset(y: top + 0.5 - Self.lineControlHeight / 2)
+            }
+            .animation(Motion.hover, value: shown)
+            .contentShape(Rectangle())
+            .onHover { isHovering = $0 }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel(space.name)
+            .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private static let lineControlWidth: CGFloat = 20
+    private static let lineControlHeight: CGFloat = 16
+
+    private func lineButton(
+        _ symbol: String, rotation: Double = 0, label: String, shown: Bool, hover: Binding<Bool>, focus: LineControl,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .bold))
+                .foregroundStyle(ink.opacity(hover.wrappedValue ? 0.95 : 0.55))
+                .rotationEffect(.degrees(rotation))
+                .frame(width: Self.lineControlWidth, height: Self.lineControlHeight)
+                .background(Capsule().fill(ink.opacity(hover.wrappedValue ? 0.12 : 0)))
+                .opacity(shown ? 1 : 0)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .focused($lineFocus, equals: focus)
+        .onHover { hover.wrappedValue = $0 }
+        .animation(Motion.hover, value: hover.wrappedValue)
+        .tooltip(label)
+        .accessibilityLabel(label)
     }
 
     private func takePendingEdit(_ space: Space) {
@@ -2110,7 +2247,7 @@ private struct NewTabRow: View {
             .padding(.vertical, metrics.rowVPadding)
             .background(RowHighlight(opacity: isHovering && !suppressHover ? 0.09 : 0))
             .animation(Motion.hover, value: isHovering)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
@@ -2174,7 +2311,7 @@ private struct SplitSegmentCell: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: 12))
@@ -2208,6 +2345,8 @@ struct TabRow: View {
     /// renaming inline, in the row itself — click the tab you're already on
     @State private var isEditing = false
     @FocusState private var nameFocused: Bool
+    /// the off-pinned favicon square has the keyboard; the row's key handler acts for it
+    @FocusState private var squareFocused: Bool
     /// true for two seconds once the dust has settled, so the hint can point
     /// out that the name you were just given is yours to change
     @State private var justRenamed = false
@@ -2270,14 +2409,14 @@ struct TabRow: View {
         .accessibilityActions { TabRowMenu(row: self, spoken: true) }
         .focusable(interactions: .activate)
         .onKeyPress(keys: [.return, .space]) { _ in
-            select()
+            if squareFocused { tabManager.returnToPinnedURL(tab) } else { select() }
             return .handled
         }
         // ⌘-click stages this tab for a split; ⇧-click extends the range; a plain
         // click selects it (and clears any staging)
         .overlay {
             if multiSelected {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(accent.opacity(0.85), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
@@ -2329,7 +2468,10 @@ struct TabRow: View {
             hintTask?.cancel()
             justRenamed = false
         }
-        .onHover { isHovering = $0 }
+        .onHover { hovering in
+            isHovering = hovering
+            tabManager.hoverRow(tab, hovering)
+        }
         .modifier(TabPreviewHover(tab: tab))
         .onDisappear { stopFlagsMonitor() }
         .contextMenu { TabRowMenu(row: self) }
@@ -2354,7 +2496,7 @@ struct TabRow: View {
                 titleText
                 if showsRenameHint {
                     Text("Click to rename")
-                        .font(.system(size: 10))
+                        .font(.caption)
                         .foregroundStyle(ink.opacity(0.3))
                         .lineLimit(1)
                         .transition(Motion.slide(.bottom))
@@ -2375,6 +2517,7 @@ struct TabRow: View {
         // it (the same reason the off-pinned row is a fixed height)
         .frame(height: metrics.rowHeight)
         .background(RowHighlight(opacity: highlightOpacity, isSelected: isSelected))
+        .overlay { if tab.isDevPage { HazardEdge() } }
         // hover, selection and multi-select all land in one number, so one
         // animation covers them; the split row already eases its own
         .animation(Motion.hover, value: highlightOpacity)
@@ -2388,7 +2531,7 @@ struct TabRow: View {
             faviconView
                 .frame(width: metrics.rowHeight, height: metrics.rowHeight)
                 .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                         // shows on hover whether or not the tab is focused; when
                         // focused it layers over the full-width highlight, reading
                         // as extra ink on the favicon
@@ -2396,6 +2539,8 @@ struct TabRow: View {
                 .animation(Motion.hover, value: iconHovering)
                 .contentShape(Rectangle())
                 .onHover { setIconHover($0) }
+                .focusable(interactions: .activate)
+                .focused($squareFocused)
                 .onTapGesture {
                     // cmd forks the current page into a new normal tab; a plain tap
                     // returns the pinned tab to its anchor
@@ -2413,7 +2558,7 @@ struct TabRow: View {
                         // hint sliding up into the highlight while the favicon is
                         // hovered; cmd swaps it to describe the fork action
                         Text(cmdHeld ? "Separate from pinned tab" : "Back to pinned URL")
-                            .font(.system(size: 10))
+                            .font(.caption)
                             .foregroundStyle(ink.opacity(0.3))
                             .lineLimit(1)
                             .transition(Motion.slide(.bottom))
@@ -2427,7 +2572,7 @@ struct TabRow: View {
             .padding(.trailing, metrics.rowTrailingPadding)
             .frame(height: metrics.rowHeight)
             .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .fill(ink.opacity(!isSelected && textHovering && !dragInProgress ? 0.09 : 0))
                     // reaches 3pt over the favicon square for an 8pt inset without
                     // moving the text; hover keeps the un-extended bounds, so the
@@ -2441,6 +2586,7 @@ struct TabRow: View {
         // normal tab — sits behind the (now transparent) per-zone highlights
         .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected))
         .animation(Motion.hover, value: isSelected)
+        .overlay { if tab.isDevPage { HazardEdge() } }
         // slash centred near the seam (favicon square is rowHeight wide). hovering
         // the favicon always hides it (the hint takes over); a focused tab keeps it
         // even while the text is hovered
@@ -2502,7 +2648,7 @@ struct TabRow: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: 12))
@@ -2516,6 +2662,7 @@ struct TabRow: View {
     private var accessibilityState: String {
         var parts: [String] = []
         if isSelected { parts.append("selected") }
+        if tab.isDevPage { parts.append("Developer Mode") }
         if tab.isPinned { parts.append("pinned") }
         if let folder { parts.append("in folder \(folder)") }
         if tab.isMuted { parts.append("muted") }
@@ -2545,6 +2692,10 @@ struct TabRow: View {
         cmdHeld = false
     }
 
+    private var advancedNote: String {
+        tab.profileID.flatMap { AgentBridge.shared.powers[$0] }?.isEmpty == false ? ", with advanced agent tools on" : ""
+    }
+
     @ViewBuilder
     private func accessory(visible: Bool) -> some View {
         HStack(spacing: 2) {
@@ -2552,14 +2703,14 @@ struct TabRow: View {
                 AgentMarkFace()
                     .frame(width: 14, height: 14)
                     .frame(height: 16)
-                    .tooltip("\(tab.agentName ?? "An agent") is working here")
+                    .tooltip("\(tab.agentName ?? "An agent") is working here" + advancedNote)
                     .transition(Motion.grow(from: 0.4))
             } else if let agent = tab.agentName {
                 Image(systemName: "sparkles")
                     .font(.system(size: 10))
-                    .foregroundStyle(ink.opacity(0.6))
+                    .foregroundStyle(advancedNote.isEmpty ? AnyShapeStyle(ink.opacity(0.6)) : AnyShapeStyle(.warning))
                     .frame(height: 16)
-                    .tooltip("Used by \(agent)")
+                    .tooltip("Used by \(agent)" + advancedNote)
             }
             if tab.isCapturing {
                 HoverIconButton(
@@ -2599,7 +2750,7 @@ struct TabRow: View {
                 let keepsPin = tab.isPinned && tab.pendingURL == nil
                 // one button for both, so the – can turn into the ✕ in place
                 HoverIconButton(boxSize: metrics.closeBoxSize) {
-                    tabManager.requestClose(tab, keepingPin: keepsPin)
+                    tabManager.closeRow(tab)
                 } icon: {
                     MinusCrossGlyph(isCross: !keepsPin)
                 }
@@ -2648,7 +2799,7 @@ struct UnreadBadge: View {
                 .frame(width: 6, height: 6)
         case .count(let count):
             Text(count > 99 ? "99+" : "\(count)")
-                .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
+                .font(.system(size: 9, weight: .bold).monospacedDigit())
                 .foregroundStyle(ink.opacity(0.75))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
@@ -2700,12 +2851,11 @@ private struct DragGhost: View {
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(ink.opacity(0.14))
 
             // the name — leading-aligned after the favicon, faded out on a tile.
-            // its own quicker fade so it's gone before the favicon slides over
-            // its spot, rather than the two stacking mid-morph
+            // its fade is shorter than the morph, so it's gone before the favicon slides over its spot
             HStack(spacing: 0) {
                 Text(tab.displayTitle)
                     .font(.system(size: metrics.fontSize))
@@ -2716,7 +2866,7 @@ private struct DragGhost: View {
             .padding(.leading, titleInset)
             .padding(.trailing, 8)
             .opacity(overEssentials ? 0 : 1)
-            .animation(.easeOut(duration: 0.13), value: overEssentials)
+            .animation(Motion.hover, value: overEssentials)
 
             // the favicon — slides from the leading edge (row) to centre (tile)
             favicon
@@ -2735,7 +2885,7 @@ private struct DragGhost: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: 12))
@@ -2950,22 +3100,32 @@ private final class SidebarGeometry {
 private struct ParkedSpaceHeader: View {
     let space: Space
     private let metrics = SidebarMetrics.standard
+    @AppStorage(SpaceHeaderStyle.storageKey) private var style = SpaceHeaderStyle.name
 
     var body: some View {
-        HStack(spacing: 8) {
-            SpaceGlyph(icon: space.icon, size: 13)
-                .frame(width: 16, height: 16)
-                .foregroundStyle(space.appearance.accent)
-            Text(space.name)
-                .font(.system(size: metrics.fontSize, weight: .bold))
-                .foregroundStyle(space.appearance.chromeInk.opacity(0.7))
-                .lineLimit(1)
-            Spacer(minLength: 0)
+        switch style {
+        case .name:
+            HStack(spacing: 8) {
+                SpaceGlyph(icon: space.icon, size: 13)
+                    .frame(width: 16, height: 16)
+                    .foregroundStyle(space.appearance.accent)
+                Text(space.name)
+                    .font(.system(size: metrics.fontSize, weight: .bold))
+                    .foregroundStyle(space.appearance.chromeInk.opacity(0.7))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(height: 22)
+            .padding(.leading, metrics.rowLeadingPadding)
+            .padding(.trailing, metrics.rowTrailingPadding)
+            .padding(.vertical, metrics.headerVPadding)  // matches SpaceHeader's row
+        case .line:
+            SectionRule()  // matches SpaceHeader's line at rest
+                .padding(.top, metrics.pinnedDividerGap - metrics.urlToTabsGap)
+                .padding(.bottom, metrics.pinnedDividerGap)
+        case .nothing:
+            EmptyView()
         }
-        .frame(height: 22)
-        .padding(.leading, metrics.rowLeadingPadding)
-        .padding(.trailing, metrics.rowTrailingPadding)
-        .padding(.vertical, metrics.headerVPadding)  // matches SpaceHeader's row
     }
 }
 
@@ -3302,6 +3462,7 @@ private struct PanelSlot<Content: View>: View, Equatable {
     var body: some View {
         #if ARTEMIS_LAB
             let _ = Bench.tick("PanelSlot")
+            let _ = Bench.tick("PanelSlot \(space.name)")
         #endif
         content()
     }

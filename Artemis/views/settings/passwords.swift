@@ -18,6 +18,9 @@ struct PasswordsSettings: View {
     @State private var openSite: String?
     @State private var status: String?
     @State private var editingRecipe: PasswordRecipe?
+    @State private var importsFromApple = false
+    /// the last Import CSV…, whose kept logins its status line offers to replace
+    @State private var csvImport: ApplePasswordsImportRun?
     private var store: PasswordStore { .shared }
     private var logins: [SavedLogin] { store.logins(in: profileID) }
     private var passkeys: [SavedPasskey] { store.passkeys(in: profileID) }
@@ -28,7 +31,10 @@ struct PasswordsSettings: View {
         guard !q.isEmpty else { return all }
         return all.filter { site in
             site.domain.localizedCaseInsensitiveContains(q)
-                || site.accounts.contains { $0.name.localizedCaseInsensitiveContains(q) }
+                || site.accounts.contains { account in
+                    account.name.localizedCaseInsensitiveContains(q)
+                        || account.logins.contains { $0.title?.localizedCaseInsensitiveContains(q) == true }
+                }
         }
     }
 
@@ -46,13 +52,19 @@ struct PasswordsSettings: View {
 
     private var list: some View {
         VStack(spacing: 0) {
-            PasswordSearchField(query: $query, count: query.isEmpty ? nil : sites.count)
+            SettingsSearchField(prompt: "Search websites and usernames", text: $query, count: sites.count)
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
                 .settingsAnchor(.savedPasswords)
             page
         }
         .sheet(item: $editingRecipe) { PasswordRecipeEditor(recipe: $0) }
+        .sheet(isPresented: $importsFromApple) {
+            ApplePasswordsImportSheet(run: ApplePasswordsImportRun(profile: profileID)) {
+                csvImport = nil
+                status = $0
+            }
+        }
     }
 
     private var page: some View {
@@ -62,7 +74,7 @@ struct PasswordsSettings: View {
                     "Artemis couldn't open its keychain items, so nothing new will be saved. Quit and reopen Artemis, and allow access if macOS asks.",
                     systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.warning)
                     .padding(.horizontal, 10)
             }
 
@@ -74,12 +86,12 @@ struct PasswordsSettings: View {
                     let none = logins.isEmpty && passkeys.isEmpty
                     VStack(spacing: 6) {
                         Image(systemName: none ? "key.horizontal" : "magnifyingglass")
-                            .font(.system(size: 22, weight: .medium))
+                            .font(.title.weight(.medium))
                             .foregroundStyle(.tertiary)
                         Text(none ? "No saved passwords yet" : "No results for \u{201C}\(query.trimmingCharacters(in: .whitespaces))\u{201D}")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.body.weight(.semibold))
                         Text(none ? "Artemis offers to save one after you sign in." : "Try a website or a username.")
-                            .font(.system(size: 12))
+                            .font(.callout)
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
@@ -103,7 +115,7 @@ struct PasswordsSettings: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(recipe.name)
-                            Text(recipe.masked(for: "instagram.com").map { "instagram.com: " + $0 } ?? "Its scramble key is missing")
+                            Text(recipe.masked(for: "example.com").map { "example.com: " + $0 } ?? "Its scramble key is missing")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -169,6 +181,9 @@ struct PasswordsSettings: View {
                 info: "Put a CSV from another browser or password manager in Downloads, then import it into this profile. Verification codes come too, and exports save there as plain text."
             ) {
                 HStack {
+                    Button("Import from Apple Passwords…") { importsFromApple = true }
+                        .settingsAnchor(.importApplePasswords)
+                    Spacer()
                     Button("Import CSV…") { importCSV() }
                     Button("Export CSV…") { Task { await exportCSV() } }
                         .disabled(logins.isEmpty)
@@ -176,10 +191,24 @@ struct PasswordsSettings: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 .settingsAnchor(.importExportPasswords)
                 if let status {
-                    Text(status)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let csvImport, !csvImport.report.counts.kept.isEmpty {
+                            Button("Replace") {
+                                Task {
+                                    await csvImport.replace()
+                                    self.status = csvImport.report.text
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                            .disabled(csvImport.isBusy)
+                            .tooltip("Write the file's copies over the logins kept as is")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
@@ -198,39 +227,12 @@ struct PasswordsSettings: View {
         // a picked file in iCloud-synced Documents can be refused (EPERM); Downloads is reliably readable
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].resolvingSymlinksInPath()
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let text: String
-        do {
-            text = try Self.readText(url)
-        } catch {
-            let posix = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError
-            if posix?.domain == NSPOSIXErrorDomain, posix?.code == Int(EPERM) {
-                return status = "macOS won't let Artemis read files in that folder. Move the export into Downloads and import it from there."
-            }
-            return status = "That file couldn't be read: \(error.localizedDescription)"
-        }
+        let run = ApplePasswordsImportRun(profile: profileID)
+        csvImport = run
         Task {
-            guard let summary = await store.importCSV(text, into: profileID) else {
-                return status = "That file has no url and password columns, so nothing was imported."
-            }
-            status = "Imported: \(summary.added) added, \(summary.updated) updated, \(summary.skipped) skipped."
+            await run.start(url)
+            if case .failed(let message) = run.phase { status = message } else { status = run.report.text }
         }
-    }
-
-    /// coordinated, so a file iCloud has offloaded is downloaded first; UTF-8, UTF-16 (BOM) or Windows-1252
-    private static func readText(_ url: URL) throws -> String {
-        var coordinationError: NSError?
-        var result: Result<Data, Error> = .failure(CocoaError(.fileReadUnknown))
-        NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readable in
-            result = Result { try Data(contentsOf: readable) }
-        }
-        if let coordinationError { throw coordinationError }
-        let data = try result.get()
-        // without a byte-order mark almost any even-length bytes decode as UTF-16
-        let unicode = data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF])
-        for encoding: String.Encoding in unicode ? [.utf16] : [.utf8, .windowsCP1252] {
-            if let text = String(data: data, encoding: encoding) { return text }
-        }
-        throw CocoaError(.fileReadInapplicableStringEncoding)
     }
 
     private func exportCSV() async {
@@ -240,6 +242,7 @@ struct PasswordsSettings: View {
         alert.addButton(withTitle: "Export…")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn, let export = await store.exportCSV(logins) else { return }
+        csvImport = nil
         status = store.writePlaintext(export.text, suggesting: "artemis-passwords.csv", count: export.count)
     }
 }
@@ -252,48 +255,6 @@ func confirmDelete(_ title: String, _ detail: String) -> Bool {
     alert.addButton(withTitle: "Delete").hasDestructiveAction = true
     alert.addButton(withTitle: "Cancel")
     return alert.runModal() == .alertFirstButtonReturn
-}
-
-/// the passwords page's search: a capsule pinned above the list, ringed while typing
-private struct PasswordSearchField: View {
-    @Binding var query: String
-    /// matches, shown while there's a query
-    let count: Int?
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.secondary)
-            TextField("Search", text: $query, prompt: Text("Search websites and usernames"))
-                .textFieldStyle(.plain)
-                .font(.system(size: 14))
-                .focused($focused)
-                .onExitCommand { query = "" }
-            if let count {
-                Text(count == 1 ? "1 match" : "\(count) matches")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-                    .fixedSize()
-            }
-            if !query.isEmpty {
-                Button { query = "" } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear Search")
-            }
-        }
-        .padding(.horizontal, 14)
-        .frame(height: 36)
-        .background(.primary.opacity(focused ? 0.08 : 0.06), in: .capsule)
-        .overlay(Capsule().strokeBorder(focused ? Color.accentColor.opacity(0.8) : .primary.opacity(0.08), lineWidth: focused ? 1.5 : 1))
-        .contentShape(.capsule)
-        .onTapGesture { focused = true }
-        .animation(Motion.hover, value: focused)
-    }
 }
 
 /// everything saved for one website (a registrable domain), one row in the list
@@ -333,8 +294,8 @@ private struct PasswordSite: Identifiable {
     }
 }
 
-/// the site's favicon on a soft tile, black under a light icon in light mode, or a monogram
-/// in a colour of its own when it has none
+/// the site's favicon filling a rounded tile when it is a tile itself, else inset on a plain one
+/// (black under a light icon in light mode); a globe when it has none
 private struct SiteIcon: View {
     let host: String
     let size: CGFloat
@@ -343,28 +304,25 @@ private struct SiteIcon: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
         ZStack {
-            if let icon = FaviconStore.shared.icon(for: host) {
+            if let icon = FaviconStore.shared.croppedIcon(for: host) {
                 if colorScheme == .light, FaviconStore.shared.isLightIcon(for: host) {
-                    shape.fill(.black.opacity(0.92))
+                    Color.black.opacity(0.92)
                 } else {
-                    shape.fill(.background.secondary)
+                    Rectangle().fill(.background.secondary)
                 }
-                Image(nsImage: icon).resizable().interpolation(.high).scaledToFit().padding(size * 0.18)
+                // a squarish tile fills; a wide or tall one fits whole
+                let square = abs(icon.image.size.width / icon.image.size.height - 1) < 0.15
+                Image(nsImage: icon.image).resizable().interpolation(.high)
+                    .aspectRatio(contentMode: icon.isTile && square ? .fill : .fit)
+                    .padding(icon.isTile ? 0 : size * 0.2)
             } else {
-                shape.fill(Self.tint(for: host).gradient)
-                Text(String(host.replacingOccurrences(of: "www.", with: "").prefix(1)).uppercased())
-                    .font(.system(size: size * 0.46, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white)
+                Rectangle().fill(.background.secondary)
+                Image(systemName: "globe").resizable().scaledToFit().padding(size * 0.24).foregroundStyle(.secondary)
             }
         }
         .frame(width: size, height: size)
+        .clipShape(shape)
         .overlay(shape.strokeBorder(.primary.opacity(0.08)))
-    }
-
-    /// stable per host, so a site keeps its colour between launches
-    private static func tint(for host: String) -> Color {
-        let hue = Double(host.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value } % 360) / 360
-        return Color(hue: hue, saturation: 0.5, brightness: 0.72)
     }
 }
 
@@ -378,18 +336,18 @@ private struct PasswordSiteRow: View {
             HStack(spacing: 12) {
                 SiteIcon(host: site.iconHost, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(site.domain).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                    Text(subtitle).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    Text(site.domain).font(.body.weight(.semibold)).lineLimit(1)
+                    Text(subtitle).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 if site.hasPasskey {
                     Image(systemName: "person.badge.key.fill")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .tooltip("Has a passkey")
                 }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.tertiary)
             }
             .padding(.vertical, 3)
@@ -397,7 +355,7 @@ private struct PasswordSiteRow: View {
         }
         .buttonStyle(.plain)
         .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .fill(.primary.opacity(isHovering ? 0.06 : 0))
                 .padding(-4))
         .onHover { isHovering = $0 }
@@ -420,7 +378,7 @@ private struct PasswordSiteDetail: View {
             Section {
                 VStack(spacing: 10) {
                     SiteIcon(host: site.iconHost, size: 64)
-                    Text(site.domain).font(.system(size: 22, weight: .bold))
+                    Text(site.domain).font(.title.weight(.bold))
                     if site.accounts.count > 1 {
                         Text("\(site.accounts.count) accounts").font(.callout).foregroundStyle(.secondary)
                     }
@@ -429,7 +387,7 @@ private struct PasswordSiteDetail: View {
                 .padding(.vertical, 8)
             } header: {
                 Button(action: back) {
-                    Label("All Passwords", systemImage: "chevron.left").font(.system(size: 12, weight: .medium))
+                    Label("All Passwords", systemImage: "chevron.left").font(.callout.weight(.medium))
                 }
                 .buttonStyle(.borderless)
                 .keyboardShortcut(.cancelAction)
@@ -478,7 +436,7 @@ private struct HoverPill: ViewModifier {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isLit ? 0.08 : 0)))
             .contentShape(.rect)
     }
@@ -674,6 +632,7 @@ private struct AccountCard: View {
     @State private var draftCode = ""
     @State private var scanNote: String?
     @State private var draftNotes = ""
+    @State private var draftTitle = ""
     @State private var draftSites: [String] = []
     @State private var newSite = ""
     private var store: PasswordStore { .shared }
@@ -711,6 +670,9 @@ private struct AccountCard: View {
             }
             if names.isEmpty {
                 LabeledContent("Username") { Text("No username").foregroundStyle(.secondary) }
+            }
+            if let title = account.primary?.title {
+                LabeledContent("Title") { CopyValue(value: title) }
             }
             if let password {
                 // this page opened through a check, so it shows passwords until the Mac locks or sleeps
@@ -763,6 +725,7 @@ private struct AccountCard: View {
         draftCode = oneTimeCode?.setup ?? ""
         scanNote = nil
         draftNotes = account.primary?.notes ?? ""
+        draftTitle = account.primary?.title ?? ""
         draftSites = account.logins.map(\.host)
         newSite = ""
         withAnimation(Motion.panel) { isEditing = true }
@@ -810,6 +773,11 @@ private struct AccountCard: View {
         }
 
         Section {
+            LabeledContent("Title") {
+                TextField("Title", text: $draftTitle, prompt: Text("Optional"))
+                    .multilineTextAlignment(.trailing)
+                    .labelsHidden()
+            }
             LabeledContent("Password") {
                 TextField("Password", text: $draftPassword)
                     .font(.system(.body, design: .monospaced))
@@ -840,7 +808,7 @@ private struct AccountCard: View {
             Text("Verification Code")
         } footer: {
             if codeIsInvalid {
-                Text("That isn't a setup key or otpauth:// link.").font(.caption).foregroundStyle(.red)
+                Text("That isn't a setup key or otpauth:// link.").font(.caption).foregroundStyle(.error)
             }
         }
 
@@ -933,7 +901,9 @@ private struct AccountCard: View {
         var saved: [SavedLogin] = []
         for login in account.logins {
             if draftSites.contains(login.host) {
-                store.edit(login, username: draftUser, password: changedPassword, notes: draftNotes, otherNames: others)
+                store.edit(
+                    login, username: draftUser, password: changedPassword, notes: draftNotes, otherNames: others,
+                    title: draftTitle)
                 saved.append(login)
             } else {
                 store.delete(login)
@@ -944,7 +914,7 @@ private struct AccountCard: View {
             let added = store.save(
                 origin: "https://\(host)", username: draftUser, password: draftPassword,
                 in: account.logins.first?.profile ?? Profile.defaultID)
-            store.edit(added, username: draftUser, password: nil, notes: draftNotes, otherNames: others)
+            store.edit(added, username: draftUser, password: nil, notes: draftNotes, otherNames: others, title: draftTitle)
             saved.append(added)
         }
         // every website the account signs in on offers its code
@@ -960,9 +930,10 @@ private struct AccountCard: View {
 
 /// one suggested password: its root, how each site's name joins it, and what that makes
 private struct PasswordRecipeEditor: View {
+    @State private var deleting = false
     @State var recipe: PasswordRecipe
     @State private var showsRoot = false
-    @State private var sample = "instagram.com"
+    @State private var sample = "example.com"
     @State private var leakNote: (text: String, color: Color)?
     @AppStorage(PwnedPasswords.enabledKey) private var checksLeaks = false
     @Environment(\.dismiss) private var dismiss
@@ -1016,7 +987,7 @@ private struct PasswordRecipeEditor: View {
                         if !recipe.isUsable {
                             Text("Its scramble key is missing, so it can't make passwords. Switch to another part and back to start a new key.")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.warning)
                         }
                     } else {
                         Picker("Letters", selection: $recipe.letterCase) {
@@ -1032,7 +1003,7 @@ private struct PasswordRecipeEditor: View {
                 } header: {
                     InfoLabel(
                         "Each Site Adds",
-                        info: "Taken from the site's name: instagram.com gives instagram. Scrambled uses characters only Artemis can work out, so it remembers them for you.")
+                        info: "Taken from the site's name: example.com gives example. Scrambled uses characters only Artemis can work out, so it remembers them for you.")
                 }
                 Section("Preview") {
                     TextField("Website", text: $sample)
@@ -1046,10 +1017,13 @@ private struct PasswordRecipeEditor: View {
             .formStyle(.grouped)
             HStack {
                 if !isNew {
-                    Button("Delete", role: .destructive) {
-                        store.delete(recipe)
-                        dismiss()
-                    }
+                    Button("Delete", role: .destructive) { deleting = true }
+                        .confirmationDialog("Delete this suggested password?", isPresented: $deleting) {
+                            Button("Delete", role: .destructive) {
+                                store.delete(recipe)
+                                dismiss()
+                            }
+                        }
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -1080,7 +1054,7 @@ private struct PasswordRecipeEditor: View {
                 switch count {
                 case nil: ("Couldn't check for leaks right now.", .secondary)
                 case 0?: ("Not in any known leak.", .secondary)
-                case let count?: ("Seen in \(count.formatted()) leaks. Pick another root.", .red)
+                case let count?: ("Seen in \(count.formatted()) leaks. Pick another root.", .error)
                 }
         }
         .background(CaptureShield())

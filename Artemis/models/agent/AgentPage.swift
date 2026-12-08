@@ -8,6 +8,15 @@ import WebKit
 /// global object and so resets with each document. Every entry point returns a string
 enum AgentPage {
     static let world = WKContentWorld.world(name: "Artemis.Agent")
+    /// sees closed shadow roots too; only for outside agents in a profile with advanced tools on
+    private static let deepWorld: WKContentWorld = {
+        guard #available(macOS 27, *) else { return world }
+        let configuration = WKContentWorld.Configuration()
+        configuration.allowAccessingClosedShadowRoots = true
+        return WKContentWorld(configuration: configuration)
+    }()
+    @TaskLocal static var deep = false
+    static var current: WKContentWorld { deep ? deepWorld : world }
 
     static let library = #"""
         const A = globalThis.__artemisAgent ??= (() => {
@@ -64,10 +73,28 @@ enum AgentPage {
           const isField = el => el?.localName === 'textarea' ||
             (el?.localName === 'input' && !['checkbox', 'radio', 'button', 'submit', 'reset', 'image', 'file', 'range', 'color'].includes(el.type));
 
+          // null for a frame of another site
+          function frameDoc(el) {
+            try { return el.contentDocument; } catch { return null; }
+          }
+
           function active() {
             let a = document.activeElement;
-            while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
-            return a;
+            for (;;) {
+              const inner = a?.shadowRoot?.activeElement ?? (a?.localName === 'iframe' ? frameDoc(a)?.activeElement : null);
+              if (!inner) return a;
+              a = inner;
+            }
+          }
+
+          // `p` in a same-site frame's viewport, moved into the top page's
+          function framed(el, p) {
+            for (let f = el.ownerDocument.defaultView?.frameElement; f; f = f.ownerDocument.defaultView?.frameElement) {
+              const r = f.getBoundingClientRect();
+              p.x += r.left + f.clientLeft;
+              p.y += r.top + f.clientTop;
+            }
+            return p;
           }
 
           function role(el) {
@@ -122,21 +149,23 @@ enum AgentPage {
             return u;
           }
 
-          function snapshot() {
+          // `controls` leaves out text; `rootId` reads one element's part; `max` caps the characters; `bare` shows no field's value;
+          // `flat` reads no frame inside
+          function snapshot(controls, rootId, max, bare, flat) {
             const lines = [`Page: ${clean(document.title)}`, `URL: ${location.href}`, ''];
             const focused = active();
             let size = 0, truncated = false;
             const push = (depth, text) => {
               const line = '  '.repeat(depth) + text;
               size += line.length + 1;
-              if (size > 60000) truncated = true;
+              if (size > max) truncated = true;
               else lines.push(line);
             };
             const walk = (node, depth, muted) => {
               if (truncated) return;
               if (node.nodeType === Node.TEXT_NODE) {
                 const text = clean(node.data);
-                if (text && !muted) push(depth, `- text ${quote(text)}`);
+                if (text && !muted && !controls) push(depth, `- text ${quote(text)}`);
                 return;
               }
               if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -153,6 +182,7 @@ enum AgentPage {
                 if (el.getAttribute('aria-selected') === 'true') line += ' [selected]';
                 if (el === focused) line += ' [focused]';
                 if (isSecret(el)) line += ' [secret]';
+                else if (bare && ((isField(el) && el.value) || el.localName === 'select')) line += ' [value hidden]';
                 else if (isField(el) && el.value) line += ` [value=${quote(el.value)}]`;
                 else if (el.localName === 'select' && el.selectedOptions[0]) line += ` [value=${quote(clean(el.selectedOptions[0].text))}]`;
                 if (r === 'link' && el.href) line += ` [href=${el.href.slice(0, 300)}]`;
@@ -160,11 +190,15 @@ enum AgentPage {
                 depth += 1;
                 muted ||= MUTED.has(r);
               }
-              if (el.localName === 'iframe') return;
+              if (el.localName === 'iframe') {
+                const inner = !flat && frameDoc(el)?.body;
+                if (inner) walk(inner, depth, muted);
+                return;
+              }
               for (const child of kids(el)) walk(child, depth, muted);
             };
-            walk(document.body ?? document.documentElement, 0, false);
-            if (truncated) lines.push('… (snapshot truncated at 60k characters)');
+            walk(rootId ? element(rootId) : document.body ?? document.documentElement, 0, false);
+            if (truncated) lines.push(`… (snapshot truncated at ${max} characters; pass uid to read one part)`);
             return lines.join('\n');
           }
 
@@ -187,13 +221,15 @@ enum AgentPage {
             const form = submits ? button.form : enters ? el.form : null;
             if (!form) return '';
             const to = submits && button.hasAttribute('formaction') ? button.getAttribute('formaction') : form.getAttribute('action');
-            try { return new URL(to ?? '', document.baseURI).href.slice(0, 2000); } catch { return ''; }
+            try { return new URL(to ?? '', el.ownerDocument.baseURI).href.slice(0, 2000); } catch { return ''; }
           }
 
           // a field whose secret is on screen in the clear
           function showsSecret(root = document) {
             for (const el of root.querySelectorAll('*')) {
               if (el.shadowRoot && showsSecret(el.shadowRoot)) return true;
+              const inner = el.localName === 'iframe' && frameDoc(el);
+              if (inner && showsSecret(inner)) return true;
               if (el.value && isSecret(el) && el.type !== 'password' && getComputedStyle(el).webkitTextSecurity === 'none') return true;
             }
             return false;
@@ -207,7 +243,7 @@ enum AgentPage {
 
           function fire(el, type, init, Kind = MouseEvent) {
             const bubbles = !type.endsWith('enter');
-            return el.dispatchEvent(new Kind(type, { bubbles, cancelable: bubbles, composed: true, view: window, ...init }));
+            return el.dispatchEvent(new Kind(type, { bubbles, cancelable: bubbles, composed: true, view: el.ownerDocument.defaultView, ...init }));
           }
 
           function hoverOver(el) {
@@ -262,8 +298,8 @@ enum AgentPage {
             } else if (isField(el)) {
               setValue(el, value);
             } else if (el.isContentEditable) {
-              getSelection().selectAllChildren(el);
-              document.execCommand('insertText', false, value);
+              el.ownerDocument.getSelection().selectAllChildren(el);
+              el.ownerDocument.execCommand('insertText', false, value);
               return `Filled ${describe(el)}` + SYNTHETIC;
             } else {
               throw new Error(`${id} is not a text field, select or checkbox.`);
@@ -280,12 +316,13 @@ enum AgentPage {
               try { el.setSelectionRange(start + text.length, start + text.length); } catch {}
               announce(el, text, 'insertText');
             } else if (el.isContentEditable) {
-              document.execCommand('insertText', false, text);
+              el.ownerDocument.execCommand('insertText', false, text);
             }
           }
 
           function focusedField() {
             const el = active();
+            if (el?.localName === 'iframe') throw new Error("The focus is in another site's frame, which native input won't type into.");
             if (!isField(el) && !el?.isContentEditable) throw new Error('No text field is focused; click or fill one first.');
             if (isSecret(el)) throw new Error(SECRET);
             return el;
@@ -303,21 +340,29 @@ enum AgentPage {
           }
 
           function moveFocus(from, backwards) {
-            const order = [...document.querySelectorAll('a[href], button, input, select, textarea, [tabindex], [contenteditable]')]
+            const order = [...from.ownerDocument.querySelectorAll('a[href], button, input, select, textarea, [tabindex], [contenteditable]')]
               .filter(e => e.tabIndex >= 0 && !e.disabled && e.checkVisibility?.() !== false);
             const next = order[(order.indexOf(from) + (backwards ? order.length - 1 : 1)) % order.length];
             next?.focus();
           }
 
-          function pressKey(key, modifiers) {
+          function keyTarget(key, modifiers) {
             const mods = modifiers.map(m => m.toLowerCase());
             const el = active() ?? document.body;
-            const typing = key.length === 1 || key === 'Backspace';
             // a bare letter outside a field is a page shortcut, and so is anything with ⌘, ⌃ or ⌥
             if (mods.some(m => m !== 'shift') || !(KEYS.has(key) || key.length === 1 && (isField(el) || el.isContentEditable))) {
               throw new Error('press_key takes Enter, Tab, Escape, Backspace, the arrows, Home, End, PageUp and PageDown, with Shift at most; characters only into a focused text field.');
             }
-            if (typing && isSecret(el)) throw new Error(SECRET);
+            if (isSecret(el) && !['Enter', 'Tab', 'Escape'].includes(key)) throw new Error(SECRET);
+            // focus inside another site's frame: only leaving it
+            if (/^i?frame$/.test(el.localName) && !frameDoc(el) && !['Tab', 'Escape'].includes(key)) {
+              throw new Error("The focus is in another site's frame; agents press only Tab or Escape there.");
+            }
+            return el;
+          }
+
+          function pressKey(key, modifiers) {
+            const mods = modifiers.map(m => m.toLowerCase()), el = keyTarget(key, modifiers);
             const init = {
               key, bubbles: true, cancelable: true, composed: true,
               code: key.length === 1 ? (/[a-z]/i.test(key) ? 'Key' + key.toUpperCase() : /\d/.test(key) ? 'Digit' + key : '') : key,
@@ -355,14 +400,159 @@ enum AgentPage {
             return `Scrolled ${Math.round(target.scrollTop - before)}px; now at ${Math.round(target.scrollTop)} of ${Math.round(max)}.`;
           }
 
+          // 'true' once `text`, or an element matching `selector`, is on the page, or gone from it with `gone`, or with neither
+          // the page is loaded, or only parsed with `parsed`; 'false' after `ms`. Checks as the page changes, at most every 100 ms
+          function waitFor(text, gone, ms, selector, parsed) {
+            const met = () => (selector != null ? !!document.querySelector(selector)
+              : text == null ? (parsed ? document.readyState !== 'loading' : document.readyState === 'complete')
+              : (document.body?.innerText ?? '').includes(text)) !== gone;
+            if (met()) return Promise.resolve('true');
+            return new Promise(done => {
+              let last = 0, later = 0;
+              const check = () => {
+                const wait = last + 100 - performance.now();
+                if (wait > 0) {
+                  later ||= setTimeout(() => { later = 0; check(); }, wait);
+                } else {
+                  last = performance.now();
+                  if (met()) finish('true');
+                }
+              };
+              const observer = new MutationObserver(check);
+              const finish = value => {
+                observer.disconnect();
+                clearTimeout(timer);
+                clearTimeout(later);
+                document.removeEventListener('readystatechange', check);
+                done(value);
+              };
+              observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+              document.addEventListener('readystatechange', check);
+              const timer = setTimeout(() => finish('false'), ms);
+            });
+          }
+
+          // `x y` of the element's middle in the top viewport, after checking nothing covers it there at any level
+          function target(id) {
+            const el = element(id);
+            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const r = el.getBoundingClientRect();
+            let x = r.left + r.width / 2, y = r.top + r.height / 2, node = el;
+            for (;;) {
+              const root = node.getRootNode(), hit = root.elementFromPoint?.(x, y);
+              if (!hit || (hit !== node && !node.contains(hit))) throw new Error(`Something else covers ${describe(el)} where it would be pressed; scroll or close what covers it, or omit mode.`);
+              if (root.host) { node = root.host; continue; }
+              const f = root.defaultView?.frameElement;
+              if (!f) return `${x} ${y}`;
+              const fr = f.getBoundingClientRect();
+              x += fr.left + f.clientLeft;
+              y += fr.top + f.clientTop;
+              node = f;
+            }
+          }
+
+          // true when this frame's document is reached from the top page's through same-site frames
+          function inline() {
+            for (let w = window; w !== w.top; w = w.parent) {
+              try { if (!w.frameElement) return false; } catch { return false; }
+            }
+            return true;
+          }
+
+          const errors = [];
+          let listening = false, overlay = null;
+
+          // the page's uncaught errors and rejections from the first call on
+          function pageErrors(clear) {
+            if (!listening) {
+              listening = true;
+              const keep = (text) => { errors.push({ level: 'error', text: String(text).slice(0, 2000), at: Math.round(performance.now()) }); if (errors.length > 200) errors.shift(); };
+              addEventListener('error', e => keep(`${e.message} (${e.filename}:${e.lineno})`));
+              addEventListener('unhandledrejection', e => keep(`Unhandled rejection: ${e.reason?.stack ?? e.reason}`));
+            }
+            const list = JSON.stringify(errors);
+            if (clear) errors.length = 0;
+            return list;
+          }
+
+          // uid labels over the elements of the latest snapshot in view; none with `on` false
+          function badges(on) {
+            overlay?.remove();
+            overlay = null;
+            if (!on) return '';
+            overlay = document.createElement('div');
+            overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647';
+            const shadow = overlay.attachShadow({ mode: 'closed' });
+            for (const [u, ref] of refs) {
+              const el = ref.deref();
+              if (!el?.isConnected || el.ownerDocument !== document) continue;
+              const r = el.getBoundingClientRect();
+              if (!r.width || r.bottom < 0 || r.right < 0 || r.top > innerHeight || r.left > innerWidth) continue;
+              const b = document.createElement('span');
+              b.textContent = u;
+              b.style.cssText = `position:fixed;left:${Math.max(0, r.left)}px;top:${Math.max(0, r.top)}px;font:bold 10px/12px -apple-system,sans-serif;background:#c8102e;color:#fff;padding:0 2px;border-radius:2px`;
+              shadow.append(b);
+            }
+            document.documentElement.append(overlay);
+            return '';
+          }
+
+          function holdsSecret(root = document) {
+            for (const el of root.querySelectorAll('*')) {
+              if (isSecret(el) || (el.shadowRoot && holdsSecret(el.shadowRoot))) return true;
+            }
+            return false;
+          }
+
           return {
-            snapshot, click, hover, fill, typeText, pressKey, scroll, showsSecret,
+            snapshot, click, hover, fill, typeText, pressKey, scroll, showsSecret, waitFor, target, inline, pageErrors, badges,
+            // this document's own load and the resources it fetched, as the page's timing records them
+            requests: () => JSON.stringify([...performance.getEntriesByType('navigation'), ...performance.getEntriesByType('resource')].map(e => ({
+              url: e.name.slice(0, 2000), type: e.initiatorType || 'navigation', status: e.responseStatus || null,
+              ms: Math.round(e.duration), bytes: e.transferSize ?? null, at: Math.round(e.startTime),
+            }))),
+            // the document's markup, cut at `max` characters, with no secret field's value
+            html: (max) => {
+              const copy = document.documentElement.cloneNode(true), live = document.querySelectorAll('input, textarea');
+              copy.querySelectorAll('input, textarea').forEach((el, i) => { if (isSecret(live[i])) { el.removeAttribute('value'); el.textContent = ''; } });
+              return copy.outerHTML.slice(0, max);
+            },
+            // up to 50 elements matching `selector`, with uids other tools take; `attribute` never of a secret field, nor of any field when `bare`
+            locate: (selector, attribute, bare) => JSON.stringify([...document.querySelectorAll(selector)].slice(0, 50).map(el => {
+              const r = role(el), row = { uid: uid(el), role: r, name: name(el, r).slice(0, 200), visible: !hidden(el) };
+              const field = ['input', 'textarea', 'select'].includes(el.localName);
+              if (attribute) row[attribute] = isSecret(el) || bare && field ? '[secret]' : el.getAttribute(attribute);
+              return row;
+            })),
+            // a frame's own outline, or null when it holds a sign-in or payment field
+            frame: (controls, max, bare) => holdsSecret() ? null : snapshot(controls, null, max, bare, true),
+            // focuses and selects text field `id` for native typing; '' for any other element
+            focusText: (id) => {
+              const el = element(id);
+              if (isSecret(el)) throw new Error(SECRET);
+              if (!isField(el) && !el.isContentEditable) return '';
+              el.focus?.({ preventScroll: true });
+              if (isField(el)) el.select?.(); else el.ownerDocument.getSelection().selectAllChildren(el);
+              return describe(el);
+            },
+            typable: () => describe(focusedField()),
+            keyable: (key, modifiers) => describe(keyTarget(key, modifiers)),
+            secretFocused: () => { const el = active(); return el?.localName === 'iframe' || isSecret(el); },
+            // the address of the link `id` is or sits in, else ''
+            link: (id) => element(id).closest('a[href], area[href]')?.href ?? '',
             // where the agent is about to act, as "x y" in the viewport, the focused element when `id` is empty
             aim: (id) => {
               const el = id ? element(id) : active();
-              if (!el || el === document.body) return '';
-              const p = pointAt(el);
-              return `${p.clientX} ${p.clientY}`;
+              if (!el || el === el.ownerDocument.body) return '';
+              const p = pointAt(el), at = framed(el, { x: p.clientX, y: p.clientY });
+              return `${at.x} ${at.y}`;
+            },
+            // the element's box in the top viewport, scrolled into view, as "x y width height"
+            rect: (id) => {
+              const el = element(id);
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              const r = el.getBoundingClientRect(), at = framed(el, { x: r.left, y: r.top });
+              return `${at.x} ${at.y} ${r.width} ${r.height}`;
             },
             // the focused element when `id` is empty
             describe: (id, enters) => {

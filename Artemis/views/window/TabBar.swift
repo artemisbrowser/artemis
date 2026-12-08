@@ -52,7 +52,7 @@ struct TabBar: View {
         switch drop.target {
         case .favourites:
             let start = TrafficLightMount.width + 6
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                 .strokeBorder(accent, lineWidth: 1.5)
                 .frame(width: max(drop.spaceBall.lowerBound - barX - start - 4, BarFavourite.side), height: BarFavourite.side)
                 .offset(x: start, y: (Self.height - BarFavourite.side) / 2)
@@ -140,7 +140,7 @@ private struct BarPin: View {
             BarFavicon(tab: tab)
                 .frame(width: BarFavourite.side - 6, height: BarFavourite.side - 6)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         .fill(ink.opacity(isSelected && tab.isOffPinnedURL && iconHovering ? 0.12 : 0)))
                 .contentShape(Rectangle())
                 .onHover { iconHovering = $0 }
@@ -149,7 +149,7 @@ private struct BarPin: View {
             if isSelected {
                 if tab.isOffPinnedURL { OffHomeSlash().scaleEffect(0.8) }
                 Text(tab.badgedTitle)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.callout.weight(.medium))
                     .foregroundStyle(ink.opacity(0.9))
                     .lineLimit(1)
                     .frame(maxWidth: Self.maxTitle, alignment: .leading)
@@ -195,7 +195,7 @@ private struct BarPinnedFolder: View {
 
     var body: some View {
         Image(systemName: folder.isExpanded ? "folder.fill" : "folder")
-            .font(.system(size: 13, weight: .medium))
+            .font(.body.weight(.medium))
             .foregroundStyle(ink.opacity(0.75))
             .frame(width: BarFavourite.side, height: BarFavourite.side)
             .barHighlight(selected: false, hovering: isHovering)
@@ -231,7 +231,7 @@ private struct BarFavicon: View {
         Group {
             if let favicon = tab.favicon {
                 Image(nsImage: favicon).resizable().scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
             } else {
                 Image(systemName: "globe").resizable().scaledToFit().foregroundStyle(ink.opacity(0.6))
             }
@@ -249,7 +249,7 @@ private struct BarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.body.weight(.semibold))
                 .modifier(ChromeButtonFace(isHovering: isHovering, boxSize: BarFavourite.side))
         }
         .buttonStyle(.plain)
@@ -271,7 +271,7 @@ private struct BarHighlight: ViewModifier {
     let hovering: Bool
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
         content
             .background {
                 if selected {

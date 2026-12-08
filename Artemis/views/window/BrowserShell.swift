@@ -52,12 +52,14 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
     let cause: Cause
     let revealDuration: Double
     let sidebarScroll: SidebarScroll
+    let onMiddleClick: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(cause: cause) }
 
     func makeNSView(context: Context) -> ShellView<Sidebar, Content, Panel> {
         let view = ShellView(sidebar: sidebar, content: content, panel: panel)
         view.sidebarHost.scroll = sidebarScroll
+        view.sidebarHost.onMiddleClick = onMiddleClick
         view.move(to: placement, mirrored: context.environment.layoutDirection == .rightToLeft, spring: nil)
         return view
     }
@@ -286,6 +288,13 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
     weak var scroll: SidebarScroll?
 
     override func scrollWheel(with event: NSEvent) { scroll?.wheel(event) }
+
+    var onMiddleClick: (() -> Void)?
+
+    override func otherMouseUp(with event: NSEvent) {
+        super.otherMouseUp(with: event)
+        if event.buttonNumber == 2 { onMiddleClick?() }
+    }
 }
 
 /// One value moving toward its target on a spring, sampled by time. A retarget

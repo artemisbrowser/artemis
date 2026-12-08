@@ -291,7 +291,7 @@ struct ScoutView: View {
         webView.takeSnapshot(with: config) { image, _ in
             isSampling = false
             guard let columns = image?.columnColors(Self.stopCount) else { return }
-            withAnimation(.easeInOut(duration: 0.25)) {
+            withAnimation(Motion.fade) {
                 sampledStops = columns.map(Color.init(nsColor:))
             }
         }
@@ -444,7 +444,7 @@ private struct ScoutGlass: View {
             VisualEffectView(material: .hudWindow, blending: .behindWindow)
             // a gradient-painted stroke rasterises a window-sized bitmap; a masked plain one draws none
             RoundedRectangle(cornerRadius: WindowChrome.outerWindowRadius, style: .continuous)
-                .strokeBorder(.white, lineWidth: 1)
+                .strokeBorder(.contrast, lineWidth: 1)
                 .mask(LinearGradient(colors: [.white.opacity(0.35), .white.opacity(0.06), .clear],
                     startPoint: .top, endPoint: .bottom))
                 .allowsHitTesting(false)
@@ -545,12 +545,12 @@ struct SpaceMenuRow: View {
                     .foregroundStyle(space.appearance.accent)
                     .frame(width: 18)
                 Text(space.name)
-                    .font(.system(size: 13))
+                    .font(.body)
                     .lineLimit(1)
                 Spacer(minLength: 12)
                 if isTarget {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -559,13 +559,14 @@ struct SpaceMenuRow: View {
             .frame(height: 30)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isHovering ? 0.10 : 0))
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .animation(Motion.hover, value: isHovering)
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isTarget ? .isSelected : [])
         .onHover { isHovering = $0 }
     }
 }
@@ -588,11 +589,11 @@ private struct AppPill: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 16, height: 16)
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
                 }
                 // a title is the page's to choose, so another origin is named by its host
                 Text(away ? UrlField.displayText(for: tab) : tab.displayTitle)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.body.weight(.medium))
                     .foregroundStyle(ink.opacity(isHovering ? 1 : 0.9))
                     .lineLimit(1)
                     .truncationMode(away ? .head : .tail)
@@ -669,7 +670,7 @@ private struct ScoutPromoteButton: View {
                 SpaceGlyph(icon: space.icon, size: 12, weight: .medium)
                     .foregroundStyle(space.appearance.accent)
                 Text("Open in \(space.name)")
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(ink.opacity(isHovering ? 1 : 0.9))
                     .lineLimit(1)
             }
@@ -734,7 +735,7 @@ private struct ScoutUrlField: View {
             .offset(y: isLoading ? -2 : 0)
             if showsExtensions { PinnedExtensionsBar() }
         }
-        .font(.system(size: 13))
+        .font(.body)
         .lineLimit(1)
         .padding(.leading, isEditing ? inset : tuck)
         .padding(.trailing, showsExtensions ? tuck : inset)
@@ -744,6 +745,7 @@ private struct ScoutUrlField: View {
         .chromeGlass(in: .capsule)
         .contentShape(Rectangle())
         .onTapGesture { if !isEditing { beginEditing() } }
+        .accessibilityAction(named: "Edit address") { if !isEditing { beginEditing() } }
         .animation(Motion.pop, value: isLoading)
         .animation(Motion.address, value: isEditing)
         .animation(Motion.address, value: UrlField.displayText(for: tab))
@@ -759,7 +761,7 @@ private struct ScoutUrlField: View {
             Capsule()
                 .fill(ink.opacity(0.7))
                 .frame(width: geometry.size.width * max(tab.progress, 0.04))
-                .animation(.easeOut(duration: 0.25), value: tab.progress)
+                .animation(Motion.progress, value: tab.progress)
         }
         .frame(height: 2)
         .padding(.horizontal, 14)
@@ -797,18 +799,18 @@ struct ScoutBarSetting: View {
     private var appearance: SpaceAppearance { ScoutBarAppearanceStore.load(json) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Frame")
-                Spacer()
-                ScoutBarSwatch(style: style, appearance: appearance)
-                    .contentShape(.circle)
-                    .onTapGesture { showEditor.toggle() }
-                    .popover(isPresented: $showEditor, arrowEdge: .bottom) { ScoutBarEditor() }
-            }
-            Text("How Scout's frame is painted. Dynamic follows the colours of the open page.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        HStack {
+            Text("Frame")
+            InfoButton("How Scout's frame is painted. Dynamic follows the colours of the open page.")
+            Spacer()
+            ScoutBarSwatch(style: style, appearance: appearance)
+                .contentShape(.circle)
+                .onTapGesture { showEditor.toggle() }
+                .accessibilityElement()
+                .accessibilityLabel("Frame")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { showEditor.toggle() }
+                .popover(isPresented: $showEditor, arrowEdge: .bottom) { ScoutBarEditor() }
         }
     }
 }
@@ -844,7 +846,7 @@ private struct ScoutBarSwatch: View {
                 center: .center)
         case .space:
             Color.secondary.opacity(0.3)
-                .overlay(Image(systemName: "square.stack.fill").font(.system(size: 11)).foregroundStyle(.secondary))
+                .overlay(Image(systemName: "square.stack.fill").font(.subheadline).foregroundStyle(.secondary))
         }
     }
 }
@@ -878,15 +880,12 @@ struct FrameEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            GlassSegmented(
-                options: ScoutBarStyle.allCases.map { ($0, $0.label) },
-                selection: styleBinding)
-                .frame(maxWidth: .infinity, alignment: .center)
+            GlassSegments(title: "Style", selection: styleBinding, options: ScoutBarStyle.allCases.map { ($0, $0.label) })
 
             switch style {
             case .solid:
                 HStack {
-                    Text("Colour").font(.system(size: 13)).foregroundStyle(.primary.opacity(0.7))
+                    Text("Colour").font(.body).foregroundStyle(.primary.opacity(0.7))
                     Spacer()
                     ColorSwatchPicker(color: solidBinding)
                 }
@@ -895,19 +894,17 @@ struct FrameEditor: View {
                 MeshEditor(appearance: $appearance, canvasHeight: 60)
             case .glass:
                 Text("The frame stays translucent over the desktop behind it.")
-                    .font(.system(size: 12)).foregroundStyle(.primary.opacity(0.55))
+                    .font(.callout).foregroundStyle(.primary.opacity(0.55))
             case .dynamic:
                 Text("The frame takes the open page's colours and follows them as you scroll.")
-                    .font(.system(size: 12)).foregroundStyle(.primary.opacity(0.55))
+                    .font(.callout).foregroundStyle(.primary.opacity(0.55))
             case .space:
                 Text(spaceInfo)
-                    .font(.system(size: 12)).foregroundStyle(.primary.opacity(0.55))
+                    .font(.callout).foregroundStyle(.primary.opacity(0.55))
             }
 
             if style == .solid || style == .gradient {
-                Text("PRESETS")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.45))
+                Text("Presets").font(.body).foregroundStyle(.secondary)
                 ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(SpacePreset.all) { preset in
@@ -981,9 +978,9 @@ private struct ScoutPresetSwatch: View {
             }
         }
         .frame(width: 46, height: 30)
-        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                 .stroke(.white.opacity(0.12), lineWidth: 1))
     }
 }

@@ -128,9 +128,9 @@ private struct QuickLaunchView: View {
             }
         }
         .background(.regularMaterial)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.panel, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.panel, style: .continuous)
                 .strokeBorder(.primary.opacity(0.08), lineWidth: 1)
         )
         .frame(maxHeight: .infinity, alignment: .top)
@@ -147,24 +147,20 @@ private struct QuickLaunchView: View {
     private var field: some View {
         HStack(spacing: 12) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
+                .font(.title3.weight(.medium))
                 .foregroundStyle(.secondary)
             TextField("Search or Enter URL…", text: $input)
                 .textFieldStyle(.plain)
-                .font(.system(size: 19))
+                .font(.title)
                 .focused($isFocused)
                 .onSubmit(openSelection)
                 .onKeyPress(.upArrow) { move(-1) }
                 .onKeyPress(.downArrow) { move(1) }
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 24, height: 24)
-                    .background(Circle().fill(.primary.opacity(0.08)))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Close")
+            Button("Close", systemImage: "xmark", action: onClose)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .tooltip("Close", keys: ["esc"])
         }
         .padding(.horizontal, 20)
         .frame(height: 62)
@@ -213,11 +209,11 @@ private struct QuickLaunchRow: View {
             icon
                 .frame(width: 26, height: 26)
             Text(row.title)
-                .font(.system(size: 14, weight: .medium))
+                .font(.body.weight(.medium))
                 .lineLimit(1)
             if let host = row.host {
                 Text("— \(host)")
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -226,11 +222,11 @@ private struct QuickLaunchRow: View {
         .padding(.horizontal, 12)
         .frame(height: 46)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.inner(Radius.panel, padding: 8), style: .continuous)
                 .fill(isSelected ? Color.accentColor.opacity(0.85) : .clear)
         )
         .foregroundStyle(isSelected ? Color.white : Color.primary)
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.inner(Radius.panel, padding: 8), style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(row.title)
         .accessibilityValue(row.host ?? "")

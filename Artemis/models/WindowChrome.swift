@@ -12,8 +12,8 @@ enum WindowChrome {
     static let sidebarOnRightKey = "sidebarOnRight"
     static var isSidebarOnRight: Bool { UserDefaults.standard.bool(forKey: sidebarOnRightKey) }
     static let tabsOnTopKey = "tabsOnTop"
-    /// the Top layout is parked: never offered, and a stored Top lays out a sidebar. self-tests turn it on
-    nonisolated(unsafe) static var offersTop = false
+    /// the Top layout is offered only in Fin's own build; elsewhere a stored Top lays out a sidebar
+    nonisolated(unsafe) static var offersTop = Updates.buildChannel == nil
     static func allowsTop(_ stored: Bool) -> Bool { stored && offersTop }
     static var tabLayout: TabLayout {
         TabLayout(onTop: UserDefaults.standard.bool(forKey: tabsOnTopKey), onRight: isSidebarOnRight)

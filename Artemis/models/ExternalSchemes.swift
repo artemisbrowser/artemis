@@ -17,7 +17,7 @@ enum ExternalSchemes {
 
     /// schemes never handed out, whatever the user clicks
     private static let blocked: Set<String> = [
-        "x-apple-helpbasic", "help", "ftp", "afp", "smb", "vnc", "ssh", "telnet", "x-man-page",
+        "x-apple-helpbasic", "help", "ftp", "afp", "smb", "cifs", "nfs", "vnc", "ssh", "telnet", "x-man-page",
         "applescript", "shortcuts", "x-apple.systempreferences", "settings-navigation",
     ]
 

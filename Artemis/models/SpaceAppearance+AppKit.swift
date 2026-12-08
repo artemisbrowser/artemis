@@ -26,6 +26,9 @@ extension SpaceAppearance {
         return Color(hue: Double(h), saturation: Double(min(s, 0.75)), brightness: 0.92)
     }
 
+    /// the accent for marks drawn on the backdrop; on a light one it gives way to the ink
+    var backdropMark: Color { chromeInk == .white ? accent : chromeInk }
+
     /// linear blend in sRGB; `t` is clamped to 0…1
     static func blend(_ a: Color, _ b: Color, _ t: Double) -> Color {
         let t = min(max(t, 0), 1)

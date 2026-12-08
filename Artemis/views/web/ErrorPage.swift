@@ -83,5 +83,7 @@ struct ErrorPage: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // the buttons sit on the card too
+        .environment(\.colorScheme, ink == .white ? .dark : .light)
     }
 }

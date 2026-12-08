@@ -290,7 +290,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         }
     }
 
-    /// grants exactly what the user agreed to, nothing broader
+    /// grants exactly what the user agreed to, nothing broader, and never a file page
     @MainActor
     private func grantRequestedAccess(for ext: InstalledExtension, in profile: UUID) {
         let context = ext.context(in: profile)
@@ -300,6 +300,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         }
         for pattern in ext.consentedMatchPatterns {
             context.setPermissionStatus(status, for: pattern)
+        }
+        for name in ext.extraPermissions { context.setPermissionStatus(status, for: .init(rawValue: name)) }
+        // after the grants, so a manifest naming file pages exactly can't re-grant them
+        if let files = try? WKWebExtension.MatchPattern(string: "file:///*") {
+            context.setPermissionStatus(.deniedExplicitly, for: files)
         }
         askAboutScriptSites(ext)
     }
@@ -314,10 +319,10 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard ext.scriptSitesAllowed == nil, !unlisted.isEmpty, askingAboutScriptSites.insert(ext.id).inserted
         else { return }
         Task {
-            let allowed = await askToEscalate(ext, items: unlisted.map(\.string).sorted(), kind: "sites")
+            let answer = await askToEscalate(ext, items: unlisted.map(\.string).sorted(), kind: .sites)
             askingAboutScriptSites.remove(ext.id)
-            guard let current = installed.first(where: { $0.id == ext.id }) else { return }
-            current.scriptSitesAllowed = allowed
+            guard let answer, let current = installed.first(where: { $0.id == ext.id }) else { return }
+            current.scriptSitesAllowed = answer == .allow
             persist()
             for profile in current.contexts.keys { grantRequestedAccess(for: current, in: profile) }
         }
@@ -594,7 +599,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     @MainActor
     @discardableResult
     private func openTab(_ url: URL?, for context: WKWebExtensionContext?, select: Bool = true) -> BrowserTab? {
-        guard let manager = BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed ?? tabManager
+        guard let manager = BrowserWindows.shared.browserOrSeed ?? tabManager
         else { return nil }
         let profile = context?.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
         let home = profile.flatMap { id in
@@ -620,7 +625,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     private func installCommandKeyMonitor() {
         guard commandMonitor == nil else { return }
         commandMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isMasterEnabled, let window = BrowserWindows.shared.current ?? self.tabManager,
+            guard let self, self.isMasterEnabled, Shortcuts.shared.recording == nil, let window = BrowserWindows.shared.current ?? self.tabManager,
                 event.modifierFlags.intersection([.command, .control, .option]) != []
             else { return event }
             let profile = self.currentProfile
@@ -741,7 +746,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             ExtensionRecord(
                 id: $0.id, source: $0.source, isEnabled: $0.isEnabled, isPinned: $0.isPinned,
                 profiles: Array($0.profiles), allowsIncognito: $0.allowsIncognito,
-                scriptSitesAllowed: $0.scriptSitesAllowed)
+                scriptSitesAllowed: $0.scriptSitesAllowed, extraPermissions: $0.extraPermissions,
+                extraSites: $0.extraSites, refusesMoreSites: $0.refusesMoreSites)
         } + unrestored
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: Self.recordsKey)
@@ -784,6 +790,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
                 installedExt.seedsFromDefault = record.profiles == nil
                 installedExt.allowsIncognito = record.allowsIncognito ?? false
                 installedExt.scriptSitesAllowed = record.scriptSitesAllowed
+                installedExt.extraPermissions = record.extraPermissions ?? []
+                installedExt.extraSites = record.extraSites ?? []
+                installedExt.refusesMoreSites = record.refusesMoreSites ?? false
                 installed.append(installedExt)
                 unrestored.removeAll { $0.id == record.id }
             } catch {
@@ -906,6 +915,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         next.allowsIncognito = ext.allowsIncognito
         next.seedsFromDefault = ext.seedsFromDefault
         next.scriptSitesAllowed = ext.scriptSitesAllowed
+        next.extraPermissions = ext.extraPermissions
+        next.extraSites = ext.extraSites
+        next.refusesMoreSites = ext.refusesMoreSites
         installed[index] = next
         for profile in next.profiles { load(next, in: profile) }
         return .updated
@@ -1045,15 +1057,12 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.webExtension.requestedPermissions
-        let extra = permissions.subtracting(declared)
-        guard !extra.isEmpty else { return (permissions, nil) }
-        let allowed = await askToEscalate(
-            ext, items: extra.map(\.rawValue).sorted(), kind: "capabilities")
-        return (allowed ? permissions : permissions.intersection(declared), nil)
+        await escalate(ext, from: context, items: permissions.map(\.rawValue), kind: .capabilities)
+        return (permissions.filter { ext.holds($0.rawValue) }, nil)
     }
 
-    /// the same escalation, for host access an extension asks for at runtime
+    /// a page the extension reached for outside its grants: one question per site, or per optional
+    /// pattern of its manifest covering the site
     func webExtensionController(
         _ controller: WKWebExtensionController,
         promptForPermissionToAccess urls: Set<URL>,
@@ -1063,14 +1072,14 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let declared = ext.consentedMatchPatterns
-        let extra = urls.filter { url in !declared.contains { $0.matches(url) } }
         // its content scripts' sites are asked about once, never page by page
-        let unasked = extra.filter { url in !ext.scriptMatchPatterns.contains { $0.matches(url) } }
-        guard !unasked.isEmpty else { return (urls.subtracting(extra), nil) }
-        let allowed = await askToEscalate(
-            ext, items: unasked.map(\.absoluteString).sorted(), kind: "sites")
-        return (urls.subtracting(extra).union(allowed ? unasked : []), nil)
+        let wanted = urls.filter { url in !ext.scriptMatchPatterns.contains { $0.matches(url) } }.compactMap { url in
+            ext.webExtension.optionalPermissionMatchPatterns.first { $0.matches(url) }
+                ?? url.host().flatMap { try? WKWebExtension.MatchPattern(scheme: "*", host: $0, path: "/*") }
+        }
+        await escalate(ext, from: context, items: Set(wanted.map(\.string)).sorted(), kind: .pages)
+        let consented = ext.consentedMatchPatterns
+        return (urls.filter { url in consented.contains { $0.matches(url) } }, nil)
     }
 
     func webExtensionController(
@@ -1082,39 +1091,102 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let ext = owner(of: context) else {
             return ([], nil)
         }
-        let extra = matchPatterns.subtracting(ext.consentedMatchPatterns)
-        let unasked = extra.subtracting(ext.scriptMatchPatterns)
-        guard !unasked.isEmpty else { return (matchPatterns.subtracting(extra), nil) }
-        let allowed = await askToEscalate(
-            ext, items: unasked.map(\.string).sorted(), kind: "sites")
-        return (matchPatterns.subtracting(extra).union(allowed ? unasked : []), nil)
+        await escalate(
+            ext, from: context, items: matchPatterns.subtracting(ext.scriptMatchPatterns).map(\.string).sorted(),
+            kind: .sites)
+        return (matchPatterns.filter { ext.holds($0.string) }, nil)
     }
 
-    /// the escalation alert; Deny is the default button
+    enum EscalationKind {
+        case capabilities, sites
+        /// sites it reached for without asking: "Don't Allow" covers every later one
+        case pages
+    }
+
+    enum EscalationAnswer { case deny, allow, everywhere }
+
+    /// one question at a time per extension
+    @ObservationIgnored private var escalating: [String: Task<Void, Never>] = [:]
+
+    /// asks about the `items` not yet held and records the answer for every profile. only the instance
+    /// in the profile the user is in asks; another profile's is refused with nothing recorded
     @MainActor
-    private func askToEscalate(_ ext: InstalledExtension, items: [String], kind: String) async -> Bool {
+    private func escalate(
+        _ ext: InstalledExtension, from context: WKWebExtensionContext, items: [String], kind: EscalationKind
+    ) async {
+        while let earlier = escalating[ext.id] { await earlier.value }
+        let open = items.filter { !ext.holds($0) }
+        guard !open.isEmpty, !(kind == .pages && ext.refusesMoreSites), ext.contexts[currentProfile] === context
+        else { return }
+        let task = Task { @MainActor in
+            defer { escalating[ext.id] = nil }
+            guard let answer = await askToEscalate(ext, items: open, kind: kind),
+                installed.contains(where: { $0 === ext })
+            else { return }
+            switch answer {
+            case .deny: ext.refusesMoreSites = ext.refusesMoreSites || kind == .pages
+            case .allow where kind == .capabilities: ext.extraPermissions.formUnion(open)
+            case .allow: ext.extraSites.formUnion(open)
+            case .everywhere: ext.extraSites.insert("*://*/*")
+            }
+            persist()
+            for profile in ext.contexts.keys { grantRequestedAccess(for: ext, in: profile) }
+        }
+        escalating[ext.id] = task
+        await task.value
+    }
+
+    /// forgets every answer given since the install
+    @MainActor
+    func resetExtraAccess(_ ext: InstalledExtension) {
+        for context in ext.contexts.values {
+            for name in ext.extraPermissions { context.setPermissionStatus(.unknown, for: .init(rawValue: name)) }
+            for pattern in ext.extraSites.compactMap({ try? WKWebExtension.MatchPattern(string: $0) }) {
+                context.setPermissionStatus(.unknown, for: pattern)
+            }
+        }
+        ext.extraPermissions = []
+        ext.extraSites = []
+        ext.refusesMoreSites = false
+        persist()
+    }
+
+    /// the escalation sheet on the focused window, "Don't Allow" its default button; nil when there is
+    /// no window to ask in
+    @MainActor
+    private func askToEscalate(_ ext: InstalledExtension, items: [String], kind: EscalationKind) async
+        -> EscalationAnswer?
+    {
         #if ARTEMIS_LAB
             // the lab answers from launch: extensions it left installed ask before its run starts
             escalationsAskedForTesting += 1
-            if let stubbed = escalationAnswerForTesting ?? (ExtensionLab.isRequested ? true : nil) { return stubbed }
+            if let stubbed = escalationAnswerForTesting ?? (ExtensionLab.isRequested ? .allow : nil) { return stubbed }
         #endif
+        let windows = BrowserWindows.shared
+        guard let window = windows.current.flatMap(windows.window(of:)) else { return nil }
         let listed = items.prefix(12).joined(separator: "\n")
         let more = items.count > 12 ? "\n… and \(items.count - 12) more" : ""
         let alert = NSAlert()
         alert.messageText = "“\(ext.name)” wants more access."
         alert.informativeText =
-            "It is asking for \(kind) you didn't agree to when you installed it:\n\n"
-            + listed + more
+            "It is asking for \(kind == .capabilities ? "capabilities" : "sites") you didn't agree to when you installed it:\n\n"
+            + listed + more + (kind == .pages ? "\n\nDon't Allow also stops it asking about other sites." : "")
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Deny")
+        if let icon = ext.icon(size: 64) { alert.icon = icon }
+        alert.addButton(withTitle: "Don't Allow")
         alert.addButton(withTitle: "Allow")
-        return alert.runModal() == .alertSecondButtonReturn
+        if kind == .pages { alert.addButton(withTitle: "Allow on Every Site") }
+        switch await alert.beginSheetModal(for: window) {
+        case .alertSecondButtonReturn: return .allow
+        case .alertThirdButtonReturn: return .everywhere
+        default: return .deny
+        }
     }
 
     #if ARTEMIS_LAB
-        /// answers the escalation alert in place of the modal
-        @ObservationIgnored var escalationAnswerForTesting: Bool?
-        /// how many times the escalation alert would have shown
+        /// answers the escalation sheet in place of the user
+        @ObservationIgnored var escalationAnswerForTesting: EscalationAnswer?
+        /// how many times the escalation sheet would have shown
         @ObservationIgnored var escalationsAskedForTesting = 0
     #endif
 

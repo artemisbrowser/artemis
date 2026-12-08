@@ -13,10 +13,10 @@ struct StrengthMeter: View {
         let strength = PasswordStrength(password, words: words)
         let (title, color): (String, Color) =
             switch strength {
-            case .weak: ("Weak", .red)
-            case .fair: ("Fair", .orange)
+            case .weak: ("Weak", .error)
+            case .fair: ("Fair", .warning)
             case .good: ("Good", .yellow)
-            case .strong: ("Strong", .green)
+            case .strong: ("Strong", .success)
             }
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 3) {

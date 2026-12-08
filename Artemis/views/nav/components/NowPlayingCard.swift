@@ -67,7 +67,7 @@ private struct Bar: View {
                 HStack(spacing: 8) {
                     favicon
                     Text(media.title.isEmpty ? tab.displayTitle : media.title)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundStyle(ink)
                         .lineLimit(1)
                         .truncationMode(.tail)
@@ -120,7 +120,7 @@ private struct Bar: View {
             Image(nsImage: favicon)
                 .resizable().scaledToFit()
                 .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: 12))

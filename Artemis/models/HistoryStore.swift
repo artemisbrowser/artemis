@@ -54,7 +54,7 @@ nonisolated struct HistoryEntry: Codable, Identifiable {
     /// there, halving every 30 days
     func frecency(now: Date) -> Double {
         let days = max(0, now.timeIntervalSince(lastVisited) / 86400)
-        return (Double(visitCount) + 3 * Double(typedCount)) * pow(2, -days / 30)
+        return max(0, Double(visitCount) + 3 * Double(typedCount)) * pow(2, -days / 30)
     }
 
     private mutating func reindex() {
@@ -273,12 +273,12 @@ final class HistoryStore {
 
     private func scheduleSave() {
         saveTask?.cancel()
-        let snapshot = entries
-        let takenAt = AppStorageLocation.snapshotTime()
         let url = fileURL
-        saveTask = Task {
+        saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = self.entries
+            let takenAt = AppStorageLocation.snapshotTime()
             await Task.detached(priority: .utility) {
                 if let data = try? JSONEncoder().encode(snapshot) {
                     AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)

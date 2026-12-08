@@ -8,7 +8,7 @@ import AppKit
 // operation its AppleScript counterpart does, and none can reach incognito.
 
 enum IntentFailure: Error, CustomLocalizedStringResourceConvertible {
-    case noWindow, unsupportedURL, notFound, locked
+    case noWindow, unsupportedURL, notFound, locked, concealed
 
     var localizedStringResource: LocalizedStringResource {
         switch self {
@@ -16,6 +16,7 @@ enum IntentFailure: Error, CustomLocalizedStringResourceConvertible {
         case .unsupportedURL: "Artemis only opens web and file addresses."
         case .notFound: "Artemis couldn't find that."
         case .locked: "That space is locked."
+        case .concealed: "Artemis filled a saved password or code for an agent on this page, so Shortcuts can't read it."
         }
     }
 }
@@ -213,7 +214,10 @@ struct GetCurrentPageIntent: AppIntent {
         await page.wake()
         // again once awake: the wake can take 15 s, and the space may lock meanwhile
         guard Scripting.tabs(incognito: false).contains(where: { $0 === page }) else { throw IntentFailure.notFound }
-        return .result(value: await PageEntity(page))
+        guard !page.holdsAgentFill else { throw IntentFailure.concealed }
+        let entity = await PageEntity(page)
+        guard !page.holdsAgentFill else { throw IntentFailure.concealed }
+        return .result(value: entity)
     }
 }
 

@@ -112,6 +112,9 @@ final class BrowserWindows {
         if let current, current.kind == .main { return current }
         return mainManagers.first
     }
+
+    /// `browserScope`, or the seed while no browser window is open
+    var browserOrSeed: TabManager? { browserScope ?? seed }
 }
 
 /// registers the window's manager so menu commands can find it

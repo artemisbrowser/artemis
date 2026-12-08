@@ -11,6 +11,7 @@ extension Addons.ID {
         case .webApps: "Web apps"
         case .intelligence: "Intelligence"
         case .agent: "Agent"
+        case .capture: "Capture"
         }
     }
     var symbol: String {
@@ -20,6 +21,7 @@ extension Addons.ID {
         case .webApps: "app.badge.fill"
         case .intelligence: "sparkles"
         case .agent: "cursorarrow.rays"
+        case .capture: "camera.viewfinder"
         }
     }
     var detail: String {
@@ -29,6 +31,7 @@ extension Addons.ID {
         case .webApps: "Give a site its own window and Dock icon, from File › Install as App."
         case .intelligence: "Ask about the page you're on, tidy tab names and more, on Apple's model or your own."
         case .agent: "An agent that works in your tabs when you ask, and lets Claude Code or Codex drive Artemis."
+        case .capture: "Screenshot a page, an element or an area, then mark it up, redact it and export it."
         }
     }
     /// what the store's detail view lists it adding
@@ -39,6 +42,11 @@ extension Addons.ID {
         case .webApps: ["File › Install as App gives a site its own window.", "Each one gets a Dock icon, with its unread badge."]
         case .intelligence: ["Ask about the page you're on.", "Tidy long tab names.", "Runs on Apple's on-device model, or a model you add."]
         case .agent: ["Ask it to do something in your tabs and watch it work.", "Lets Claude Code or Codex drive Artemis."]
+        case .capture:
+            [
+                "Capture an element, an area or the full page, on ⇧⌘2.", "Arrows, text, counters, blur, spotlight and crop, each on one key.",
+                "Finds emails, cards and keys on this Mac and covers them.", "Export as PNG, JPEG, HEIC or PDF, to a size limit.",
+            ]
         }
     }
     /// "Included", or what adding it downloads
@@ -53,6 +61,7 @@ extension Addons.ID {
         case .webApps: .webAppsAddon
         case .intelligence: .intelligenceAddon
         case .agent: .agentAddon
+        case .capture: .captureAddon
         }
     }
 }
@@ -94,7 +103,7 @@ struct AddonsSettings: View {
             }
             if addons.stale {
                 Text("Couldn't check for add-on updates lately. The add-ons you have keep working.")
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(.secondary)
             }
         }
@@ -108,7 +117,7 @@ struct AddonsSettings: View {
 /// the add-on in use, else its symbol on a tint
 struct AddonScreenshot: View {
     let id: Addons.ID
-    var radius: CGFloat = 10
+    var radius: CGFloat = Radius.row
 
     var body: some View {
         Color.clear
@@ -139,12 +148,13 @@ private struct AddonTile: View {
                 VStack(alignment: .leading, spacing: 8) {
                     AddonScreenshot(id: id)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(id.title).font(.system(size: 13, weight: .semibold))
+                        Text(id.title).font(.body.weight(.semibold))
                         Text(addons.failure(id) ?? id.detail)
                             .font(.caption)
-                            .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                            .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.error) : AnyShapeStyle(.secondary))
                             .lineLimit(2, reservesSpace: true)
                     }
+                    .padding(.horizontal, 6)
                 }
                 .contentShape(.rect)
             }
@@ -155,9 +165,11 @@ private struct AddonTile: View {
                 Spacer(minLength: 8)
                 AddonButton(id: id)
             }
+            .padding([.horizontal, .bottom], 6)
         }
-        .padding(10)
-        .background(.primary.opacity(0.05), in: .rect(cornerRadius: 14, style: .continuous))
+        // the picture sits card − row from the edge, so its corners nest in the card's
+        .padding(Radius.card - Radius.row)
+        .background(.primary.opacity(0.05), in: .rect(cornerRadius: Radius.card, style: .continuous))
     }
 }
 
@@ -169,9 +181,9 @@ struct AddonDetail: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            AddonScreenshot(id: id, radius: 14)
+            AddonScreenshot(id: id, radius: Radius.card)
             HStack(alignment: .firstTextBaseline) {
-                Text(id.title).font(.system(size: 20, weight: .bold))
+                Text(id.title).font(.title.bold())
                 Spacer()
                 AddonButton(id: id)
             }
@@ -180,9 +192,9 @@ struct AddonDetail: View {
                     Label(point, systemImage: "checkmark").labelStyle(PointStyle())
                 }
             }
-            .font(.system(size: 13))
+            .font(.body)
             if let failure = addons.failure(id) {
-                Text(failure).font(.system(size: 12)).foregroundStyle(.red)
+                Text(failure).font(.callout).foregroundStyle(.error)
             }
             HStack {
                 Text(id.footnote).font(.caption).foregroundStyle(.tertiary)
@@ -197,7 +209,7 @@ struct AddonDetail: View {
     private struct PointStyle: LabelStyle {
         func makeBody(configuration: Configuration) -> some View {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                configuration.icon.font(.system(size: 11, weight: .bold)).foregroundStyle(.tint)
+                configuration.icon.font(.subheadline.weight(.bold)).foregroundStyle(.tint)
                 configuration.title
             }
         }
@@ -208,6 +220,7 @@ struct AddonDetail: View {
 struct AddonButton: View {
     let id: Addons.ID
     @State private var addons = Addons.shared
+    @State private var removing = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -216,10 +229,10 @@ struct AddonButton: View {
             } else if addons.failed.contains(id), Addons.added.contains(id) {
                 Button("Try Again") { Task { await addons.update() } }
                     .accessibilityLabel("Try adding \(id.title) again")
-                Button("Remove") { addons.uninstall(id) }
+                Button("Remove", role: .destructive) { removing = true }
                     .accessibilityLabel("Remove \(id.title)")
             } else if addons.installed.contains(id) {
-                Button("Remove") { addons.uninstall(id) }
+                Button("Remove", role: .destructive) { removing = true }
                     .accessibilityLabel("Remove \(id.title)")
             } else {
                 Button("Install") { Task { await addons.install(id) } }
@@ -229,5 +242,8 @@ struct AddonButton: View {
         }
         .buttonStyle(.glass)
         .controlSize(.small)
+        .confirmationDialog("Remove \(id.title)?", isPresented: $removing) {
+            Button("Remove", role: .destructive) { addons.uninstall(id) }
+        }
     }
 }

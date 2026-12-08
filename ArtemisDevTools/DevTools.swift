@@ -12,7 +12,7 @@ import WebKit
 @objc private protocol WKInspectorSPI {
     func show()
     func close()
-    func detach()
+    func attach()
     var isVisible: Bool { get }
 }
 
@@ -51,9 +51,9 @@ final class DevTools: ArtemisAddon {
         guard let inspector = Self.inspector(page) else { return }
         if inspector.isVisible { return close(page) }
         page.isInspectable = true
+        // attached before it shows, it opens docked under the page and never as a window of its own
+        inspector.attach()
         inspector.show()
-        // a docked inspector never paints inside the rounded card
-        inspector.detach()
         open = open.filter { $0.page != nil && $0.page !== page } + [WeakPage(page: page)]
     }
 

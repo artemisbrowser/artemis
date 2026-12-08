@@ -148,7 +148,8 @@ private struct FilterMenu: View {
                             .accessibilityLabel("Filter downloads")
                             .accessibilityValue(filter.summary ?? "All")
                             .tooltip("Filter downloads")
-                            .chromeGlass(in: shape, interactive: true)
+                            // plain glass: interactive glass a reversed morph leaves here swallows every later press
+                            .chromeGlass(in: shape)
                             .glassEffectID("filter", in: glass)
                     }
                 }
@@ -163,7 +164,7 @@ private struct FilterMenu: View {
     private var label: some View {
         let count = filter.count
         return Image(systemName: "line.3.horizontal.decrease")
-            .font(.system(size: 13, weight: .medium))
+            .font(.body.weight(.medium))
             .overlay(alignment: .topTrailing) {
                 if count > 0 {
                     Text("\(count)")
@@ -242,7 +243,7 @@ private struct FilterMenu: View {
     private func section(_ title: String, @ViewBuilder content: () -> some View) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(ink.opacity(0.55))
                 .padding(.leading, 4)
                 .accessibilityAddTraits(.isHeader)
@@ -253,8 +254,8 @@ private struct FilterMenu: View {
     private func chip(_ item: Item, _ title: String, count: Int? = nil, isOn: Bool) -> some View {
         Button { take(item) } label: {
             HStack(spacing: 4) {
-                Text(title).font(.system(size: 12, weight: .medium))
-                if let count { Text("\(count)").font(.system(size: 10)).opacity(0.55) }
+                Text(title).font(.callout.weight(.medium))
+                if let count { Text("\(count)").font(.caption).opacity(0.55) }
             }
             .foregroundStyle(ink.opacity(isOn ? 1 : 0.85))
             .padding(.horizontal, 9)
@@ -276,7 +277,7 @@ private struct FilterMenu: View {
                 Text(option.rawValue).font(.system(size: 13, weight: isOn ? .semibold : .regular))
                 Spacer(minLength: 0)
                 Image(systemName: ascending ? "arrow.up" : "arrow.down")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption.weight(.bold))
                     .opacity(isOn ? 1 : 0)
             }
             .foregroundStyle(ink.opacity(0.95))
@@ -409,7 +410,7 @@ private enum DownloadSort: String, CaseIterable, Identifiable {
 
 /// the Library's lists; a raw value is both the rail's label and what `storageKey` holds
 enum LibraryMode: String, CaseIterable {
-    case downloads = "Downloads", archive = "Archive"
+    case downloads = "Downloads", captures = "Captures", archive = "Archive"
     case history = "History"
 
     /// the list the Library opens on
@@ -419,6 +420,7 @@ enum LibraryMode: String, CaseIterable {
         switch self {
         case .archive: "archivebox"
         case .downloads: "arrow.down.circle"
+        case .captures: "camera.viewfinder"
         case .history: "clock.arrow.circlepath"
         }
     }
@@ -461,6 +463,8 @@ struct LibrarySidebar: View {
                 switch mode {
                 case .archive: archiveList
                 case .downloads: downloadsList
+                case .captures where !Addons.shared.installed.contains(.capture): downloadsList
+                case .captures: CapturesList(query: query)
                 case .history: historyList
                 }
             }
@@ -475,7 +479,7 @@ struct LibrarySidebar: View {
     private var rail: some View {
         VStack(spacing: 14) {
             Spacer(minLength: 0)
-            ForEach(LibraryMode.allCases, id: \.self) { item in
+            ForEach(LibraryMode.allCases.filter { $0 != .captures || Addons.shared.installed.contains(.capture) }, id: \.self) { item in
                 RailButton(icon: item.icon, label: item.rawValue, isActive: mode == item) {
                     if mode != item { query = "" }
                     mode = item
@@ -492,16 +496,16 @@ struct LibrarySidebar: View {
     private var searchField: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11))
+                .font(.subheadline)
                 .foregroundStyle(ink.opacity(0.5))
             TextField(
                 "Search",
                 text: $query,
-                prompt: Text("Search \(mode.rawValue)...")
+                prompt: Text("Search \(mode.rawValue)…")
                     .foregroundStyle(ink.opacity(0.45))
             )
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.body)
             .foregroundStyle(ink)
         }
         .padding(.horizontal, 14)
@@ -552,12 +556,12 @@ struct LibrarySidebar: View {
     private var downloadsList: some View {
         let visible = visibleFiles
         if files?.isEmpty == true {
-            emptyState(
-                "You haven't downloaded anything with Artemis yet!",
+            LibraryEmptyState(
+                title: "You haven't downloaded anything with Artemis yet!",
                 detail: "As soon as you do, it'll be right here.")
         } else if files != nil, visible.isEmpty {
-            emptyState(
-                "No downloads match",
+            LibraryEmptyState(
+                title: "No downloads match",
                 detail: "Try a different search or filter.")
         } else {
             filledList(visible)
@@ -582,17 +586,17 @@ struct LibrarySidebar: View {
     private var historyList: some View {
         let visible = visibleHistory
         if tabManager.history.entries(hiding: SpaceLock.shared.lockedIDs).isEmpty {
-            emptyState(
-                "No history yet",
+            LibraryEmptyState(
+                title: "No history yet",
                 detail: "Pages you visit will show up here.")
         } else if visible.isEmpty {
-            emptyState("No history matches", detail: "Try a different search.")
+            LibraryEmptyState(title: "No history matches", detail: "Try a different search.")
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Self.grouped(visible, by: \.lastVisited), id: \.0) { label, entries in
                         Text(label)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(ink.opacity(0.55))
                             .padding(.horizontal, 9)
                             .padding(.top, 10)
@@ -616,17 +620,17 @@ struct LibrarySidebar: View {
     private var archiveList: some View {
         let visible = tabManager.archive.search(query)
         if tabManager.archive.entries.isEmpty {
-            emptyState(
-                "Nothing archived yet",
+            LibraryEmptyState(
+                title: "Nothing archived yet",
                 detail: "Tabs you leave open are tidied away here after a while. Pin the ones you want to keep.")
         } else if visible.isEmpty {
-            emptyState("No archived tabs match", detail: "Try a different search.")
+            LibraryEmptyState(title: "No archived tabs match", detail: "Try a different search.")
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(Self.grouped(visible, by: \.archivedAt), id: \.0) { label, entries in
                         Text(label)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(ink.opacity(0.55))
                             .padding(.horizontal, 9)
                             .padding(.top, 10)
@@ -645,31 +649,13 @@ struct LibrarySidebar: View {
         }
     }
 
-    private func emptyState(_ title: String, detail: String) -> some View {
-        VStack(spacing: 8) {
-            Image(systemName: "shippingbox")
-                .font(.system(size: 28))
-                .foregroundStyle(ink.opacity(0.35))
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(ink.opacity(0.8))
-                .multilineTextAlignment(.center)
-            Text(detail)
-                .font(.system(size: 12))
-                .foregroundStyle(ink.opacity(0.5))
-                .multilineTextAlignment(.center)
-        }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
     private func filledList(_ visible: [DownloadFile]) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
                 ForEach(sections(visible), id: \.0) { label, sectionFiles in
                     if !label.isEmpty {
                         Text(label)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.callout.weight(.semibold))
                             .foregroundStyle(ink.opacity(0.55))
                             .padding(.horizontal, 9)
                             .padding(.top, 10)
@@ -689,7 +675,7 @@ struct LibrarySidebar: View {
 
     /// (label, items) runs in the items' order, with one calendar lookup per
     /// distinct day rather than per item
-    private static func grouped<T>(_ items: [T], by date: (T) -> Date) -> [(String, [T])] {
+    static func grouped<T>(_ items: [T], by date: (T) -> Date) -> [(String, [T])] {
         let calendar = Calendar.current
         var day = Date.distantFuture ..< Date.distantFuture
         var ordered: [(String, [T])] = []
@@ -742,6 +728,31 @@ struct LibrarySidebar: View {
     }
 }
 
+/// what a Library list shows in place of rows
+struct LibraryEmptyState: View {
+    @Environment(\.chromeInk) private var ink
+    let title: String
+    let detail: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "shippingbox")
+                .font(.system(size: 28))
+                .foregroundStyle(ink.opacity(0.35))
+            Text(title)
+                .font(.body.weight(.semibold))
+                .foregroundStyle(ink.opacity(0.8))
+                .multilineTextAlignment(.center)
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(ink.opacity(0.5))
+                .multilineTextAlignment(.center)
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 /// one item in the library's left rail: icon over a tiny label, highlighted
 /// pill when it's the active section
 private struct RailButton: View {
@@ -760,7 +771,7 @@ private struct RailButton: View {
                     .font(.system(size: 20))
                     .frame(width: 28, height: 24)
                 Text(label)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
@@ -770,7 +781,7 @@ private struct RailButton: View {
             .frame(height: 64)
             .background(RowHighlight(opacity: isActive ? 0.22 : (isHovering ? 0.09 : 0), isSelected: isActive))
             .animation(Motion.hover, value: isHovering)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .accessibilityElement(children: .combine)
             .accessibilityLabel(label)
             .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
@@ -863,12 +874,12 @@ private struct LibraryRow<Icon: View, Trailing: View>: View {
             icon().frame(width: iconSide, height: iconSide)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title.replacingOccurrences(of: " ", with: "\u{00A0}"))
-                    .font(.system(size: 13))
+                    .font(.body)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(ink)
                 Text(detail)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(ink.opacity(0.5))
@@ -880,7 +891,7 @@ private struct LibraryRow<Icon: View, Trailing: View>: View {
         .padding(.vertical, 5)
         .background(RowHighlight(opacity: isHovering ? 0.09 : 0))
         .animation(Motion.hover, value: isHovering)
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
@@ -910,10 +921,10 @@ private struct SiteFavicon: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
         } else {
             Image(systemName: "globe")
-                .font(.system(size: 12))
+                .font(.callout)
                 .foregroundStyle(ink.opacity(0.6))
         }
     }

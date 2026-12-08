@@ -81,8 +81,8 @@ struct OnboardingCards: View {
         }
         .padding(40)
         .frame(width: 720, height: 480)
-        .clipShape(.rect(cornerRadius: 32))
-        .glassEffect(.regular, in: .rect(cornerRadius: 32))
+        .clipShape(.rect(cornerRadius: Radius.stage))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.stage))
         .task {
             for engine in Self.engines + Self.moreEngines {
                 FaviconStore.shared.prefetch(host: Self.host(of: engine), profile: profile.id, isPrivate: false)
@@ -181,7 +181,7 @@ struct OnboardingCards: View {
                 }
                 if let failed = AppIconAddons.shared.failed {
                     Text("Couldn't download \(failed.label). Check your connection and try again.")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.error)
                 } else {
                     Text(icon.label)
                         .foregroundStyle(.secondary)
@@ -553,7 +553,7 @@ struct OnboardingCards: View {
                 .font(.system(.body, design: .rounded, weight: .medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .glassEffect(.regular, in: .rect(cornerRadius: 8))
+                .glassEffect(.regular, in: .rect(cornerRadius: Radius.field))
                 .gridColumnAlignment(.trailing)
             Text(meaning)
         }
@@ -581,9 +581,9 @@ private struct Tile<Icon: View>: View {
         .padding(.horizontal, 4)
         .frame(maxWidth: .infinity)
         .frame(height: 54)
-        .background(.white.opacity(isPicked ? 0.16 : 0.05), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(.white.opacity(isPicked ? 0.75 : 0), lineWidth: 1.5))
-        .contentShape(.rect(cornerRadius: 12))
+        .background(.white.opacity(isPicked ? 0.16 : 0.05), in: .rect(cornerRadius: Radius.row))
+        .overlay(RoundedRectangle(cornerRadius: Radius.row).stroke(.white.opacity(isPicked ? 0.75 : 0), lineWidth: 1.5))
+        .contentShape(.rect(cornerRadius: Radius.row))
     }
 }
 
@@ -630,7 +630,7 @@ private struct SearchSketch: View {
                 ForEach(0..<3, id: \.self) { k in
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11))
+                            .font(.subheadline)
                             .foregroundStyle(.tertiary)
                         Capsule().fill(line).frame(width: [110, 80, 96][k], height: 5)
                     }
@@ -644,8 +644,8 @@ private struct SearchSketch: View {
             .clipped()
         }
         .frame(width: 220)
-        .background(RoundedRectangle(cornerRadius: 14).fill(fill))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(line))
+        .background(RoundedRectangle(cornerRadius: Radius.card).fill(fill))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card).stroke(line))
         .animation(Motion.panel, value: suggests)
         .animation(Motion.pop, value: engine)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -709,7 +709,7 @@ private struct WindowSketch: View {
                     SiteIcon(host: site.host, name: site.name, side: 11)
                         .frame(maxWidth: .infinity)
                         .frame(height: 18)
-                        .background(fill, in: .rect(cornerRadius: 5))
+                        .background(fill, in: .rect(cornerRadius: Radius.glyph))
                         .transition(.scale.combined(with: .opacity))
                 }
                 ForEach(0..<3, id: \.self) { k in
@@ -737,7 +737,7 @@ private struct WindowSketch: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    RoundedRectangle(cornerRadius: 4).fill(line).frame(height: 40)
+                    RoundedRectangle(cornerRadius: Radius.glyph).fill(line).frame(height: 40)
                     ForEach(0..<4, id: \.self) { k in
                         Capsule().fill(line.opacity(0.7)).frame(width: [100, 80, 110, 60][k], height: 5)
                     }
@@ -746,15 +746,15 @@ private struct WindowSketch: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .background(RoundedRectangle(cornerRadius: 8).fill(fill))
-            .clipShape(.rect(cornerRadius: 8))
+            .background(RoundedRectangle(cornerRadius: Radius.field).fill(fill))
+            .clipShape(.rect(cornerRadius: Radius.field))
         }
         .padding(10)
         .frame(width: 230, height: 190)
-        .background(RoundedRectangle(cornerRadius: 14).stroke(line))
+        .background(RoundedRectangle(cornerRadius: Radius.card).stroke(line))
         .overlay(alignment: .bottomTrailing) {
             Image(systemName: "checkmark.shield.fill")
-                .font(.system(size: 26))
+                .font(.largeTitle)
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(12)
                 .opacity(blocks ? 1 : 0)
@@ -793,7 +793,7 @@ private struct AddonFan: View {
     var body: some View {
         ZStack {
             ForEach(Array(ids.prefix(3).enumerated().reversed()), id: \.element) { index, id in
-                AddonScreenshot(id: id, radius: 12)
+                AddonScreenshot(id: id, radius: Radius.card)
                     .frame(width: 300)
                     .shadow(color: .black.opacity(0.25), radius: 12, y: 6)
                     .rotationEffect(.degrees(Double(index) * 4))

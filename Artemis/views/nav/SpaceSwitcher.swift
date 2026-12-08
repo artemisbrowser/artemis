@@ -194,7 +194,7 @@ private struct SpaceIcon: View {
                     .scaleEffect(isExpanded ? 2.2 : 1)
                 if showsNumber, !isExpanded {
                     Text("\(index + 1)")
-                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(ink.opacity(0.55 + 0.45 * selectedness))
                         .transition(.opacity)
                 }
@@ -276,57 +276,87 @@ struct SpaceEditor: View {
     // `original` is the committed theme the x and a close go back to
     @State private var original = SpaceAppearance()
     @State private var grainPct = 0  // mirror of grain×100, animated for the rolling label
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                TextField("Space name", text: $name)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .modifier(EditorField())
-                    .onSubmit { commitName() }
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    IconRow(
+                        icon: Binding(get: { space.icon }, set: { tabManager.updateSpace(space, icon: $0) }),
+                        name: name
+                    ) {
+                        TextField("Space name", text: $name)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 12)
+                            .frame(height: GlassControl.height)
+                            .glassEffect(.regular, in: .capsule)
+                            .onSubmit { commitName() }
+                    }
 
-                iconSection
-                fillSection
-                if appearance.fill != .glass {
-                    grainSection
-                }
-                presetSection
-                profileSection
-                section("PRIVACY") {
-                    Toggle(
-                        "Require Touch ID to open",
-                        isOn: Binding(
-                            get: { space.requiresUnlock },
-                            set: { on in
-                                Task {
-                                    if on {
-                                        SpaceLock.shared.requireUnlock(for: space)
-                                    } else {
-                                        await SpaceLock.shared.stopRequiringUnlock(for: space)
-                                    }
-                                    tabManager.scheduleSave()
-                                }
-                            }))
-                    .font(.system(size: 12))
-                    Text("Locks again whenever Artemis is in the background.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.primary.opacity(0.5))
-                }
+                    GlassSegments(
+                        title: "Fill", selection: $appearance.fill, options: SpaceFill.allCases.map { ($0, $0.label) })
 
-                if tabManager.spaces.count > 1 {
+                    fillControls
+                    if appearance.fill != .glass { grainRow }
+                    section("Presets") { presets }
+
                     Divider()
-                    Button(role: .destructive) {
-                        Task { await confirmDeleting(space, in: tabManager) }
-                    } label: {
-                        Label("Delete Space…", systemImage: "trash")
+                    HStack {
+                        InfoLabel(
+                            "Profile",
+                            info: "The space uses this profile's sign-ins, history and favourites. Changing it reloads the space's tabs.")
+                        Spacer()
+                        // committed at once: a profile change rebuilds the space's web views in the new jar
+                        ProfilePicker(
+                            selection: Binding(
+                                get: { space.profileID }, set: { tabManager.setProfile($0, for: space) }))
+                    }
+                    HStack {
+                        InfoLabel("Require Touch ID", info: "Locks again whenever Artemis is in the background.")
+                        Spacer()
+                        Toggle("Require Touch ID to open", isOn: requiresUnlock)
+                            .toggleStyle(.switch)
+                            .labelsHidden()
+                    }
+
+                    if tabManager.spaces.count > 1 {
+                        Divider()
+                        Button(role: .destructive) {
+                            Task { await confirmDeleting(space, in: tabManager) }
+                        } label: {
+                            Label("Delete Space…", systemImage: "trash")
+                        }
                     }
                 }
+                .padding(16)
+                .animation(Motion.fade, value: appearance.fill)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
-            .padding(16)
+            // the popover is as tall as the fill's controls, and scrolls past 480
+            .frame(height: min(contentHeight, 480))
+
+            Divider()
+            HStack {
+                Spacer()
+                Button("Discard") { appearance = original }
+                    .buttonStyle(.glass)
+                    .accessibilityLabel("Discard changes")
+                Button("Save") {
+                    tabManager.commitTheme()
+                    original = appearance
+                }
+                .buttonStyle(.glassProminent)
+            }
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .disabled(appearance == original)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
-        .frame(width: 320)
-        .frame(maxHeight: 480)
+        .font(.body)
+        .controlSize(.small)
+        .frame(width: GlassControl.width + 32)
         .onAppear {
             name = space.name
             appearance = space.appearance
@@ -336,7 +366,7 @@ struct SpaceEditor: View {
         }
         // roll the grain label off an animated mirror (the slider stays direct)
         .onChange(of: appearance.grain) { _, v in
-            withAnimation(.snappy(duration: 0.25)) { grainPct = Int(v * 100) }
+            withAnimation(Motion.hover) { grainPct = Int(v * 100) }
         }
         // switching to gradient needs ≥2 colours for a mesh
         .onChange(of: appearance.fill) { _, fill in
@@ -355,122 +385,86 @@ struct SpaceEditor: View {
         }
     }
 
-    // MARK: - Sections
+    // MARK: - Rows
 
-    private var iconSection: some View {
-        section("ICON") {
-            IconRow(icon: Binding(get: { space.icon }, set: { tabManager.updateSpace(space, icon: $0) }), name: name)
-        }
-    }
-
-    private var fillSection: some View {
-        section("FILL") {
-            HStack(spacing: 5) {
-                GlassSegmented(
-                    options: SpaceFill.allCases.map { ($0, $0.label) },
-                    selection: $appearance.fill)
-
-                Spacer(minLength: 6)
-                GlassIconButton("xmark", label: "Discard changes", tint: .red.opacity(0.85)) {
-                    appearance = original
-                }
-                GlassIconButton("checkmark", label: "Save", tint: .green.opacity(0.9)) {
-                    tabManager.commitTheme()
-                    original = appearance
-                }
+    @ViewBuilder private var fillControls: some View {
+        switch appearance.fill {
+        case .solid:
+            HStack {
+                Text("Colour")
+                Spacer()
+                ColorSwatchPicker(color: colorBinding(0))
             }
-
-            switch appearance.fill {
-            case .solid:
-                HStack {
-                    Text("Colour").font(.system(size: 13)).foregroundStyle(.primary.opacity(0.7))
-                    Spacer()
-                    ColorSwatchPicker(color: colorBinding(0))
-                }
-            case .gradient:
-                MeshEditor(appearance: $appearance)
-            case .glass:
-                frostSlider("Sidebar", $appearance.sidebarFrost)
-                frostSlider("Background", $appearance.backgroundFrost)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Brightness").font(.system(size: 12)).foregroundStyle(.primary.opacity(0.7))
-                    HStack(spacing: 10) {
-                        Image(systemName: "sun.min").frame(width: 17)
-                        Slider(value: $appearance.glassBrightness, in: 0...1)
-                        Image(systemName: "sun.max").frame(width: 17)
-                    }
-                    .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.7))
+        case .gradient:
+            MeshEditor(appearance: $appearance, canvasHeight: 124)
+        case .glass:
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+                frostRow("Sidebar", $appearance.sidebarFrost)
+                frostRow("Background", $appearance.backgroundFrost)
+                GridRow {
+                    Text("Brightness")
+                    Image(systemName: "sun.min").frame(width: 17)
+                    Slider(value: $appearance.glassBrightness, in: 0...1).accessibilityLabel("Brightness")
+                    Image(systemName: "sun.max").frame(width: 17)
                 }
             }
         }
     }
 
     /// clear (left) → frosted (right), matching the macOS slider
-    private func frostSlider(_ title: String, _ value: Binding<Double>) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 12)).foregroundStyle(.primary.opacity(0.7))
-            HStack(spacing: 10) {
-                GlassEndIcon(blurred: false)
-                    .offset(x: 3.5)  // nudge the clear icon toward the slider
-                Slider(value: value, in: 0...1)
-                GlassEndIcon(blurred: true)
-            }
+    private func frostRow(_ title: String, _ value: Binding<Double>) -> some View {
+        GridRow {
+            Text(title)
+            GlassEndIcon(blurred: false)
+            Slider(value: value, in: 0...1).accessibilityLabel(title)
+            GlassEndIcon(blurred: true)
         }
     }
 
-    private var grainSection: some View {
-        section("GRAIN") {
-            HStack {
-                Slider(value: $appearance.grain, in: 0...1)
-                // label rolls (slot-machine) off a mirror state animated in
-                // onChange, so the slider knob itself never lags the cursor
-                Text("\(grainPct)%")
-                    .font(.system(size: 12).monospacedDigit())
-                    .contentTransition(.numericText())
-                    .foregroundStyle(.primary.opacity(0.5))
-                    .frame(width: 34, alignment: .trailing)
-            }
+    private var grainRow: some View {
+        HStack(spacing: 10) {
+            Text("Grain")
+            Slider(value: $appearance.grain, in: 0...1).accessibilityLabel("Grain")
+            // rolls off a mirror animated in onChange, so the knob never lags the pointer
+            Text("\(grainPct)%")
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(.secondary)
+                .frame(width: 34, alignment: .trailing)
         }
     }
 
-    private var presetSection: some View {
-        section("PRESETS") {
-            ScrollView(.horizontal) {
-                HStack(spacing: 6) {
-                    ForEach(SpacePreset.all) { preset in
-                        Button {
-                            appearance = preset.appearance
-                        } label: {
-                            PresetSwatch(appearance: preset.appearance)
-                        }
-                        .buttonStyle(.plain)
-                        .tooltip(preset.name)
-                    }
+    private var presets: some View {
+        HStack(spacing: 0) {
+            ForEach(SpacePreset.all) { preset in
+                Button {
+                    appearance = preset.appearance
+                } label: {
+                    PresetSwatch(appearance: preset.appearance, size: 22)
                 }
-                .padding(.vertical, 2)
+                .buttonStyle(.plain)
+                .tooltip(preset.name)
+                .frame(maxWidth: .infinity)
             }
-            .scrollIndicators(.hidden)
-            // reach toward the popover edge so all swatches fit without scrolling
-            .padding(.trailing, -12)
-        }
-    }
-
-    /// committed at once, unlike the theme: a profile change rebuilds the
-    /// space's web views in the new jar
-    private var profileSection: some View {
-        section("PROFILE") {
-            ProfilePicker(
-                selection: Binding(
-                    get: { space.profileID }, set: { tabManager.setProfile($0, for: space) }))
-            Text("The space signs in, keeps history and shows favourites as this profile. Changing it reloads the space's tabs.")
-                .font(.system(size: 11))
-                .foregroundStyle(.primary.opacity(0.5))
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     // MARK: - Bindings
+
+    private var requiresUnlock: Binding<Bool> {
+        Binding(
+            get: { space.requiresUnlock },
+            set: { on in
+                Task {
+                    if on {
+                        SpaceLock.shared.requireUnlock(for: space)
+                    } else {
+                        await SpaceLock.shared.stopRequiringUnlock(for: space)
+                    }
+                    tabManager.scheduleSave()
+                }
+            })
+    }
 
     private func colorBinding(_ index: Int) -> Binding<Color> {
         Binding(
@@ -493,42 +487,54 @@ struct SpaceEditor: View {
     }
 }
 
-/// a titled block of the space editor or creator
+/// a labelled block of the space editor or creator
 private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
     VStack(alignment: .leading, spacing: 6) {
-        // section label in the sidebar's muted-ink vocabulary (primary is the
-        // popover analog of the backdrop-adaptive chromeInk)
-        Text(title)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.primary.opacity(0.45))
+        Text(title).foregroundStyle(.secondary)
         content()
     }
 }
 
-/// the ICON row: the glyph and its name, opening the icon browser in a second
-/// popover, over a strip of icons suggested by the space's name
-private struct IconRow: View {
+/// a space's icon beside its name field, over a strip of icons its name suggests.
+/// the icon opens the icon browser in a second popover
+private struct IconRow<Field: View>: View {
     @Binding var icon: String
     let name: String
+    @ViewBuilder var field: Field
     @State private var showingPicker = false
     @State private var suggested: [String] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            pickerButton
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    showingPicker.toggle()
+                } label: {
+                    SpaceGlyph(icon: icon, size: 15)
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .frame(width: GlassControl.height, height: GlassControl.height)
+                        .background(.primary.opacity(0.06), in: .circle)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .tooltip("Choose Icon")
+                .popover(isPresented: $showingPicker, arrowEdge: .trailing) {
+                    IconPicker(icon: $icon, name: name)
+                }
+                field
+            }
             if !suggested.isEmpty {
                 HStack(spacing: 4) {
-                    ForEach(suggested.prefix(9), id: \.self) { glyph in
+                    ForEach(suggested.prefix(7), id: \.self) { glyph in
                         SpaceGlyph(icon: glyph, size: 14)
                             .foregroundStyle(.primary.opacity(0.8))
                             .frame(width: 28, height: 28)
-                            .background {
-                                if glyph == icon {
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.primary.opacity(0.18))
-                                }
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture { icon = glyph }
+                            .background(
+                                .primary.opacity(glyph == icon ? 0.18 : 0),
+                                in: .rect(cornerRadius: Radius.field, style: .continuous)
+                            )
+                            .contentShape(.rect)
+                            .onTapGesture { withAnimation(Motion.hover) { icon = glyph } }
                             .accessibilityElement()
                             .accessibilityLabel(glyph.isEmojiIcon ? glyph : glyph.replacingOccurrences(of: ".", with: " "))
                             .accessibilityAddTraits(glyph == icon ? [.isButton, .isSelected] : .isButton)
@@ -537,38 +543,11 @@ private struct IconRow: View {
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("Suggested icons")
+                .transition(.opacity)
             }
         }
+        .animation(Motion.fade, value: suggested.isEmpty)
         .task(id: name) { await suggestIcons(for: name) { suggested = $0 } }
-    }
-
-    private var pickerButton: some View {
-        Button {
-            showingPicker.toggle()
-        } label: {
-            HStack(spacing: 8) {
-                SpaceGlyph(icon: icon, size: 14)
-                    .foregroundStyle(.primary.opacity(0.85))
-                    .frame(width: 20)
-                Text(icon.isEmojiIcon ? "Emoji" : icon)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.primary.opacity(0.5)).lineLimit(1)
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(0.4))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.primary.opacity(0.06)))
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showingPicker, arrowEdge: .trailing) {
-            IconPicker(icon: $icon, name: name)
-        }
     }
 }
 
@@ -584,86 +563,13 @@ private func suggestIcons(for name: String, _ deliver: ([String]) -> Void) async
     deliver(await IconSearch.shared.suggestions(for: name, ideas: ideas))
 }
 
-/// text-field chrome matching a sidebar row: 10pt continuous corners over the
-/// sidebar's faint ink fill, so editor fields read like the rest of the app
-/// rather than system rounded-border boxes
+/// a plain text field's chrome in the editors: the faint ink fill, no system border
 struct EditorField: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.primary.opacity(0.06)))
-    }
-}
-
-/// a liquid-glass segmented control: one continuous glass capsule with a single
-/// highlighted pill that slides to the selected option — the Apple Music tab
-/// bar look. sizes to its content so it can sit flush-left beside siblings
-struct GlassSegmented<Value: Hashable>: View {
-    let options: [(value: Value, label: String)]
-    @Binding var selection: Value
-    @Namespace private var ns
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options, id: \.value) { opt in
-                let sel = opt.value == selection
-                Text(opt.label)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)  // never wrap a label letter-by-letter
-                    .foregroundStyle(.primary.opacity(sel ? 0.95 : 0.5))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background {
-                        // the single selection pill, shared across options so it
-                        // slides between them instead of cross-fading
-                        if sel {
-                            Capsule().fill(.primary.opacity(0.18))
-                                .matchedGeometryEffect(id: "segPill", in: ns)
-                        }
-                    }
-                    .contentShape(.capsule)
-                    .onTapGesture { withAnimation(Motion.pop) { selection = opt.value } }
-                    .accessibilityAddTraits(sel ? [.isButton, .isSelected] : .isButton)
-                    .accessibilityAction { withAnimation(Motion.pop) { selection = opt.value } }
-            }
-        }
-        .padding(3)
-        .glassEffect(.regular, in: .capsule)
-        // claim intrinsic width so siblings (the gradient buttons) can't squeeze
-        // it down to a wrapping blob
-        .fixedSize()
-    }
-}
-
-/// a single liquid-glass icon button island (preview / revert / commit)
-private struct GlassIconButton: View {
-    let systemName: String
-    let label: String
-    let tint: Color
-    let action: () -> Void
-
-    init(_ systemName: String, label: String, tint: Color = .primary.opacity(0.8),
-         action: @escaping () -> Void) {
-        self.systemName = systemName
-        self.label = label
-        self.tint = tint
-        self.action = action
-    }
-
-    var body: some View {
-        Button(action: action) {
-            Image(systemName: systemName)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 28, height: 28)
-                .glassEffect(.regular.interactive(), in: .capsule)
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .tooltip(label)
+            .background(.primary.opacity(0.06), in: .rect(cornerRadius: Radius.field, style: .continuous))
     }
 }
 
@@ -708,15 +614,12 @@ struct IconPicker: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            GlassSegmented(
-                options: Kind.allCases.map { ($0, $0.rawValue) },
-                selection: $kind)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .onChange(of: kind) { query = "" }
+            GlassSegments(title: "Kind", selection: $kind, options: Kind.allCases.map { ($0, $0.rawValue) })
+            .onChange(of: kind) { query = "" }
 
             TextField("Search, or describe it", text: $query)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.body)
                 .modifier(EditorField())
                 .overlay(alignment: .trailing) {
                     if askingModel {
@@ -768,7 +671,7 @@ struct IconPicker: View {
         results = await IconSearch.shared.search(query, emoji: emoji, ideas: ideas)
     }
 
-    private static let emojiFont = Font.system(size: 22)
+    private static let emojiFont = Font.title
     private static let symbolFont = Font.system(size: 16)
 
     private var columns: [GridItem] { [GridItem(.adaptive(minimum: cellSize), spacing: 6)] }
@@ -780,7 +683,7 @@ struct IconPicker: View {
             .frame(width: cellSize, height: cellSize)
             .background {
                 if selected {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                         .fill(.primary.opacity(0.18))
                 }
             }
@@ -811,7 +714,7 @@ struct IconPicker: View {
     private func sectionHeader(_ title: String) -> some View {
         HStack(spacing: 0) {
             Text(title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.primary.opacity(0.6))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
@@ -957,11 +860,12 @@ private struct RefractedPanel: Shape {
 /// recompute every swatch
 private struct PresetSwatch: View {
     let appearance: SpaceAppearance
+    var size: CGFloat = 26
     @State private var meshImage: CGImage?
 
     var body: some View {
         content
-            .frame(width: 26, height: 26)
+            .frame(width: size, height: size)
             .clipShape(Circle())
             .overlay(Circle().stroke(.white.opacity(0.15)))
             .task {
@@ -1015,30 +919,33 @@ struct SpaceCreator: View {
             Text("New Space")
                 .font(.system(size: 15, weight: .semibold))
 
-            TextField("Name your space", text: $name)
-                .textFieldStyle(.plain)
-                .font(.system(size: 13))
-                .modifier(EditorField())
-                .focused($nameFocused)
-                .onSubmit { if canCreate { create() } }
-
-            section("ICON") { IconRow(icon: $icon, name: name) }
-            section("PALETTE") { presetRow }
+            IconRow(icon: $icon, name: name) {
+                TextField("Name your space", text: $name)
+                    .textFieldStyle(.plain)
+                    .modifier(EditorField())
+                    .focused($nameFocused)
+                    .onSubmit { if canCreate { create() } }
+            }
+            section("Theme") { presetRow }
             // one profile is no choice at all, so the row waits for a second
             if tabManager.profiles.count > 1 {
-                section("PROFILE") { ProfilePicker(selection: $profileID) }
+                HStack {
+                    Text("Profile")
+                    Spacer()
+                    ProfilePicker(selection: $profileID)
+                }
             }
 
             HStack {
                 Button("Cancel") { dismiss() }
                     .buttonStyle(.plain)
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(.primary.opacity(0.6))
                     .keyboardShortcut(.cancelAction)
                 Spacer()
                 Button { create() } label: {
                     Text("Create Space")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.body.weight(.semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 7)
                         .background(
@@ -1054,9 +961,10 @@ struct SpaceCreator: View {
             }
             .padding(.top, 2)
         }
+        .font(.body)
         .padding(18)
         .frame(width: 340)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
         .onAppear {
             // a suggested identity, confirmed or changed before the space exists
@@ -1087,6 +995,7 @@ struct SpaceCreator: View {
                                         ? Color.primary.opacity(0.9) : .clear,
                                     lineWidth: 2)
                                 .padding(-3))
+                        .animation(Motion.hover, value: selectedPresetID)
                 }
                 .buttonStyle(.plain)
                 .tooltip(preset.name)
@@ -1115,14 +1024,15 @@ private struct ProfilePicker: View {
     @Binding var selection: Profile.ID
 
     var body: some View {
-        Picker("Profile", selection: $selection) {
-            ForEach(tabManager.profiles) { profile in
-                Label { Text(profile.name) } icon: { SpaceGlyph(icon: profile.icon) }
-                    .tag(profile.id)
+        GlassMenu(title: "Profile", value: tabManager.profiles.first { $0.id == selection }?.name ?? "") {
+            Picker("Profile", selection: $selection) {
+                ForEach(tabManager.profiles) { profile in
+                    Label { Text(profile.name) } icon: { SpaceGlyph(icon: profile.icon) }
+                        .tag(profile.id)
+                }
             }
+            .pickerStyle(.inline)
+            .labelsHidden()
         }
-        .labelsHidden()
-        .pickerStyle(.menu)
-        .fixedSize()
     }
 }

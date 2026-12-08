@@ -125,7 +125,7 @@ final class BoostStore {
     /// `boost` as an .artemisboost file: its id, profile, incognito switch and approval stay here
     static func file(of boost: Boost) -> Data? {
         var out = Boost(host: boost.host, css: boost.css, js: boost.js)
-        (out.name, out.zaps, out.pageAccess, out.style) = (boost.name, boost.zaps, boost.pageAccess, boost.style)
+        (out.name, out.zaps, out.zapNames, out.pageAccess, out.style) = (boost.name, boost.zaps, boost.zapNames, boost.pageAccess, boost.style)
         return try? JSONEncoder().encode(out)
     }
 

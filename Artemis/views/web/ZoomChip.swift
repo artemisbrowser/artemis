@@ -14,7 +14,7 @@ struct ZoomChip: View {
                 tab.resetZoom()
             } label: {
                 Text("\(Int((tab.zoomLevel * 100).rounded()))%")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .monospacedDigit()
                     .foregroundStyle(isHovering ? .primary : .secondary)
                     .padding(.horizontal, 12)

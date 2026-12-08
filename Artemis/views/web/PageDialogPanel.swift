@@ -79,12 +79,12 @@ struct PageDialogPanel: View {
 
             VStack(alignment: .leading, spacing: 12) {
                 Text(title)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                     .accessibilityFocused($titleFocused)
 
                 if !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .lineLimit(12)
@@ -110,7 +110,7 @@ struct PageDialogPanel: View {
                 if request.checkbox == .silencePage {
                     Toggle(checkboxLabel, isOn: $checked)
                         .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
 
@@ -150,7 +150,7 @@ struct PageDialogPanel: View {
             }
             .padding(16)
             .frame(width: 360, alignment: .leading)
-            .glassEffect(.regular, in: .rect(cornerRadius: 14))
+            .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
             .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
             .accessibilityElement(children: .contain)
             .disabled(!isShown)

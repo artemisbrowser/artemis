@@ -87,6 +87,8 @@ enum PrivacyCleaner {
                 closedAt >= since && (manager.spaces.first { $0.id == space }?.profileID ?? profile.id) == profile.id
             }
             manager.forgetClosed(where: isCleared)
+            // the empty command bar lists recent searches word for word; they carry no time, so any clear takes them
+            profile.inputHistory.searches.forEach(profile.inputHistory.forgetSearch)
             // the command bar's learned inputs, each tab's back/forward list, the model's tab
             // names and what ⌘Z holds are history too, but untimestamped: only a full clear takes them
             if range == .all {
@@ -97,7 +99,7 @@ enum PrivacyCleaner {
                 for space in manager.spaces where space.profileID == profile.id {
                     for tab in space.tabs {
                         tab.forgetSessionHistory()
-                        TabStateStore.remove(tab.id)
+                        TabStateStore.remove(tab.id, immediately: true)
                     }
                 }
             }

@@ -76,21 +76,19 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             for path in script["files"] as? [String] ?? [] {
                 // only this profile's own files, whatever path the registry gives
                 let file = folder.appendingPathComponent((path as NSString).lastPathComponent)
-                guard let code = try? String(contentsOf: file, encoding: .utf8) else { continue }
-                scripts.append(
-                    WKUserScript(
-                        source: Self.matching(script, granted: granted, code),
-                        injectionTime: script["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
-                        forMainFrameOnly: script["allFrames"] as? Bool != true, in: world))
+                guard let code = try? String(contentsOf: file, encoding: .utf8),
+                    let made = Self.script(code, script, granted: granted, in: world)
+                else { continue }
+                scripts.append(made)
             }
         }
         guard !scripts.isEmpty else { return }
         let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
-        if messaging {
-            scripts.insert(
-                WKUserScript(
-                    source: Self.runtime(id: context.baseURL.host() ?? ""), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world),
-                at: 0)
+        if messaging, let runtime = Self.script(
+            Self.runtime(id: context.baseURL.host() ?? ""), ["runAt": "document_start", "allFrames": true],
+            granted: granted, in: world)
+        {
+            scripts.insert(runtime, at: 0)
         }
         for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
             let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
@@ -112,11 +110,10 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         running[key] = world
         for (controller, script) in world.registered.removeValue(forKey: id) ?? [] { controller.perform(remove, with: script) }
         guard type == "contentScripts.register", let code = message["code"] as? String else { return ["ok": true] }
-        let script = WKUserScript(
-            source: matching(message, granted: context.currentPermissionMatchPatterns.map(\.string), code),
-            injectionTime: message["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
-            forMainFrameOnly: message["allFrames"] as? Bool != true,
+        guard let script = Self.script(
+            code, message, granted: context.currentPermissionMatchPatterns.map(\.string),
             in: message["world"] as? String == "MAIN" ? .page : world.world)
+        else { return ["ok": false] }
         for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
             let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
             guard controller.responds(to: remove) else { continue }
@@ -134,15 +131,24 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         installed = []
     }
 
-    /// `code` behind the script's match patterns and the extension's host access, neither of which
-    /// WebKit checks for a script added to the page natively
-    private static func matching(_ script: [String: Any], granted: [String], _ code: String) -> String {
-        var conditions = [PageNamespaceGate.anyMatch(granted)]
+    /// `code` only on pages the extension's host access reaches, as WebKit's own include list, which no
+    /// text in `code` can widen; the script's matches gate it inside that. nil without host access, as
+    /// an empty include list is every page, and never a file page. WebKit's list has no `<all_urls>`
+    static func script(_ code: String, _ script: [String: Any], granted: [String], in world: WKContentWorld)
+        -> WKUserScript?
+    {
+        let include = granted.flatMap { $0 == "<all_urls>" ? ["*://*/*"] : [$0] }.filter { !$0.hasPrefix("file:") }
+        guard !include.isEmpty else { return nil }
+        var conditions: [String] = []
         if let matches = script["matches"] as? [String], !matches.isEmpty { conditions.append(PageNamespaceGate.anyMatch(matches)) }
         if let excluded = script["excludeMatches"] as? [String], !excluded.isEmpty {
             conditions.append("!" + PageNamespaceGate.anyMatch(excluded))
         }
-        return "if (\(conditions.joined(separator: " && "))) {\n\(code)\n}"
+        return unsafeBitCast(WKUserScript.self, to: UserScriptSPI.Type.self).init(
+            source: conditions.isEmpty ? code : "if (\(conditions.joined(separator: " && "))) {\n\(code)\n}",
+            injectionTime: script["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
+            forMainFrameOnly: script["allFrames"] as? Bool != true, includeMatchPatternStrings: include,
+            excludeMatchPatternStrings: nil, associatedURL: nil, contentWorld: world) as? WKUserScript
     }
 
     /// the world's whole `chrome`: `runtime.id` and the four messaging members Chrome gives a user script,

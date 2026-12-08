@@ -3,6 +3,12 @@
 
 import WebKit
 
+/// a picked element: the selector that finds it and the name the Zap pane lists it by
+struct ZapPick: Equatable {
+    let selector: String
+    let name: String
+}
+
 /// Zap's picker: outlines the element under the pointer and reports a selector for the one clicked.
 /// it runs in the Boosts world, so the page can neither see it nor answer for it
 @MainActor
@@ -12,20 +18,63 @@ enum BoostZap {
     /// the pick under way; an earlier one that answers late leaves it alone
     private static var run = 0
 
-    /// picks until Esc or `stop`. `keep` false hides each pick on the page itself, gone at the next
-    /// load, and reports nothing
-    static func pick(in tab: BrowserTab, keep: Bool, hide: (String) -> Void) async {
+    /// picks until Esc or `stop`. `keep` false also hides each pick on the page itself, until the next load
+    static func pick(in tab: BrowserTab, keep: Bool, hide: (ZapPick) -> Void) async {
         stop()
         run += 1
         let mine = run
         picking = tab
         defer { if run == mine { picking = nil } }
         while run == mine, picking === tab,
-            let selector = try? await tab.webView.callAsyncJavaScript(
-                source, arguments: ["keep": keep], in: nil, contentWorld: BoostInjection.world) as? String {
-            if keep { hide(selector) }
+            let picked = try? await tab.webView.callAsyncJavaScript(
+                source, arguments: ["keep": keep], in: nil, contentWorld: BoostInjection.world) as? [String: Any],
+            let selector = picked["selector"] as? String {
+            hide(ZapPick(selector: selector, name: picked["name"] as? String ?? Boost.zapName(selector)))
         }
     }
+
+    /// shows `selector`'s elements outlined while `on`, hidden again after. one peek at a time per page
+    static func peek(_ selector: String, on: Bool, in tab: BrowserTab) {
+        tab.webView.callAsyncJavaScript(
+            peekSource, arguments: ["selector": selector, "mode": on ? "peek" : "end"], in: nil, in: BoostInjection.world)
+    }
+
+    /// puts back what a Hide Until Reload pick hid
+    static func unhide(_ selector: String, in tab: BrowserTab) {
+        tab.webView.callAsyncJavaScript(
+            peekSource, arguments: ["selector": selector, "mode": "show"], in: nil, in: BoostInjection.world)
+    }
+
+    /// `data-artemis-peek` lifts a saved zap's rule (see `Boost.zapCSS`); `zapOnce` holds what Hide Until Reload hid
+    private static let peekSource = """
+        const once = window.zapOnce ??= new WeakSet();
+        for (const ring of window.zapRings ?? []) ring.remove();
+        window.zapRings = [];
+        for (const el of document.querySelectorAll('[data-artemis-peek]')) {
+          el.removeAttribute('data-artemis-peek');
+          if (once.has(el)) el.style.setProperty('display', 'none', 'important');
+        }
+        let found = [];
+        try { found = [...document.querySelectorAll(selector)].slice(0, 20) } catch {}
+        if (mode === 'show') {
+          for (const el of found) if (once.delete(el)) el.style.removeProperty('display');
+        }
+        if (mode !== 'peek' || !found.length) return;
+        for (const el of found) {
+          el.setAttribute('data-artemis-peek', '');
+          if (once.has(el)) el.style.removeProperty('display');
+        }
+        const first = found[0].getBoundingClientRect();
+        if (first.bottom < 0 || first.top > innerHeight) found[0].scrollIntoView({ block: 'center' });
+        for (const el of found) {
+          const box = el.getBoundingClientRect(), ring = document.createElement('div');
+          ring.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border-radius:6px;' +
+            'outline:2px solid #3b82f6;background:rgba(59,130,246,.18)';
+          Object.assign(ring.style, { left: box.left + 'px', top: box.top + 'px', width: box.width + 'px', height: box.height + 'px' });
+          document.documentElement.appendChild(ring);
+          window.zapRings.push(ring);
+        }
+        """
 
     static func stop() {
         guard let tab = picking else { return }
@@ -34,8 +83,8 @@ enum BoostZap {
         tab.webView.evaluateJavaScript("window.zapStop?.()", in: nil, in: BoostInjection.world)
     }
 
-    /// resolves with the clicked element's selector, or null when stopped. a selector always passes
-    /// `Boost.isContained`
+    /// resolves with the clicked element's selector and a name for it, or null when stopped. a selector
+    /// always passes `Boost.isContained`
     private static let source = """
         return await new Promise(done => {
           const ring = document.createElement('div');
@@ -61,6 +110,30 @@ enum BoostZap {
               path.unshift(CSS.escape(node.localName) + (same.length > 1 ? `:nth-of-type(${same.indexOf(node) + 1})` : ''));
             }
             return path.join(' > ');
+          };
+          const kinds = [[/cookie|consent|gdpr/, 'Cookie notice'], [/(^|[-_ ])(ads?|advert\\w*|sponsor\\w*|promo)([-_ ]|$)|adslot|dfp-/, 'Ad'],
+            [/newsletter|subscribe|sign-?up/, 'Sign-up box'], [/paywall/, 'Paywall'], [/modal|popup|overlay|lightbox/, 'Pop-up'],
+            [/chat|intercom|zendesk/, 'Chat'], [/share|social/, 'Share buttons'], [/comment/, 'Comments'],
+            [/related|recommend|outbrain|taboola/, 'Recommendations'], [/banner/, 'Banner'], [/sidebar|[-_]rail/, 'Sidebar'],
+            [/header|masthead/, 'Header'], [/footer/, 'Footer'], [/(^|[-_ ])(nav|menu)/, 'Menu']];
+          const roles = { banner: 'Banner', navigation: 'Menu', complementary: 'Sidebar', contentinfo: 'Footer', dialog: 'Pop-up',
+            alertdialog: 'Pop-up', alert: 'Alert', search: 'Search', button: 'Button', img: 'Image', toolbar: 'Toolbar' };
+          const tags = { header: 'Header', nav: 'Menu', footer: 'Footer', aside: 'Sidebar', video: 'Video', audio: 'Audio player',
+            img: 'Image', picture: 'Image', svg: 'Image', canvas: 'Image', iframe: 'Embed', button: 'Button', a: 'Link', form: 'Form',
+            input: 'Field', dialog: 'Pop-up', table: 'Table', ul: 'List', ol: 'List', h1: 'Heading', h2: 'Heading', h3: 'Heading',
+            p: 'Paragraph', article: 'Article', section: 'Section', figure: 'Figure' };
+          const nameOf = el => {
+            const tidy = s => (s ?? '').replace(/\\s+/g, ' ').trim();
+            const words = [el.id, typeof el.className === 'string' ? el.className : '', el.getAttribute('data-testid')].join(' ').toLowerCase();
+            const kind = kinds.find(([re]) => re.test(words))?.[1] ?? roles[el.getAttribute('role')] ?? tags[el.localName];
+            let text = tidy(el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.innerText?.slice(0, 400));
+            if (text.length > 40) text = text.slice(0, 40).replace(/\\s\\S*$/, '') + '…';
+            if (text) return (kind ? kind + ' ' : '') + '“' + text + '”';
+            const box = el.getBoundingClientRect(), pinned = /fixed|sticky/.test(getComputedStyle(el).position);
+            const top = pinned ? box.top : box.top + scrollY, height = pinned ? innerHeight : document.documentElement.scrollHeight;
+            const where = box.width < innerWidth / 3 ? (box.left > innerWidth / 2 ? 'right side' : 'left side')
+              : top < innerHeight / 3 ? 'top of page' : top + box.height > height - innerHeight / 3 ? 'bottom of page' : '';
+            return (kind ?? 'Element') + (where ? ', ' + where : '');
           };
           const show = el => {
             target = el;
@@ -88,8 +161,11 @@ enum BoostZap {
               swallow(event);
               if (target && !target.isConnected) show(document.elementFromPoint(event.clientX, event.clientY));
               if (!target || target === document.documentElement || target === document.body) return;
-              const picked = selector(target);
-              if (!keep) target.style.setProperty('display', 'none', 'important');
+              const picked = { selector: selector(target), name: nameOf(target) };
+              if (!keep) {
+                target.style.setProperty('display', 'none', 'important');
+                (window.zapOnce ??= new WeakSet()).add(target);
+              }
               finish(picked);
             }],
             ['keydown', event => {

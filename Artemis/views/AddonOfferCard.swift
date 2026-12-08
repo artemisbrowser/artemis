@@ -15,24 +15,25 @@ struct AddonOfferCard: View {
         let adding = addons.installing.contains(id)
         let gone = Addons.withdrawn(id)
         VStack(spacing: 14) {
-            AddonScreenshot(id: id, radius: 12)
+            AddonScreenshot(id: id, radius: GiftTicket.radius)
             VStack(spacing: 5) {
                 Text("Add \(id.title)?")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.title2.weight(.semibold))
                 Text(id.detail)
                     .foregroundStyle(.secondary)
             }
-            .font(.system(size: 13))
+            .font(.body)
             .multilineTextAlignment(.center)
             HStack(spacing: 10) {
                 CardButton(label: "Not now") { manager.card = nil }
-                CardButton(label: adding ? "Adding…" : "Add", fill: AnyShapeStyle(.tint)) {
+                CardButton(label: adding ? "Adding…" : "Add", tint: .accentColor) {
                     Task {
                         await addons.install(id)
                         guard addons.installed.contains(id), manager.card == .addon(id) else { return }
                         manager.card = nil
                         if id == .agent { manager.showAgent() }
                         if id == .intelligence { SettingsView.open(.intelligence) }
+                        if id == .capture, let tab = manager.unlockedContentTab, tab.url != nil { PageCaptureFlow.pick(on: tab) }
                         if let tab = manager.unlockedContentTab, tab.url != nil,
                             let command = AddonPlugins.shared.commands.first(where: { $0.owner == id })
                         {
@@ -43,8 +44,8 @@ struct AddonOfferCard: View {
                 .disabled(adding || gone)
             }
             Text(gone ? "Not available right now." : addons.failure(id) ?? footnote)
-                .font(.system(size: 11))
-                .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.red) : AnyShapeStyle(.tertiary))
+                .font(.subheadline)
+                .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.error) : AnyShapeStyle(.tertiary))
         }
         .windowCard(manager)
         .onDisappear { addons.forgive(id) }

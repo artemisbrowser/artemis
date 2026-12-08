@@ -16,7 +16,7 @@ struct AddressBar: View {
 
     private enum Metrics {
         static let fieldHeight = CommandBar.addressFieldHeight
-        static let radius: CGFloat = 22
+        static let radius: CGFloat = Radius.panel
         static let width: CGFloat = 680
         static let outset: CGFloat = 6
     }

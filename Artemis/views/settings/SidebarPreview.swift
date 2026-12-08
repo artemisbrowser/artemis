@@ -6,13 +6,13 @@ import SwiftUI
 
 /// the Sidebar page's setting under the pointer, which the preview above the page acts out
 enum SidebarPreviewFocus: Equatable {
-    case layout, tabs, revealDelay, hoverArea, revealSpeed, switching, secondLine, tabCount
+    case layout, tabs, revealDelay, hoverArea, revealSpeed, switching, header, secondLine, tabCount
 
     var title: String {
         switch self {
         case .layout, .tabs: "Layout"
         case .revealDelay, .hoverArea, .revealSpeed: "Reveal"
-        case .switching: "Spaces"
+        case .switching, .header: "Spaces"
         case .secondLine, .tabCount: "Folders"
         }
     }
@@ -25,6 +25,7 @@ enum SidebarPreviewFocus: Equatable {
         case .hoverArea: "Hover area"
         case .revealSpeed: "Speed"
         case .switching: "Switching speed"
+        case .header: "Space header"
         case .secondLine: "Second line"
         case .tabCount: "Tab count"
         }
@@ -51,7 +52,7 @@ struct LivePreviewPage<Preview: View, Settings: View>: View {
                             Text(subtitle).foregroundStyle(.secondary)
                         }
                     }
-                    .font(.system(size: 20, weight: .bold))
+                    .font(.title.bold())
                     .frame(maxWidth: .infinity)
                     .animation(Motion.hover, value: [title, subtitle])
                     preview.frame(height: min(max(page.size.height * 0.42, 240), 420))
@@ -147,6 +148,7 @@ private struct StagedSpace {
 struct SidebarLivePreview: View {
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
     @AppStorage("sidebarWidth") private var sidebarWidth = 250.0
+    @AppStorage(SpaceHeaderStyle.storageKey) private var spaceHeader = SpaceHeaderStyle.name
     var focus = SidebarPreviewFocus.layout
     let layout: TabLayout
     var delay = 0.0
@@ -164,7 +166,7 @@ struct SidebarLivePreview: View {
 
     /// the tab bar and toolbar rows of the top layout
     private static let topBar = 4.0 + 36 + 8 + 36
-    /// the folder row's top in the sidebar, under the toolbar, url bar and space header
+    /// the folder row's top in the sidebar, under the toolbar, url bar and a shown space header
     private static let folderTop = 8.0 + 36 + 10 + 36 + 10 + 36 + 5
     private static let spaces = [
         StagedSpace(
@@ -369,17 +371,21 @@ struct SidebarLivePreview: View {
         let space = Self.spaces[index]
         let peeking = (focus == .secondLine || focus == .tabCount) && index == 0
         return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Image(systemName: space.icon).font(.system(size: 12, weight: .bold)).frame(width: 16)
-                Text(space.name).font(.system(size: 14, weight: .bold))
+            switch spaceHeader {
+            case .name:
+                HStack(spacing: 8) {
+                    Image(systemName: space.icon).font(.system(size: 12, weight: .bold)).frame(width: 16)
+                    Text(space.name).font(.system(size: 14, weight: .bold))
+                }
+                .padding(.leading, 11)
+                .frame(height: 36)
+            case .line: divider(space)
+            case .nothing: EmptyView()
             }
-            .padding(.leading, 11)
-            .frame(height: 36)
             row(FolderMark(open: 0, color: space.appearance.chromeInk.opacity(0.9)), space.folder, lit: false, hovered: peeking,
                 count: tabCount == .count ? 3 : nil)
             ForEach(space.pinned, id: \.self) { row(favicon($0), $0, lit: false) }
-            Rectangle().fill(space.appearance.chromeInk.opacity(0.15)).frame(height: 1)
-                .padding(.horizontal, 4).padding(.vertical, 10)
+            divider(space)
             row(Image(systemName: "plus"), "New Tab", lit: false).opacity(0.7)
             ForEach(Array(space.tabs.enumerated()), id: \.offset) { i, title in
                 if split != nil, index == 0, i < 2 {
@@ -389,6 +395,11 @@ struct SidebarLivePreview: View {
                 }
             }
         }
+    }
+
+    private func divider(_ space: StagedSpace) -> some View {
+        Rectangle().fill(space.appearance.chromeInk.opacity(0.15)).frame(height: 1)
+            .padding(.horizontal, 4).padding(.vertical, 10)
     }
 
     /// the tab bar over the toolbar, as the top layout stacks them
@@ -427,7 +438,7 @@ struct SidebarLivePreview: View {
                 .frame(width: 28, height: 28)
                 .background {
                     if (focus == .secondLine || focus == .tabCount) && index == 0 {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous).fill(ink.opacity(0.12))
+                        RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(ink.opacity(0.12))
                     }
                 }
             wikipedia.frame(width: 28, height: 28)
@@ -439,14 +450,14 @@ struct SidebarLivePreview: View {
                     }
                     HStack(spacing: 8) {
                         favicon(title).frame(width: 16, height: 16)
-                        Text(title).font(.system(size: 12, weight: .medium)).lineLimit(1)
+                        Text(title).font(.callout.weight(.medium)).lineLimit(1)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background {
                         if space.selected == i {
-                            Color.clear.chromeGlass(in: RoundedRectangle(cornerRadius: 8, style: .continuous), lit: true)
+                            Color.clear.chromeGlass(in: RoundedRectangle(cornerRadius: Radius.field, style: .continuous), lit: true)
                                 .padding(.vertical, 4)
                         }
                     }
@@ -498,7 +509,7 @@ struct SidebarLivePreview: View {
 
     private func urlPill(hugs: Bool) -> some View {
         HStack(spacing: 6) {
-            Text("artemisbrowser.app").font(.system(size: 13, weight: .medium)).lineLimit(1)
+            Text("artemisbrowser.app").font(.body.weight(.medium)).lineLimit(1)
             if !hugs { Spacer(minLength: 0) }
             Image(systemName: "link").font(.system(size: 12)).opacity(0.8).frame(width: 22, height: 22)
             TwoKnobs().stroke(style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
@@ -534,14 +545,14 @@ struct SidebarLivePreview: View {
             Text(title).font(.system(size: 14)).lineLimit(1)
             Spacer(minLength: 0)
             if let count {
-                Text("\(count)").font(.system(size: 12, weight: .medium)).monospacedDigit().opacity(0.45)
+                Text("\(count)").font(.callout.weight(.medium)).monospacedDigit().opacity(0.45)
             }
         }
         .padding(.leading, 11)
         .padding(.trailing, 7)
         .frame(height: 36)
         .background {
-            let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
             if lit {
                 Color.clear.chromeGlass(in: shape, lit: true)
             } else if hovered {
@@ -564,7 +575,7 @@ struct SidebarLivePreview: View {
             }
         }
         .frame(height: 36)
-        .background { Color.clear.chromeGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), lit: true) }
+        .background { Color.clear.chromeGlass(in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous), lit: true) }
     }
 
     /// a closed folder's panel hanging off its row's page-side edge: a search field over each tab and its second line
@@ -576,7 +587,12 @@ struct SidebarLivePreview: View {
         case .domain: ["en.wikipedia.org", "en.wikipedia.org", "en.wikipedia.org"]
         }
         let titles = ["Ada Lovelace – Wikipedia", "Analytical engine – Wikipedia", "Charles Babbage – Wikipedia"]
-        let width = 268.0, rowMid = Self.folderTop + 18
+        let header: CGFloat = switch spaceHeader {
+        case .name: 0
+        case .line: 21 - 36
+        case .nothing: -(36 + 5)
+        }
+        let width = 268.0, rowMid = Self.folderTop + header + 18
         let x: CGFloat = switch layout {
         case .left: strip.maxX - 12 + 10 + width / 2
         case .right: strip.minX + 12 - 10 - width / 2
@@ -594,11 +610,11 @@ struct SidebarLivePreview: View {
             VStack(spacing: 2) {
                 ForEach(0..<3, id: \.self) { i in
                     HStack(spacing: 8) {
-                        wikipedia.clipShape(RoundedRectangle(cornerRadius: 4))
+                        wikipedia.clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(titles[i]).font(.system(size: 13)).foregroundStyle(ink.opacity(0.9)).lineLimit(1)
+                            Text(titles[i]).font(.body).foregroundStyle(ink.opacity(0.9)).lineLimit(1)
                             if let line = lines[i] {
-                                Text(line).font(.system(size: 11)).foregroundStyle(ink.opacity(0.45)).lineLimit(1)
+                                Text(line).font(.subheadline).foregroundStyle(ink.opacity(0.45)).lineLimit(1)
                             }
                         }
                         Spacer(minLength: 0)
@@ -610,7 +626,7 @@ struct SidebarLivePreview: View {
         }
         .padding(6)
         .frame(width: width)
-        .chromeGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .chromeGlass(in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .environment(\.chromeInk, ink)
         .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
         .fixedSize()
@@ -869,9 +885,9 @@ struct SidebarLivePreview: View {
         case .site: Image(narrow ? "PreviewSiteNarrow" : "PreviewSite").resizable().interpolation(.high).scaledToFill()
         case .article(let title): article(title)
         case .placeholder:
-            RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white.opacity(0.12))
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(.white.opacity(0.12))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                         .strokeBorder(accent.opacity(0.7), style: StrokeStyle(lineWidth: 2, dash: [7, 5])))
                 .overlay { pageLabel(size: 12) }
         case .gone: EmptyView()
@@ -890,8 +906,8 @@ struct SidebarLivePreview: View {
         pageLabel(size: 11)
             .padding(.horizontal, 10)
             .frame(width: 150, height: 104)
-            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
+            .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).strokeBorder(.white.opacity(0.18), lineWidth: 1))
             .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
     }
 
@@ -930,7 +946,7 @@ struct SidebarLivePreview: View {
                 }
                 LinearGradient(colors: picture, startPoint: .top, endPoint: .bottom)
                     .frame(width: 140, height: 104)
-                    .clipShape(.rect(cornerRadius: 4))
+                    .clipShape(.rect(cornerRadius: Radius.glyph))
             }
         }
         .padding(26)

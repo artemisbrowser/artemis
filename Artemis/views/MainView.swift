@@ -30,7 +30,10 @@ struct MainView: View {
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
-    private var showsToolbar: Bool { tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting }
+    /// a developer page brings the row with it
+    private var showsToolbar: Bool {
+        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
+    }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     /// ms the cursor dwells on the edge before the sidebar peeks
     @AppStorage("sidebarRevealDelay") private var sidebarRevealDelay = 100.0
@@ -98,12 +101,15 @@ struct MainView: View {
         BrowserShell(
             sidebar: hosted(sidebarRig),
             content: hosted(cardArea),
-            panel: hosted(agentPanel),
+            panel: hosted(AgentPanelHost(
+                isFloating: isAgentPanelFloating, width: agentPanelWidth,
+                windowWidth: windowSize.width, sidebarOnRight: sidebarOnRight)),
             placement: shellPlacement,
             cause: .init(
                 collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
                 panelOpen: isPanelVisible),
-            revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll)
+            revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll,
+            onMiddleClick: { [weak tabManager] in tabManager?.closeHoveredRow() })
         .onChange(of: tabsOnTop) { _, onTop in tabManager.tabsOnTop = onTop }
         .onChange(of: drag.isDragging) { _, dragging in
             if dragging { startContentDragMonitor() } else { stopContentDragMonitor() }
@@ -147,16 +153,9 @@ struct MainView: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            // the sidebar's download pill is off-screen with it, so downloads show over the page's corner
-            if isSidebarCollapsed, !isSidebarOverlayVisible {
-                DownloadPill(isLanding: true)
-                    .frame(width: 240)
-                    .padding(.leading, max(edgeInset, 0) + 12)
-                    .padding(.bottom, max(edgeInset, 0) + 12)
-                    .environment(\.chromeInk, tabManager.blendedInk)
-            }
+            CollapsedDownloadOverlay(
+                collapsed: isSidebarCollapsed, peeking: isSidebarOverlayVisible, edgeInset: edgeInset)
         }
-        .animation(Motion.pop, value: isSidebarCollapsed && DownloadManager.shared.shelf.isEmpty)
         .overlay(alignment: .leading) {
             // collapsed with the rig away: hover the window edge to peek it back
             if isSidebarCollapsed, !isSidebarOverlayVisible {
@@ -325,6 +324,16 @@ struct MainView: View {
         .overlay { TooltipLayer() }
         .frame(minWidth: max(440, isSidebarCollapsed ? 0 : pinnedFootprint), minHeight: 280)
         .onAppear { SettingsView.openSettingsAction = openSettings }
+        .onDisappear {
+            stopContentDragMonitor()
+            stopRearrangeMonitor()
+            edgeHoverTask?.cancel()
+            overlayDismissTask?.cancel()
+            collapseDismissTask?.cancel()
+            overlayEnterTask?.cancel()
+            overlayPanelMount?.cancel()
+            pinSlide?.cancel()
+        }
         .task {
             // a window opening on an empty space or a blank page shows the ⌘T bar
             if tabManager.selectedTab?.isBlank ?? true, !SpaceLock.shared.isLocked(tabManager.currentSpace) {
@@ -355,6 +364,9 @@ struct MainView: View {
                 // dev hook: ARTEMIS_DIAG=capture checks a real getUserMedia grant
                 if SelfTest.isCaptureDiagRequested {
                     Task { await SelfTest.runCaptureDiag(manager: tabManager) }
+                }
+                if SelfTest.isLoadBarProbeRequested {
+                    Task { await SelfTest.runLoadBarProbe(manager: tabManager) }
                 }
                 // dev hook: ARTEMIS_DIAG=pw installs/inspects Bitwarden end to end
                 if SelfTest.isPasswordDiagRequested {
@@ -589,6 +601,7 @@ struct MainView: View {
     private var sidebarRig: some View {
         HStack(spacing: 0) {
             Sidebar(width: sidebarWidth, edgeWidth: isLibraryEdgeInLayer ? libraryEdgeWidth : nil)
+                .equatable()
                 .frame(width: shownSidebarWidth)
                 .frame(maxHeight: .infinity)
                 // empty sidebar areas over the page must not click through to it
@@ -690,23 +703,6 @@ struct MainView: View {
 
     private var isAgentPanelFloating: Bool {
         windowSize.width - contentX - agentPanelWidth - rim < Self.narrowestPageBesidePanel
-    }
-
-    /// on the window edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass
-    private var agentPanel: some View {
-        ZStack {
-            AgentPanel().allowsHitTesting(!tabManager.isBoostPanelVisible)
-            BoostPanel().allowsHitTesting(tabManager.isBoostPanelVisible)
-        }
-            .background {
-                if isAgentPanelFloating {
-                    OverlayPanelBackground(width: agentPanelWidth, windowWidth: windowSize.width)
-                        .environment(\.layoutDirection, sidebarOnRight ? .leftToRight : .rightToLeft)
-                }
-            }
-            .environment(\.chromeInk, tabManager.blendedInk)
-            .environment(\.colorScheme, RGBA(tabManager.blendedInk).brightness < 0.5 ? .light : .dark)
-            .environment(\.layoutDirection, .leftToRight)
     }
 
     /// a modal over the window takes the pointer from everything under it
@@ -934,6 +930,55 @@ struct MainView: View {
             let action = rearrange.commitAction()
         else { return }
         withAnimation(Motion.pop) { tabManager.rearrangeSplit(group, action) }
+    }
+}
+
+/// on the window edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass;
+/// a view of its own so a tint change re-runs this rather than the window body
+private struct AgentPanelHost: View {
+    @Environment(TabManager.self) private var tabManager
+    let isFloating: Bool
+    let width: CGFloat
+    let windowWidth: CGFloat
+    let sidebarOnRight: Bool
+
+    var body: some View {
+        let ink = tabManager.blendedInk
+        ZStack {
+            AgentPanel().allowsHitTesting(!tabManager.isBoostPanelVisible)
+            BoostPanel().allowsHitTesting(tabManager.isBoostPanelVisible)
+        }
+        .background {
+            if isFloating {
+                OverlayPanelBackground(width: width, windowWidth: windowWidth)
+                    .environment(\.layoutDirection, sidebarOnRight ? .leftToRight : .rightToLeft)
+            }
+        }
+        .environment(\.chromeInk, ink)
+        .environment(\.colorScheme, RGBA(ink).brightness < 0.5 ? .light : .dark)
+        .environment(\.layoutDirection, .leftToRight)
+    }
+}
+
+/// the collapsed sidebar's download pill over the page's corner, as the pill is off-screen with the sidebar;
+/// a view of its own so tint and shelf changes re-run this rather than the window body
+private struct CollapsedDownloadOverlay: View {
+    @Environment(TabManager.self) private var tabManager
+    let collapsed: Bool
+    let peeking: Bool
+    let edgeInset: Double
+
+    var body: some View {
+        ZStack {
+            if collapsed, !peeking {
+                DownloadPill(isLanding: true)
+                    .frame(width: 240)
+                    .padding(.leading, max(edgeInset, 0) + 12)
+                    .padding(.bottom, max(edgeInset, 0) + 12)
+                    .environment(\.chromeInk, tabManager.blendedInk)
+            }
+        }
+        .animation(Motion.pop, value: collapsed && DownloadManager.shared.shelf.isEmpty)
     }
 }
 
@@ -1374,7 +1419,7 @@ private struct CardStack: View {
 
             // a pane being rearranged, or a sidebar tab dragged into the content
             if rearrange.isDragging {
-                RearrangeOverlay(accent: accent)
+                RearrangeOverlay(accent: tabManager.currentSpace.appearance.backdropMark)
                     .environment(\.layoutDirection, .leftToRight)
             }
         }
@@ -1475,7 +1520,7 @@ private struct CardStack: View {
 
 /// the panel's page-side look, shared with the shell's mask and shadow that draw its edge mid-slide
 enum OverlayPanel {
-    static let corner: CGFloat = 14
+    static let corner = Radius.card
     static let shadowOpacity = 0.45
     static let shadowRadius: CGFloat = 18
     static let shadowX: CGFloat = 6
@@ -1550,7 +1595,7 @@ private struct MiniPlayerAway: View {
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: "pip").font(.system(size: 28)).foregroundStyle(ink.opacity(0.5))
-            Text("Playing in the mini-player").font(.system(size: 13, weight: .medium)).foregroundStyle(ink.opacity(0.7))
+            Text("Playing in the mini-player").font(.body.weight(.medium)).foregroundStyle(ink.opacity(0.7))
             Button("Bring It Back") { BrowserCore.shared.miniPlayer.returnToBrowser() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

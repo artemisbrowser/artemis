@@ -182,9 +182,9 @@ final class ImportModel {
 
     func choosePasswordFile() {
         let panel = NSOpenPanel()
-        panel.message = "Choose the passwords CSV you exported."
+        panel.message = "Choose the passwords file you exported."
         panel.directoryURL = Self.downloads
-        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.allowedContentTypes = [.commaSeparatedText, .json, .zip]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         passwordFile = url
         selection.insert(.passwords)
@@ -369,14 +369,20 @@ final class ImportModel {
         var all: [ImportedLogin] = []
         var taken = 0
         var skipped = 0
+        var kept = 0
         var failed = false
+        var extras: [String] = []
+        func count(_ summary: PasswordStore.ImportSummary) {
+            taken += summary.added + summary.updated
+            skipped += summary.skipped + summary.appOnly
+            kept += summary.kept.count
+        }
         func land(_ text: String, into profile: ImportedProfile) async {
             guard let summary = await store.importCSV(text, into: home(profile).id) else {
                 failed = true
                 return
             }
-            taken += summary.added + summary.updated
-            skipped += summary.skipped
+            count(summary)
         }
         for profile in profiles {
             switch profile.logins {
@@ -392,11 +398,23 @@ final class ImportModel {
             }
         }
         if let passwordFile, let target = profiles.first(where: \.isDefault) ?? profiles.first {
-            if let text = Self.text(passwordFile) { await land(text, into: target) } else { failed = true }
+            let into = home(target).id
+            if let report = try? await ApplePasswordsImport.apply(ApplePasswordsImport.read(passwordFile, into: into), into: into) {
+                count(report.counts)
+                kept += report.keptPasskeys.count
+                if report.passkeys > 0 { extras.append(Self.count(report.passkeys, "passkey")) }
+                if report.cards > 0 { extras.append(Self.count(report.cards, "card")) }
+            } else {
+                failed = true
+            }
         }
-        var line = failed && taken == 0 ? "No passwords came in" : "\(Self.count(taken, "password")) into Artemis Passwords"
+        var line =
+            failed && taken == 0 && extras.isEmpty
+            ? "No passwords came in"
+            : ([Self.count(taken, "password")] + extras).joined(separator: ", ") + " into Artemis Passwords"
         if skipped > 0 { line += " (\(skipped) already there or unusable)" }
-        if passwordFile != nil, taken > 0 { line += ". Now delete the CSV file" }
+        if kept > 0 { line += ", \(kept) kept as is where yours differ" }
+        if passwordFile != nil, taken > 0 || !extras.isEmpty { line += ". Now delete the exported file" }
         if loginsFile, !all.isEmpty {
             line += "; " + store.writePlaintext(
                 Self.csv(all), suggesting: "\(name.lowercased())-passwords.csv", count: all.count)

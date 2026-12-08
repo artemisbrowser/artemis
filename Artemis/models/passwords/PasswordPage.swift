@@ -95,6 +95,33 @@ enum PasswordPage {
         return candidates.map(c => !compiled || compiled.test(c));
         """
 
+    /// `sends(els, home)`, shared with the card filler: "" when each form holding `els`, by every way to submit it,
+    /// posts to `home` or a subdomain into its own frame; else "get", "away" or "window"
+    static let sends = """
+        const attr = (e, n) => Element.prototype.getAttribute.call(e, n);
+        const controls = Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, "elements").get;
+        // read through the prototypes, which a field named `action` or `elements` can't shadow
+        function sends(els, home) {
+          const base = document.querySelector("base[target]");
+          for (const f of new Set(els.map(e => e.form).filter(Boolean))) {
+            const submitters = [...controls.call(f), ...document.querySelectorAll("input[type=image]")]
+              .filter(e => e.form === f && ["formaction", "formmethod", "formtarget"].some(n => e.hasAttribute(n)));
+            const ways = [[attr(f, "action"), attr(f, "method"), attr(f, "target")],
+              ...submitters.map(e => [attr(e, "formaction") ?? attr(f, "action"), attr(e, "formmethod") ?? attr(f, "method"),
+                attr(e, "formtarget") ?? attr(f, "target")])];
+            for (const [action, method, target] of ways) {
+              const into = target ?? (base ? attr(base, "target") : null) ?? "";
+              if (into !== "" && into.toLowerCase() !== "_self") return "window";
+              if ((method ?? "get").toLowerCase() !== "post") return "get";
+              let to;
+              try { to = new URL(action ?? "", document.baseURI); } catch (e) { return "away"; }
+              if (!["http:", "https:"].includes(to.protocol) || (to.hostname !== home && !to.hostname.endsWith("." + home))) return "away";
+            }
+          }
+          return "";
+        }
+        """
+
     static let source = """
     (() => {
       if (globalThis.__artemisPasswords) return;
@@ -460,15 +487,70 @@ enum PasswordPage {
         return r - l >= minimum && bottom - t >= minimum;
       }
 
+      // what a login fill writes: the user name and current password, or the new passwords
+      function logins(user, generated) {
+        const anchor = field?.isConnected ? field : passwords(document)[0] ?? username(document.body, null);
+        if (!anchor) return null;
+        const r = root(anchor), { current, fresh } = roles(r);
+        const name = username(r, current ?? fresh[0] ?? null);
+        return { name, current, fresh, targets: generated ? fresh : [user ? name : null, current].filter(Boolean) };
+      }
+      const boxes = f => f.maxLength === 1 ? [...root(f).querySelectorAll("input")].filter(i => i.maxLength === 1 && visible(i)) : [];
+      \(sends)
+
+      // an iframe that shows `minimum` px each way in this document's viewport: no ancestor here
+      // transparent, invisible, clipped away or scrolled off
+      const zeroClip = /inset\\(\\s*(50|100)%|circle\\(\\s*0|ellipse\\(\\s*0/;
+      function frameVisible(el, minimum) {
+        if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+        const b = el.getBoundingClientRect();
+        let l = Math.max(b.left, 0), t = Math.max(b.top, 0), r = Math.min(b.right, innerWidth), bottom = Math.min(b.bottom, innerHeight);
+        let opacity = 1;
+        for (let n = el; n; n = n.parentElement) {
+          const cs = getComputedStyle(n);
+          opacity *= +cs.opacity;
+          if (opacity < 0.05 || zeroClip.test(cs.clipPath) || cs.clip === "rect(0px, 0px, 0px, 0px)") return false;
+          if (n !== el && /hidden|clip/.test(cs.overflowX + cs.overflowY)) {
+            const c = n.getBoundingClientRect();
+            l = Math.max(l, c.left); t = Math.max(t, c.top); r = Math.min(r, c.right); bottom = Math.min(bottom, c.bottom);
+          }
+        }
+        return r - l >= minimum && bottom - t >= minimum;
+      }
+
+      // frame nonces native registered here before any frame posts one. the first post of each is the
+      // only one heard: from a child shown here it goes on to the parent, and the top answers
+      const expected = new Map();
+      addEventListener("message", e => {
+        const nonce = typeof e.data === "string" && /^artemis-pw-frame:([\\w-]{36})$/.exec(e.data)?.[1];
+        // registered at document start, so the page's own listeners never see a nonce to relay
+        if (nonce) e.stopImmediatePropagation();
+        const wait = nonce && expected.get(nonce);
+        if (!wait || wait.heard || !e.isTrusted) return;
+        wait.heard = true;
+        const el = [...document.querySelectorAll("iframe, frame")].find(f => f.contentWindow === e.source);
+        const shown = !!el && frameVisible(el, wait.minimum);
+        if (parent === window) wait.done(shown);
+        else if (shown) parent.postMessage(e.data, "*");
+      }, true);
+
       Object.defineProperty(globalThis, "__artemisPasswords", { value: Object.freeze({
-        fill(origin, user, password, generated, minimum) {
+        expect(nonce, minimum) {
+          const wait = { minimum, heard: false };
+          wait.result = new Promise(done => { wait.done = done; });
+          expected.set(nonce, wait);
+          setTimeout(() => { expected.delete(nonce); wait.done(false); }, 1500);
+        },
+        announce(nonce) { parent.postMessage("artemis-pw-frame:" + nonce, "*"); },
+        frameShown(nonce) { return expected.get(nonce)?.result ?? false; },
+        // a `home` fill writes only into forms posting to that site
+        fill(origin, user, password, generated, minimum, home) {
           if (window.origin !== origin) return false;
-          const anchor = field?.isConnected ? field : passwords(document)[0] ?? username(document.body, null);
-          if (!anchor) return false;
-          const r = root(anchor), { current, fresh } = roles(r);
-          const name = username(r, current ?? fresh[0] ?? null);
-          const targets = generated ? fresh : [user ? name : null, current].filter(Boolean);
+          const found = logins(user, generated);
+          if (!found) return false;
+          const { name, current, fresh, targets } = found;
           if (!targets.length || !targets.every(el => shows(el, minimum))) return false;
+          if (home != null && sends(targets, home)) return false;
           filling = true;
           try {
             if (generated) fresh.forEach(f => put(f, password));
@@ -482,18 +564,23 @@ enum PasswordPage {
           }
         },
         // a code split across one-digit boxes fills them in order
-        fillCode(origin, code, minimum) {
+        fillCode(origin, code, minimum, home) {
           if (window.origin !== origin || !field?.isConnected || !codeField(field) || !shows(field, minimum)) return false;
-          const boxes = field.maxLength === 1
-            ? [...root(field).querySelectorAll("input")].filter(i => i.maxLength === 1 && visible(i)) : [];
+          const split = boxes(field);
+          if (home != null && sends([field, ...split], home)) return false;
           filling = true;
           try {
-            if (boxes.length === code.length) boxes.forEach((box, i) => put(box, code[i]));
+            if (split.length === code.length) split.forEach((box, i) => put(box, code[i]));
             else put(field, code);
             return true;
           } finally {
             filling = false;
           }
+        },
+        // where a `kind` fill, login or code, would send what it writes: "", "get", "away" or "window"
+        sendsHome(kind, home) {
+          const els = kind === "code" ? (field?.isConnected ? [field, ...boxes(field)] : []) : logins(true, false)?.targets ?? [];
+          return sends(els, home);
         },
         // `kinds` are the field kinds with something to offer in this frame, and `size` is a key's side in
         // CSS px; an `optional` call leaves a document with no such field untracked

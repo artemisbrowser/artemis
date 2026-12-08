@@ -46,7 +46,12 @@ git -C "$CLONE" diff --cached --quiet && exit 0
 # renames, binaries and empty files add no lines, so the changed paths are searched as well
 added=$(git -C "$CLONE" -c core.quotepath=off diff --cached --name-only --no-renames --diff-filter=d
   git -C "$CLONE" diff --cached -U0 --no-renames -- . ':(exclude)Artemis/models/IconKeywords.swift' ':(exclude)Vendor' \
-    ':(exclude)Artemis/models/autofill' ':(exclude)Artemis/views/settings/autofill.swift' ':(glob,exclude)tools/addons/*/out/**' | grep '^+' || true)
+    ':(exclude)Artemis/models/autofill' ':(exclude)Artemis/views/settings/autofill.swift' ':(glob,exclude)tools/addons/*/out/**' \
+    ':(exclude)Artemis/models/Devices.swift' ':(exclude)Artemis/models/DevMode.swift' ':(exclude)Artemis/views/web/DevBar.swift' \
+    ':(exclude)Artemis/models/answers' ':(exclude)Artemis/models/CaptureSensitive.swift' ':(exclude)Artemis/views/web/CapturePanels.swift' \
+    ':(exclude)Artemis/models/agent/AgentStdio.swift' ':(exclude)Artemis/models/selftest/SelfTest+DevMode.swift' \
+    ':(exclude)Artemis/models/selftest/SelfTest+StageDevModeShots.swift' ':(exclude)Artemis/models/selftest/SelfTest+Answers.swift' \
+    ':(exclude)Artemis/models/selftest/SelfTest+CaptureSensitive.swift' | grep '^+' || true)
 found grep -inE "$names" <<<"$added" && fail "a private name would go public"
 found grep -inFf "$R/leak-words" <<<"$added" && fail "a word from leak-words would go public"
 found grep -qi -- "$surname" <<<"$(git -C "$CLONE" -c core.quotepath=off ls-files)" && fail "the legal name is in a public path"

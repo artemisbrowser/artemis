@@ -36,7 +36,7 @@ struct FindBar: View {
                 answerPanel
             }
         }
-        .glassEffect(.regular, in: .rect(cornerRadius: 10))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .padding(12)
         .onAppear {
             isFocused = true
@@ -161,13 +161,13 @@ struct FindBar: View {
                 resolvedQuestion
                 // Scout has no command bar to search from
                 if tabManager.kind == .scout {
-                    Text(text).font(.system(size: 12))
+                    Text(text).font(.callout)
                 } else {
                     offer(text, action: "Search instead", searchInstead)
                 }
             case nil:
                 Text(isRecalling ? "Thinking…" : "Reading the page…")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
@@ -181,30 +181,30 @@ struct FindBar: View {
     @ViewBuilder private var resolvedQuestion: some View {
         if resolved != asked {
             Text("“\(resolved)”")
-                .font(.system(size: 11))
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
         }
     }
 
     private func answerText(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 12))
+            .font(.callout)
             .textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private func footnote(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10))
+            .font(.caption)
             .foregroundStyle(.tertiary)
     }
 
     private func offer(_ text: String, action: String, _ run: @escaping () -> Void) -> some View {
         HStack(spacing: 6) {
-            Text(text).font(.system(size: 12))
+            Text(text).font(.callout)
             Button(action, action: run)
                 .buttonStyle(.link)
-                .font(.system(size: 12))
+                .font(.callout)
         }
     }
 
@@ -322,8 +322,9 @@ struct FindBar: View {
         let script =
             "(((document.body && document.body.innerText) || '').toLowerCase()"
             + ".split(\(json)[0].toLowerCase()).length - 1)"
-        tab.webView.evaluateJavaScript(script) { result, _ in
-            matchCount = (result as? Int) ?? ((result as? Double).map(Int.init) ?? 0)
+        // its own world: the page can't replace `split` and hand back a NaN count
+        tab.webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
+            matchCount = ((try? result.get()) as? Double).flatMap { Int(exactly: $0) } ?? 0
         }
     }
 

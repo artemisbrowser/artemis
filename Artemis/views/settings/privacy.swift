@@ -6,6 +6,7 @@ import SwiftUI
 /// Privacy & Security: the native content blocker, incognito, fingerprinting, site
 /// permissions and error reports. Clearing a profile's data lives under Profiles.
 struct PrivacySettings: View {
+    @State private var forgettingAll = false
     @Environment(TabManager.self) private var tabManager
     @AppStorage(SpaceLock.incognitoRequiresUnlockKey) private var incognitoRequiresUnlock = false
 
@@ -16,6 +17,7 @@ struct PrivacySettings: View {
     @AppStorage(Scripting.allowsJavaScriptKey) private var allowsScriptedJavaScript = false
     @AppStorage(Scripting.showsIncognitoKey) private var showsIncognitoToScripts = true
     @AppStorage(SpotlightIndex.enabledKey) private var showsInSpotlight = SpotlightIndex.enabledByDefault
+    @AppStorage(FaviconStore.duckDuckGoFallbackKey) private var faviconsFromDuckDuckGo = true
 
     var body: some View {
         SettingsPage {
@@ -68,6 +70,8 @@ struct PrivacySettings: View {
                         set: { blocker.keepsAdultSitesOutOfHistory = $0 }
                     ).undoable("Keep Adult Sites Out of History"))
                 .settingsAnchor(.adultHistory)
+                SettingsToggle(title: "Site icons from DuckDuckGo", info: "Sites whose own icon can't be found get one from DuckDuckGo, which sees the site's name. Off shows a globe instead.", isOn: $faviconsFromDuckDuckGo.undoable("Site Icons from DuckDuckGo"))
+                .settingsAnchor(.faviconsFromDuckDuckGo)
                 SettingsPlainRow(title: "Browsing data") {
                     Button("Clear…") { ProfilesNavigator.show(.clearData, for: tabManager.currentProfile.id) }
                 }
@@ -83,7 +87,7 @@ struct PrivacySettings: View {
                     Text(
                         "No site has been given the camera, the microphone, your location, notifications or downloads yet. Artemis asks the first time a site wants one, and remembers your answer here."
                     )
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .settingsAnchor(.sitePermissions)
@@ -102,7 +106,7 @@ struct PrivacySettings: View {
                                             ? permission.icon : permission.blockedIcon
                                     )
                                     .labelStyle(.iconOnly)
-                                    .foregroundStyle(decision == .allow ? .green : .secondary)
+                                    .foregroundStyle(decision == .allow ? .success : .secondary)
                                     .tooltip(
                                         "\(permission.label): "
                                             + (decision == .allow ? "allowed" : "blocked"))
@@ -113,16 +117,19 @@ struct PrivacySettings: View {
                         }
                         .settingsAnchor(record.id == permissions.sorted.first?.id ? .sitePermissions : nil)
                     }
-                    Button("Forget All Sites", role: .destructive) { tabManager.currentProfile.forgetSites() }
+                    Button("Forget All Sites", role: .destructive) { forgettingAll = true }
+                        .confirmationDialog("Forget what every site may do?", isPresented: $forgettingAll) {
+                            Button("Forget All Sites", role: .destructive) { tabManager.currentProfile.forgetSites() }
+                        }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .settingsAnchor(.forgetAllSites)
                 }
             }
 
-            SettingsCard(title: "Blocking by Site", info: "Sites where trackers, ads or cookie banners differ from the switches above. Forget a site to follow them again.") {
+            SettingsCard(title: "Blocking by Site", info: "Sites where trackers, ads or cookie banners differ from the switches above. Change it from a page's site settings. Forget a site to follow them again.") {
                 if blocker.siteChoices.isEmpty {
-                    Text("No site has its own blocking yet. Change it from a page's site settings.")
-                        .font(.system(size: 13))
+                    Text("No site has its own blocking yet.")
+                        .font(.body)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.siteBlocking)
@@ -137,7 +144,7 @@ struct PrivacySettings: View {
                                 if let on = blocker.siteChoices[site]?[kind] {
                                     Label(kind.label, systemImage: kind.icon)
                                         .labelStyle(.iconOnly)
-                                        .foregroundStyle(on ? .green : .secondary)
+                                        .foregroundStyle(on ? .success : .secondary)
                                         .tooltip("\(kind.label): \(on ? "on" : "off")")
                                 }
                             }

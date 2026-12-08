@@ -12,6 +12,7 @@ extension BackupArchive {
         TabManager.autoPictureInPictureKey,
         TabManager.swipeNavigationKey,
         DownloadManager.asksEachTimeKey,
+        CaptureLibrary.showsScreenshotsKey,
         TabManager.hibernateAfterMinutesKey,
         SearchEngine.storageKey,
         SearchSuggest.enabledKey,
@@ -28,6 +29,7 @@ extension BackupArchive {
         "sidebarHoverAreaWidth",
         "sidebarRevealDuration",
         "spaceTransitionDuration",
+        SpaceHeaderStyle.storageKey,
         "dimInactivePanes",
         "splitGapMatchesEdge",
         "splitPaneGap", "splitPaneHold", "splitInnerCorners",
@@ -35,6 +37,7 @@ extension BackupArchive {
         "defaultSplitLinked",
         "showSplitDropGuides",
         TabPreviewCard.enabledKey,
+        Shortcuts.storageKey,
     ] + TabPreviewCard.Kind.allCases.map(\.storageKey)
 
     @MainActor
@@ -50,7 +53,7 @@ extension BackupArchive {
             session: manager.sessionSnapshot(),
             boosts: BoostStore.shared.saved,
             zoomLevels: ZoomStore.shared.levels,
-            preferences: preferences)
+            preferences: preferences, bangs: Bangs.custom)
     }
 }
 
@@ -154,6 +157,8 @@ enum BackupIO {
             for (key, value) in archive.preferences where BackupArchive.preferenceKeys.contains(key) {
                 UserDefaults.standard.set(value.raw, forKey: key)
             }
+            Bangs.merge(archive.bangs ?? [])
+            Shortcuts.shared.reload()
             // the blocker reads its default only at launch; setting it applies the rules now
             ContentBlocker.shared.isEnabled =
                 UserDefaults.standard.object(forKey: ContentBlocker.enabledKey) as? Bool

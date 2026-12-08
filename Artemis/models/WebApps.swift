@@ -202,6 +202,7 @@ final class WebApps {
             guard !Task.isCancelled else { return }
             launcherBefore[app.id] = nil
             guard let app = self.app(app.id) else { return }
+            await landing(app.id)
             rewriteLauncher(from: before, to: app)
         }
     }
@@ -252,10 +253,37 @@ final class WebApps {
         let app = self.app(app.id) ?? app
         apps.removeAll { $0.id == app.id }
         save()
-        launchers?.quit(app.id)
-        try? FileManager.default.removeItem(at: launcher(of: app))
         try? FileManager.default.removeItem(at: Self.pickedImage(of: app))
         window(of: app)?.performClose(nil)
+        let bundle = launcher(of: app)
+        quit(app.id) {
+            if !self.apps.contains(where: { self.launcher(of: $0) == bundle }) { try? FileManager.default.removeItem(at: bundle) }
+        }
+    }
+
+    /// when each launcher still to report in was asked to start
+    private var launched: [UUID: ContinuousClock.Instant] = [:]
+
+    /// asked to start and not yet heard from: a launcher opens its own bundle here once it is up
+    private func isLaunching(_ id: UUID) -> Bool { launched[id].map { $0.duration(to: .now) < .seconds(5) } == true }
+
+    /// returns once a launch in flight has landed. Until then its bundle stays whole and its launcher can't be quit:
+    /// LaunchServices alerts when a bundle changes under a launch
+    private func landing(_ id: UUID) async {
+        while isLaunching(id) { try? await Task.sleep(for: .milliseconds(50)) }
+    }
+
+    /// quits `id`'s launcher, after any launch in flight lands and only if its window is still closed; then `finish`
+    private func quit(_ id: UUID, then finish: @escaping () -> Void = {}) {
+        guard isLaunching(id) else {
+            launchers?.quit(id)
+            return finish()
+        }
+        Task {
+            await landing(id)
+            if ScoutWindow.window(showing: id) == nil { launchers?.quit(id) }
+            finish()
+        }
     }
 
     func window(of app: WebApp) -> NSWindow? { ScoutWindow.window(showing: app.id) }
@@ -268,26 +296,46 @@ final class WebApps {
         } else {
             ScoutWindow.open(app)
             window(of: app)?.level = app.floats ? .floating : .normal
-            if let launchers, !launchers.isRunning(app.id) { launchers.launch(launcher(of: app)) }
+            if let launchers, !launchers.isRunning(app.id) {
+                launched[app.id] = .now
+                launchers.launch(launcher(of: app))
+            }
         }
     }
 
-    /// opens the app `url` launches, once the add-on is ready; false when it is no installed app's launcher
+    /// opens the app `url` launches, once the add-on is ready; false when it is no launcher of ours.
+    /// A removed app's launcher is claimed and dropped: opened as a file it raises a system alert
     func open(launcher url: URL) -> Bool {
         let info = NSDictionary(contentsOf: url.appending(path: "Contents/Info.plist"))
-        guard url.pathExtension == "app", let id = (info?["ArtemisAppID"] as? String).flatMap(UUID.init),
-            let app = apps.first(where: { $0.id == id })
-        else { return false }
+        let id = (info?["ArtemisAppID"] as? String).flatMap(UUID.init)
+        // the launcher we started reporting in, not someone opening the app
+        let ours = id.map(isLaunching) == true
+        if let id { launched[id] = nil }
+        guard url.pathExtension == "app", let app = apps.first(where: { $0.id == id }) else {
+            // by path: the two URLs differ in a trailing slash
+            return url.deletingLastPathComponent().standardizedFileURL.path == Self.launchers.standardizedFileURL.path
+        }
         Task {
-            if await Addons.shared.ready(.webApps) { return open(app) }
+            if await Addons.shared.ready(.webApps) {
+                if !ours || window(of: app) != nil { open(app) }
+                return
+            }
             for running in NSRunningApplication.runningApplications(withBundleIdentifier: info?["CFBundleIdentifier"] as? String ?? "") {
                 running.forceTerminate()
             }
-            guard let manager = BrowserWindows.shared.mainManagers.first else { return }
+            guard !ours, let manager = BrowserWindows.shared.mainManagers.first else { return }
             manager.card = .addon(.webApps)
             BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
         }
         return true
+    }
+
+    /// the write finished before it returns, for `applicationWillTerminate`, where a debounced or queued one dies with the process
+    func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let data = try? JSONEncoder().encode(apps) else { return }
+        AppStorageLocation.writeDurableNow(data, to: fileURL)
     }
 
     private func save() {
@@ -308,11 +356,6 @@ final class WebApps {
             }
             self.attach()
         }
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                if self.saveTask != nil { self.save() }
-            }
-        }
         if Addons.shared.installed.contains(.webApps) { attach() }
     }
 
@@ -328,9 +371,7 @@ final class WebApps {
     }
 
     /// the app's window closed: its launcher quits and gives up the Dock tile
-    func windowClosed(_ id: UUID) {
-        launchers?.quit(id)
-    }
+    func windowClosed(_ id: UUID) { quit(id) }
 
     /// the page's title changed: the Dock tile shows the count it carries
     func titleChanged(_ title: String, for app: WebApp) {

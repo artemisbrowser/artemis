@@ -106,8 +106,10 @@ final class ContentBlocker {
     /// bump when the output changes without a converter version: a vendored patch, a dependency
     /// pin or `FilterConverter` itself
     private static let converterRevision = 5
-    /// how often a running app looks for lists past their expiry, in seconds; no list is asked for sooner
+    /// how often a running app looks for lists past their expiry, in seconds
     private static let refreshPeriod: TimeInterval = 3 * 3600
+    /// a copy is current at least this long, whatever its `! Expires:` line states
+    private static let minimumAge: TimeInterval = 86_400
     /// how long a copy stays current when its list states no expiry
     private static let defaultAge: TimeInterval = 4 * 86_400
 
@@ -438,15 +440,15 @@ final class ContentBlocker {
 
     private func isFresh(_ list: Blocklist) -> Bool {
         let stated = UserDefaults.standard.double(forKey: list.expiryKey)
-        return checked(list).map { Date().timeIntervalSince($0) < (stated > 0 ? stated : Self.defaultAge) } ?? false
+        return checked(list).map { Date().timeIntervalSince($0) < (stated > 0 ? max(stated, Self.minimumAge) : Self.defaultAge) } ?? false
     }
 
-    /// a list's `! Expires:` line in seconds, never under the refresh period
+    /// a list's `! Expires:` line in seconds
     static func expiry(in text: String) -> TimeInterval? {
         guard let stated = text.prefix(4096).firstMatch(of: #/(?m)^! Expires: (\d+) (day|hour)/#),
             let count = TimeInterval(stated.1)
         else { return nil }
-        return max(count * (stated.2 == "day" ? 86_400 : 3600), refreshPeriod)
+        return count * (stated.2 == "day" ? 86_400 : 3600)
     }
 
     /// bring every enabled list up to date, then convert, compile and install what changed.

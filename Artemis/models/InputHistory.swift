@@ -10,6 +10,8 @@ final class InputHistory {
     /// typed query → target key → use count, asymptotic to 10
     private var counts: [String: [String: Double]] = [:]
     private var lastDecay = Date()
+    /// what was last searched for, newest first; the empty bar lists them
+    private(set) var searches: [String] = []
     private let fileURL: URL
     private var saveTask: Task<Void, Never>?
 
@@ -21,6 +23,7 @@ final class InputHistory {
         if let saved = saved ?? Self.read(fileURL) {
             counts = saved.counts
             lastDecay = saved.lastDecay
+            searches = saved.searches ?? []
         }
         decayIfDue()
     }
@@ -56,6 +59,20 @@ final class InputHistory {
         scheduleSave()
     }
 
+    func recordSearch(_ query: String) {
+        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        searches.removeAll { $0.caseInsensitiveCompare(text) == .orderedSame }
+        searches.insert(text, at: 0)
+        searches.removeLast(max(0, searches.count - 10))
+        scheduleSave()
+    }
+
+    func forgetSearch(_ query: String) {
+        searches.removeAll { $0 == query }
+        scheduleSave()
+    }
+
     /// drop every target whose key matches, and any query left with none
     func forget(_ matches: (String) -> Bool) {
         counts = counts.compactMapValues { targets in
@@ -68,6 +85,7 @@ final class InputHistory {
     func clear() {
         AppStorageLocation.discardUnreadable(of: fileURL)
         counts = [:]
+        searches = []
         saveNow(keepsBackup: false)
     }
 
@@ -102,16 +120,17 @@ final class InputHistory {
     nonisolated struct Snapshot: Codable {
         var counts: [String: [String: Double]]
         var lastDecay: Date
+        var searches: [String]?
     }
 
     private func scheduleSave() {
         saveTask?.cancel()
-        let snapshot = Snapshot(counts: counts, lastDecay: lastDecay)
-        let takenAt = AppStorageLocation.snapshotTime()
         let url = fileURL
-        saveTask = Task {
+        saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self else { return }
+            let snapshot = Snapshot(counts: self.counts, lastDecay: self.lastDecay, searches: self.searches)
+            let takenAt = AppStorageLocation.snapshotTime()
             await Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }
                 AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)
@@ -121,7 +140,7 @@ final class InputHistory {
 
     func saveNow(keepsBackup: Bool = true) {
         saveTask?.cancel()
-        let snapshot = Snapshot(counts: counts, lastDecay: lastDecay)
+        let snapshot = Snapshot(counts: counts, lastDecay: lastDecay, searches: searches)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
     }
