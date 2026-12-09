@@ -99,10 +99,13 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
     var name: String?
     /// non-nil when the tab overrides its space's profile
     var profileID: UUID?
+    /// judul halaman terakhir, supaya pin yang belum dimuat tampil sebagai situsnya, bukan host
+    var title: String?
 
     init(
         id: UUID = UUID(), url: String, pinnedURL: String? = nil, landing: String? = nil, isPinned: Bool = false,
-        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil, profileID: UUID? = nil
+        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil, profileID: UUID? = nil,
+        title: String? = nil
     ) {
         self.id = id
         self.url = url
@@ -113,6 +116,7 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         self.keepsLoaded = keepsLoaded
         self.name = name
         self.profileID = profileID
+        self.title = title
     }
 
     init(from decoder: Decoder) throws {
@@ -126,10 +130,11 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         keepsLoaded = try c.decodeIfPresent(Bool.self, forKey: .keepsLoaded) ?? false
         name = try? c.decodeIfPresent(String.self, forKey: .name)
         profileID = try? c.decodeIfPresent(UUID.self, forKey: .profileID)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name, profileID
+        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name, profileID, title
     }
 }
 

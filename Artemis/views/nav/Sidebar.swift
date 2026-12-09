@@ -2166,12 +2166,12 @@ private struct SplitSegmentCell: View {
                 .tooltip(shown.help, keys: shown.keys)
             }
         }
-        .opacity(tab.isHibernated && !lit && !isHovering ? 0.6 : 1)
+        .opacity(tab.isAsleep && !lit && !isHovering ? 0.5 : 1)
         .padding(.leading, 8)
         .padding(.trailing, shown == nil ? 8 : 2)
         .frame(height: metrics.rowHeight)
         .background(RowHighlight(opacity: plain ? 0 : 0.12, isSelected: lit && !plain))
-        .animation(Motion.hover, value: tab.isHibernated)
+        .animation(Motion.hover, value: tab.isAsleep)
         .onHover { isHovering = $0 }
         .animation(Motion.hover, value: shown == nil)
         .modifier(MiddleClickCloseModifier {
@@ -2399,7 +2399,7 @@ struct TabRow: View {
 
             accessory(visible: showsHover)
         }
-        .opacity(tab.isHibernated && !isSelected && !showsHover ? 0.6 : 1)
+        .opacity(tab.isAsleep && !isSelected && !showsHover ? 0.5 : 1)
         .padding(.leading, metrics.rowLeadingPadding)
         .padding(.trailing, metrics.rowTrailingPadding)  // frames the ✕ box
         // a fixed height rather than padding around the content: the hint makes
@@ -2410,7 +2410,7 @@ struct TabRow: View {
         // hover, selection and multi-select all land in one number, so one
         // animation covers them; the split row already eases its own
         .animation(Motion.hover, value: highlightOpacity)
-        .animation(Motion.hover, value: tab.isHibernated)
+        .animation(Motion.hover, value: tab.isAsleep)
     }
 
     /// an off-pinned row: separate hover highlights for the favicon square and the
@@ -2470,12 +2470,12 @@ struct TabRow: View {
             .contentShape(Rectangle())
             .onHover { textHovering = $0 }
         }
-        .opacity(tab.isHibernated && !isSelected && !showsHover ? 0.6 : 1)
+        .opacity(tab.isAsleep && !isSelected && !showsHover ? 0.5 : 1)
         // focused: a single continuous highlight across the whole row, like a
         // normal tab — sits behind the (now transparent) per-zone highlights
         .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected))
         .animation(Motion.hover, value: isSelected)
-        .animation(Motion.hover, value: tab.isHibernated)
+        .animation(Motion.hover, value: tab.isAsleep)
         // slash centred near the seam (favicon square is rowHeight wide). hovering
         // the favicon always hides it (the hint takes over); a focused tab keeps it
         // even while the text is hovered
@@ -2531,7 +2531,7 @@ struct TabRow: View {
     }
 
     @ViewBuilder
-    private var faviconView: some View {
+    private var faviconImage: some View {
         if let favicon = tab.favicon {
             Image(nsImage: favicon)
                 .resizable()
@@ -2546,6 +2546,24 @@ struct TabRow: View {
         }
     }
 
+    private var faviconView: some View {
+        ZStack(alignment: .bottomTrailing) {
+            faviconImage
+                .saturation(tab.isAsleep ? 0 : 1)
+            if tab.isAsleep {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(ink)
+                    .padding(2)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .offset(x: 4, y: 4)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: 16, height: 16)
+        .animation(Motion.hover, value: tab.isAsleep)
+    }
+
     /// what a sighted user reads off the row's own decoration — pin, sound,
     /// sleep — said out loud instead
     private var accessibilityState: String {
@@ -2555,7 +2573,7 @@ struct TabRow: View {
         if let folder { parts.append("in folder \(folder)") }
         if tab.isMuted { parts.append("muted") }
         else if tab.isPlayingMediaContent { parts.append("playing audio") }
-        if tab.isHibernated { parts.append("asleep") }
+        if tab.isAsleep { parts.append("asleep") }
         if let badge { parts.append(UnreadBadge.spoken(badge)) }
         if let host = (tab.url ?? tab.pendingURL)?.host() { parts.append(host) }
         return parts.joined(separator: ", ")

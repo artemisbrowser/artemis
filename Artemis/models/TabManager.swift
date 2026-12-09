@@ -4371,7 +4371,8 @@ final class TabManager {
                 landing: tab.isPinned ? tab.homeLanding?.absoluteString : nil,
                 isPinned: tab.isPinned, lastAccessed: tab.lastAccessed,
                 keepsLoaded: tab.keepsLoaded, name: tab.customName,
-                profileID: tab.customProfileID)
+                profileID: tab.customProfileID,
+                title: tab.isPrivate || tab.title.isEmpty || tab.title == "New Tab" ? nil : tab.title)
         }
         // splits store their tiling tree, with each pane as an index into the
         // same list; the flat fields are kept too for downgrade safety
@@ -4511,6 +4512,7 @@ final class TabManager {
             if record.isPinned { tab.homeLanding = record.landing.flatMap(URL.init(string:)) }
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
+            if let saved = record.title { tab.adopt(restoredTitle: saved) }
             if let customID = record.profileID, customID != profileID {
                 tab.customProfileID = customID
             }

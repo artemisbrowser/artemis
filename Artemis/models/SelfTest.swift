@@ -17722,11 +17722,15 @@ enum SelfTest {
         tab.keepsLoaded = true
         record("lifecycle: a kept-loaded tab never hibernates", !tab.canHibernate)
         tab.keepsLoaded = false
-        let saved = TabRecord(url: "https://example.com/", keepsLoaded: true)
+        let saved = TabRecord(url: "https://example.com/", keepsLoaded: true, title: "Example Domain")
         let decoded = (try? JSONEncoder().encode(saved)).flatMap {
             try? JSONDecoder().decode(TabRecord.self, from: $0)
         }
         record("lifecycle: keep-loaded survives the session file", decoded?.keepsLoaded == true)
+        record("lifecycle: a saved page title survives the session file", decoded?.title == "Example Domain")
+        let legacy = try? JSONDecoder().decode(
+            TabRecord.self, from: #"{"url":"https://example.com/","isPinned":true}"#.data(using: .utf8)!)
+        record("lifecycle: a pre-title session file decodes with no title", legacy?.title == nil && legacy?.isPinned == true)
         record("lifecycle: a page with no beforeunload closes at once", tab.tryClose())
         tab.webView.setSPIValue(true, forKey: "artemisNoSuchKey")
         record(
@@ -17743,6 +17747,9 @@ enum SelfTest {
         record(
             "lifecycle: a hibernated tab keeps its page's title",
             tab.isHibernated && tab.title == "Guarded", tab.title)
+        record("lifecycle: a hibernated tab reads asleep", tab.isAsleep)
+        let unopened = BrowserTab(restoring: URL(string: "https://unopened.selftest.example/")!, pinned: true)
+        record("lifecycle: a restored-unloaded tab reads asleep without hibernating", unopened.isAsleep && !unopened.isHibernated)
 
         // the delegate is called directly: the `_killWebContentProcess` SPI takes the app down with it
         let crashed = BrowserTab()

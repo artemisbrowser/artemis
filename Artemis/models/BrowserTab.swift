@@ -989,6 +989,9 @@ final class BrowserTab: NSObject, Identifiable {
     /// asleep: the web view and its process are released until next selected
     private(set) var isHibernated = false
 
+    /// tidak ada di memori: sedang di-sleep, atau pin/tab hasil restore yang belum dibuka sesi ini
+    var isAsleep: Bool { isHibernated || pendingURL != nil }
+
     /// WebKit's opaque session blob (scroll, forms, back/forward list), kept while asleep
     @ObservationIgnored private var savedInteractionState: Any?
 
@@ -1191,7 +1194,9 @@ final class BrowserTab: NSObject, Identifiable {
     /// of a restored pin at `pinnedURL`, with its session dropped
     func closeToPinned() {
         guard let anchor = pinnedURL ?? url ?? lastAttemptedURL ?? pendingURL else { return }
-        park(at: anchor)
+        // hanya kalau tab masih di halaman pin-nya; kalau sudah navigasi keluar, judul itu milik halaman lain
+        let keptTitle = isOffPinnedURL || title.isEmpty || title == "New Tab" ? nil : title
+        park(at: anchor, title: keptTitle)
         url = anchor
     }
 
