@@ -1369,23 +1369,6 @@ private struct CardCornerControls: View {
                     .padding(.top, tabManager.isFindBarVisible ? 0 : 12)
                     .padding(.trailing, 12)
             }
-            if let tab = tabManager.displayedContentTab, !tab.isPrivate,
-               let pid = tab.profileID, pid != tabManager.currentSpace.profileID,
-               let profile = tabManager.core.profile(pid) {
-                HStack(spacing: 5) {
-                    SpaceGlyph(icon: profile.icon, size: 10)
-                    Text(profile.name)
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(Capsule().strokeBorder(profile.displayColor.opacity(0.8), lineWidth: 1.5))
-                .shadow(color: .black.opacity(0.15), radius: 4, y: 1)
-                .padding(.trailing, 12)
-                .padding(.top, 6)
-            }
         }
         .animation(Motion.panel, value: tabManager.displayedContentTab?.zoomLevel)
     }
