@@ -340,9 +340,10 @@ final class Addons {
         case webApps = "webapps"
         case intelligence
         case agent
+        case capture
 
         /// its code ships in the app, so adding it downloads nothing
-        var isBuiltIn: Bool { [.intelligence, .agent].contains(self) }
+        var isBuiltIn: Bool { [.intelligence, .agent, .capture].contains(self) }
 
         /// those this build lists
         static var offered: [ID] { allCases.filter { ($0 != .boosts || BoostInjection.offered) && !Addons.withdrawn($0) } }

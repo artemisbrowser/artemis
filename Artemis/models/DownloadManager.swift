@@ -18,8 +18,6 @@ final class DownloadItem: NSObject, Identifiable {
     private(set) var fractionCompleted: Double = 0
     private(set) var destination: URL?
     private(set) var errorText: String?
-    private(set) var mimeType: String?
-    private(set) var bytes: Int64 = 0
 
     /// from an incognito window: shown as "Private download", never by name
     let isPrivate: Bool
@@ -27,52 +25,22 @@ final class DownloadItem: NSObject, Identifiable {
     let isBlocked: Bool
 
     @ObservationIgnored private var download: WKDownload?
+    /// an agent's download, saved here without a panel
+    @ObservationIgnored let agentFolder: URL?
     func isFrom(_ webView: WKWebView) -> Bool { download?.webView === webView }
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
     /// the name the requester chose, over the one the response suggests
     @ObservationIgnored private let preferredFilename: String?
-    /// destination set by an agent tool call; skips the save panel
-    @ObservationIgnored var forcedDestination: URL?
-    /// fired once when the download finishes, fails, or cancels
-    @ObservationIgnored var onSettled: ((DownloadItem) -> Void)?
     /// where WebKit writes until the download finishes: `name.download`, so Finder,
     /// Spotlight and launchers never offer a half-written file under its real name
     @ObservationIgnored private var partial: URL?
     /// `destination` came from a save panel, which has already confirmed replacing a file there
     @ObservationIgnored private var replacesDestination = false
 
-    var stateName: String {
-        switch state {
-        case .downloading: "downloading"
-        case .finished: "finished"
-        case .failed: "failed"
-        case .cancelled: "cancelled"
-        }
-    }
-
-    var agentSummary: [String: Any] {
-        var out: [String: Any] = [
-            "id": id.uuidString,
-            "filename": filename,
-            "state": stateName,
-            "bytes": bytes,
-            "progress": fractionCompleted,
-        ]
-        if let destination { out["path"] = destination.path }
-        if let mimeType { out["mimeType"] = mimeType }
-        if let errorText { out["error"] = errorText }
-        return out
-    }
-
-    private func notifySettled() {
-        let handler = onSettled
-        onSettled = nil
-        handler?(self)
-    }
-
-    init(download: WKDownload, filename: String? = nil) {
+    init(download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
         self.download = download
         preferredFilename = filename
+        self.agentFolder = agentFolder
         isPrivate = download.webView.map { !$0.configuration.websiteDataStore.isPersistent } ?? false
         isBlocked = false
         super.init()
@@ -93,6 +61,7 @@ final class DownloadItem: NSObject, Identifiable {
     init(blocked filename: String, isPrivate: Bool) {
         if !filename.isEmpty { self.filename = filename }
         preferredFilename = nil
+        agentFolder = nil
         self.isPrivate = isPrivate
         isBlocked = true
         state = .failed
@@ -107,6 +76,7 @@ final class DownloadItem: NSObject, Identifiable {
         fractionCompleted = error == nil ? 1 : 0
         errorText = error?.localizedDescription
         preferredFilename = nil
+        agentFolder = nil
         self.isPrivate = isPrivate
         isBlocked = false
         super.init()
@@ -119,7 +89,6 @@ final class DownloadItem: NSObject, Identifiable {
         active?.cancel()
         discardPartial()
         DownloadManager.shared.changed(self)
-        notifySettled()
     }
 
     private func finishLifecycle() {
@@ -169,13 +138,32 @@ final class DownloadItem: NSObject, Identifiable {
         return try FileManager.default.replaceItemAt(destination, withItemAt: partial) ?? destination
     }
 
-    /// `url`, or a numbered sibling of it: never a file that's already there
+    /// moves `partial` into `folder` as `name` or a numbered sibling, never over or through anything already
+    /// there, and never into a folder that became a link
+    private static func place(_ partial: URL, into folder: URL, as name: String) throws -> URL {
+        let directory = Darwin.open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        let base = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        for counter in 1...1000 {
+            let candidate = counter == 1 ? name : ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
+            if renameatx_np(AT_FDCWD, partial.path, directory, candidate, UInt32(RENAME_EXCL)) == 0 {
+                return folder.appendingPathComponent(candidate)
+            }
+            guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        throw POSIXError(.EEXIST)
+    }
+
+    private static let agentPartials = AppStorageLocation.directory.appendingPathComponent("Agent downloads", isDirectory: true)
+
+    /// `url`, or a numbered sibling of it: never a name anything, even a dangling link, already has
     static func uniqueURL(for url: URL) -> URL {
         var candidate = url
         let base = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension
         var counter = 2
-        while FileManager.default.fileExists(atPath: candidate.path) {
+        while (try? FileManager.default.attributesOfItem(atPath: candidate.path)) != nil {
             let name = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
             candidate = url.deletingLastPathComponent().appendingPathComponent(name)
             counter += 1
@@ -195,28 +183,9 @@ extension DownloadItem: WKDownloadDelegate {
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
-        mimeType = response.mimeType
-        if response.expectedContentLength > 0 { bytes = response.expectedContentLength }
-        if let forced = forcedDestination {
-            let safeName = Self.sanitizedFilename(preferredFilename ?? suggestedFilename)
-            var isDir: ObjCBool = false
-            let target: URL
-            let replacing: Bool
-            if forced.hasDirectoryPath
-                || (FileManager.default.fileExists(atPath: forced.path, isDirectory: &isDir) && isDir.boolValue)
-            {
-                try? FileManager.default.createDirectory(at: forced, withIntermediateDirectories: true)
-                target = Self.uniqueURL(for: forced.appendingPathComponent(safeName))
-                replacing = false
-            } else {
-                try? FileManager.default.createDirectory(
-                    at: forced.deletingLastPathComponent(), withIntermediateDirectories: true)
-                target = forced
-                replacing = true
-            }
-            replacesDestination = replacing
-            start(at: target, download, completionHandler)
-            return
+        if let agentFolder {
+            let name = (preferredFilename ?? suggestedFilename).replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+            return start(at: Self.uniqueURL(for: agentFolder.appendingPathComponent(Self.plainName(name))), download, completionHandler)
         }
         Self.chooseDestination(for: preferredFilename ?? suggestedFilename, in: download.webView?.window) {
             [weak self] url, picked in
@@ -226,10 +195,11 @@ extension DownloadItem: WKDownloadDelegate {
         }
     }
 
-    private static func sanitizedFilename(_ raw: String) -> String {
-        let shown = String(String.UnicodeScalarView(raw.unicodeScalars.filter { !$0.properties.isBidiControl }))
-        let clean = URL(fileURLWithPath: shown).lastPathComponent
-        return clean.isEmpty || clean == "/" || clean == "." || clean == ".." ? "Download" : clean
+    /// a name shown as it is: no bidi controls, which can show `gpj.command` as `dnammoc.jpg`,
+    /// and no leading dot hiding the file
+    static func plainName(_ name: String) -> String {
+        let plain = String(String.UnicodeScalarView(name.unicodeScalars.filter { !$0.properties.isBidiControl })).drop { $0 == "." }
+        return plain.isEmpty ? "Download" : String(plain)
     }
 
     /// a non-clashing name in the chosen folder, or where a save panel says when asking each time,
@@ -237,9 +207,7 @@ extension DownloadItem: WKDownloadDelegate {
     static func chooseDestination(
         for name: String, in window: NSWindow?, _ chosen: @escaping (URL?, _ picked: Bool) -> Void
     ) {
-        // bidi controls can show `gpj.command` as `dnammoc.jpg`
-        let shown = String(String.UnicodeScalarView(name.unicodeScalars.filter { !$0.properties.isBidiControl }))
-        let name = shown.isEmpty ? "Download" : shown
+        let name = plainName(name)
         // a test run's downloads never land in a folder the user picked
         let folder = AppStorageLocation.isTestRun ? DownloadManager.defaultFolder : DownloadManager.folder
         guard DownloadManager.asksEachTime, !AppStorageLocation.isTestRun else {
@@ -262,16 +230,33 @@ extension DownloadItem: WKDownloadDelegate {
 
         filename = url.lastPathComponent
         destination = url
-        let partial = Self.uniqueURL(for: url.appendingPathExtension("download"))
+        // an agent's partial file sits where agents can't plant a link
+        if agentFolder != nil {
+            try? FileManager.default.createDirectory(at: Self.agentPartials, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let partial = agentFolder == nil
+            ? Self.uniqueURL(for: url.appendingPathExtension("download"))
+            : Self.agentPartials.appendingPathComponent("\(UUID().uuidString).download")
         self.partial = partial
         debugLog("download destination chosen: \(url.path)")
         completionHandler(partial)
     }
 
+    /// an agent's download follows a redirect only to another http or https address
+    func download(
+        _ download: WKDownload, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void
+    ) {
+        let web = ["http", "https"].contains(request.url?.scheme?.lowercased() ?? "") && request.url?.host() != nil
+        decisionHandler(agentFolder == nil || web ? .allow : .cancel)
+    }
+
     func downloadDidFinish(_ download: WKDownload) {
+        guard state != .cancelled else { return discardPartial() }
         if let partial, let destination {
             do {
-                let target = try Self.place(partial, at: destination, replacing: replacesDestination)
+                let target = try agentFolder.map { try Self.place(partial, into: $0, as: destination.lastPathComponent) }
+                    ?? Self.place(partial, at: destination, replacing: replacesDestination)
                 self.destination = target
                 filename = target.lastPathComponent
             } catch {
@@ -284,15 +269,9 @@ extension DownloadItem: WKDownloadDelegate {
             }
             self.partial = nil
         }
-        if let destination,
-            let size = try? destination.resourceValues(forKeys: [.fileSizeKey]).fileSize
-        {
-            bytes = Int64(size)
-        }
         state = .finished
         finishLifecycle()
         DownloadManager.shared.changed(self)
-        notifySettled()
         debugLog("download finished: \(filename)")
     }
 
@@ -306,14 +285,12 @@ extension DownloadItem: WKDownloadDelegate {
         // a -999 we didn't ask for is WebKit dropping a duplicate of another download
         if (error as NSError).code == NSURLErrorCancelled {
             DownloadManager.shared.remove(self)
-            notifySettled()
             return
         }
 
         state = .failed
         errorText = error.localizedDescription
         DownloadManager.shared.changed(self)
-        notifySettled()
         // the description can name the file, so only the code is kept
         Diagnostics.record(
             area: "downloads",
@@ -372,48 +349,12 @@ final class DownloadManager {
         return running.map(\.fractionCompleted).reduce(0, +) / Double(running.count)
     }
 
-    static let agentDownloadsFolder: URL = {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "artemis-agent-downloads", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        return folder
-    }()
-
-    @ObservationIgnored private var agentWaiters: [BrowserTab.ID: (destination: URL?, onItem: (DownloadItem) -> Void)] = [:]
-
-    func hasAgentWaiter(for tabID: BrowserTab.ID) -> Bool {
-        agentWaiters[tabID] != nil
-    }
-
-    func armAgentWaiter(for tabID: BrowserTab.ID, destination: URL?, onItem: @escaping (DownloadItem) -> Void) {
-        agentWaiters[tabID] = (destination, onItem)
-    }
-
-    func cancelAgentWaiter(for tabID: BrowserTab.ID) {
-        agentWaiters.removeValue(forKey: tabID)
-    }
-
-    @discardableResult
-    func register(
-        _ download: WKDownload, filename: String? = nil, tabID: BrowserTab.ID? = nil,
-        destination: URL? = nil, onSettled: ((DownloadItem) -> Void)? = nil
-    ) -> DownloadItem {
+    func register(_ download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
         debugLog("download registered: \(download.originalRequest?.url?.absoluteString ?? "nil")")
-        let item = DownloadItem(download: download, filename: filename)
-        if let destination {
-            item.forcedDestination = destination
-        } else if let tabID, let waiter = agentWaiters.removeValue(forKey: tabID) {
-            item.forcedDestination = waiter.destination ?? Self.agentDownloadsFolder
-            items.insert(item, at: 0)
-            shelf.insert(item, at: 0)
-            updateDock()
-            waiter.onItem(item)
-            return item
-        }
-        item.onSettled = onSettled
+        let item = DownloadItem(download: download, filename: filename, into: agentFolder)
         items.insert(item, at: 0)
         shelf.insert(item, at: 0)
         updateDock()
-        return item
     }
 
     /// the PDF viewer's save: a file the page already holds, written where a download would go

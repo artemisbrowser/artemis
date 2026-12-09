@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
-import CoreImage.CIFilterBuiltins
 
 /// a glass card over a browser window, modal, closed by Esc or its scrim
 enum WindowCard: Equatable {
@@ -20,12 +19,7 @@ enum Gift {
     static let items: [Any] = ["This is my new favourite browser for Mac. Check it out:", link]
 
     /// the link as a QR code, one pixel a module, with its quiet margin
-    static let code: CGImage? = {
-        let filter = CIFilter.qrCodeGenerator()
-        filter.message = Data(link.absoluteString.utf8)
-        filter.correctionLevel = "M"
-        return filter.outputImage.flatMap { CIContext().createCGImage($0, from: $0.extent) }
-    }()
+    static let code = DevMode.code(link.absoluteString)
 
     /// the card over `manager`'s window, which comes to the front
     static func open(in manager: TabManager) {

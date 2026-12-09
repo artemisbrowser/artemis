@@ -46,6 +46,12 @@ final class InstalledExtension: Identifiable {
     /// the one answer about its content scripts' sites, for an extension installed before the
     /// install sheet listed them; nil until asked
     var scriptSitesAllowed: Bool?
+    /// permissions allowed since the install, by name; every profile's instance holds them
+    var extraPermissions: Set<String> = []
+    /// sites allowed since the install, as match patterns; every profile's instance holds them
+    var extraSites: Set<String> = []
+    /// "Don't Allow" to a page it reached for: pages outside its grants are refused, never asked about
+    var refusesMoreSites = false
     /// another profile's first instance starts as a copy of the default profile's storage
     @ObservationIgnored var seedsFromDefault = false
     /// bumped when WebKit reports a change to one of its actions, which aren't observable
@@ -121,19 +127,23 @@ final class InstalledExtension: Identifiable {
         return Set(matches.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
     }
 
-    /// the sites the user agreed to. patterns the manifest declared are granted
-    /// silently; an older install's content script sites still get asked about once
+    /// the sites the user agreed to
     var consentedMatchPatterns: Set<WKWebExtension.MatchPattern> {
-        webExtension.allRequestedMatchPatterns.subtracting(scriptMatchPatterns)
-            .union(webExtension.requestedPermissionMatchPatterns)
-            .union(scriptSitesAllowed == true ? scriptMatchPatterns : [])
+        webExtension.requestedPermissionMatchPatterns.union(scriptSitesAllowed == true ? scriptMatchPatterns : [])
+            .union(extraSites.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
+    }
+
+    /// a permission's name or a match pattern the user has already agreed to
+    func holds(_ item: String) -> Bool {
+        guard let pattern = try? WKWebExtension.MatchPattern(string: item) else {
+            return extraPermissions.contains(item) || webExtension.requestedPermissions.contains(.init(rawValue: item))
+        }
+        return consentedMatchPatterns.contains { $0.matches(pattern) }
     }
 
     /// host match patterns the extension wants to read/modify
     var requestedHostLabels: [String] {
-        Set(webExtension.allRequestedMatchPatterns
-            .union(webExtension.requestedPermissionMatchPatterns)
-            .union(scriptMatchPatterns).map(\.string)).sorted()
+        Set(webExtension.requestedPermissionMatchPatterns.union(scriptMatchPatterns).map(\.string)).sorted()
     }
 
     /// what it will be able to do, in plain words, for the install consent
@@ -211,4 +221,7 @@ struct ExtensionRecord: Codable {
     var profiles: [UUID]?
     var allowsIncognito: Bool?
     var scriptSitesAllowed: Bool?
+    var extraPermissions: Set<String>?
+    var extraSites: Set<String>?
+    var refusesMoreSites: Bool?
 }

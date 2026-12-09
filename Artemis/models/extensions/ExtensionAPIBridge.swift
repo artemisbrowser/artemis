@@ -75,7 +75,7 @@ final class ExtensionAPIBridge {
             return ["live": Array(live)]
 
         case "rules.writing":
-            rulesWriting[id, default: 0] += message["add"] as? Int ?? 0
+            rulesWriting[id, default: 0] += max(-1, min(1, message["add"] as? Int ?? 0))
             return ["ok": true]
 
         case "runtime.installedNow":
@@ -90,8 +90,10 @@ final class ExtensionAPIBridge {
 
         case "identity.launch":
             let interactive = message["interactive"] as? Bool ?? false
+            // cleartext only to this Mac
             guard let url = (message["url"] as? String).flatMap(URL.init(string:)),
-                Self.isAllowedAuthURL(url)
+                url.scheme?.lowercased() == "https"
+                    || url.scheme?.lowercased() == "http" && ["localhost", "127.0.0.1", "::1"].contains(url.host()?.lowercased())
             else { return ["error": "Authorization page could not be loaded."] }
             let host = ExtensionCompat.redirectHost(
                 storedID: context.uniqueIdentifier, manifest: context.webExtension.manifest)
@@ -173,7 +175,7 @@ final class ExtensionAPIBridge {
                 $0.kind == .incognito && context.hasAccessToPrivateData && $0.currentSpace.profileID == profile
                     ? $0 : nil
             }
-            guard let manager = incognito ?? windows.browserScope ?? windows.seed ?? ExtensionManager.shared.tabManager
+            guard let manager = incognito ?? windows.browserOrSeed ?? ExtensionManager.shared.tabManager
             else { return ["ok": false] }
             if manager.currentSpace.profileID == profile {
                 if message["disposition"] as? String == "CURRENT_TAB", let tab = manager.selectedTab {
@@ -501,13 +503,6 @@ final class ExtensionAPIBridge {
         url.scheme == context.baseURL.scheme && url.host() == context.baseURL.host()
     }
 
-    private static func isAllowedAuthURL(_ url: URL) -> Bool {
-        let scheme = url.scheme?.lowercased()
-        if scheme == "https" { return true }
-        guard scheme == "http", let host = url.host()?.lowercased() else { return false }
-        return host == "localhost" || host == "127.0.0.1" || host == "::1"
-    }
-
     // MARK: - Downloads
 
     /// a web URL downloads through a tab of the extension's profile, the current one first, so it
@@ -515,8 +510,7 @@ final class ExtensionAPIBridge {
     /// quarantined
     private func download(_ message: [String: Any], for context: WKWebExtensionContext) async -> [String: Any] {
         let name = (message["filename"] as? String)
-            .map { URL(fileURLWithPath: $0).lastPathComponent }
-            .flatMap { ["", "/", ".", ".."].contains($0) ? nil : $0 }
+            .map { DownloadItem.plainName(URL(fileURLWithPath: $0).lastPathComponent.replacingOccurrences(of: "/", with: "")) }
         guard let encoded = message["bytesBase64"] as? String else {
             guard let url = (message["url"] as? String).flatMap(URL.init(string:)),
                 url.scheme == "https" || url.scheme == "http"
@@ -557,8 +551,8 @@ final class ExtensionAPIBridge {
 }
 
 /// `identity.launchWebAuthFlow`: the provider's page in the calling extension's profile, stopped
-/// at the first navigation to the redirect host. the window appears only once a load finishes
-/// without reaching it
+/// at the first navigation to the redirect host, which ends the flow only from the main frame and
+/// over https. the window appears only once a load finishes without reaching it
 final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
     private let url: URL
     private let redirectHost: String
@@ -597,15 +591,14 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
         _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         let target = navigationAction.request.url
-        let scheme = target?.scheme?.lowercased()
-        let isMainFrame = navigationAction.targetFrame?.isMainFrame == true
         if let target, target.host()?.lowercased() == redirectHost {
-            if isMainFrame, scheme == "https" { finish(target) }
+            if navigationAction.targetFrame?.isMainFrame == true { finish(target.scheme?.lowercased() == "https" ? target : nil) }
             return (.cancel, preferences)
         }
+        let scheme = target?.scheme?.lowercased()
         let isBlank = scheme == "about" && ["about:blank", "about:srcdoc"].contains(target?.absoluteString.lowercased() ?? "")
         guard scheme == "https" || scheme == "http" || isBlank else { return (.cancel, preferences) }
-        if isMainFrame {
+        if navigationAction.targetFrame?.isMainFrame == true {
             ContentBlocker.shared.gate(preferences, for: target, ephemeral: !webView.configuration.websiteDataStore.isPersistent)
         }
         return (.allow, preferences)
@@ -626,20 +619,18 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
     ) {
         let error = error as NSError
         let failing = error.userInfo[NSURLErrorFailingURLErrorKey] as? URL
-        if failing?.scheme?.lowercased() == "https", failing?.host()?.lowercased() == redirectHost {
-            finish(failing)
+        if failing?.host()?.lowercased() == redirectHost {
+            finish(failing?.scheme?.lowercased() == "https" ? failing : nil)
         } else if window == nil, ![NSURLErrorCancelled, 102].contains(error.code) {
             finish(nil)
         }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        if ![NSURLErrorCancelled, 102].contains((error as NSError).code) { finish(nil) }
+        if window == nil, ![NSURLErrorCancelled, 102].contains((error as NSError).code) { finish(nil) }
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        finish(nil)
-    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { finish(nil) }
 
     func windowWillClose(_ notification: Notification) { finish(nil) }
 

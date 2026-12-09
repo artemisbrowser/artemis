@@ -409,7 +409,7 @@ final class PageTranslator {
     }
 
     func start() {
-        task = Task { [weak self] in await self?.run() }
+        task = Task { await run() }
     }
 
     /// `restoring` puts the original text back in every frame
@@ -518,8 +518,8 @@ final class PageTranslator {
         polling += 1
         let pollTask = Task { [weak self] in
             defer {
+                // a frame that stops answering mid-pass (navigated, restored) has still finished scanning
                 if let self {
-                    // a frame that stops answering mid-pass (navigated, restored) has still finished scanning
                     self.queued += 1
                     self.sink.yield(Batch(frame: frame, token: token, units: [], framesChanged: false, more: false))
                     self.polling -= 1

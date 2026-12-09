@@ -194,10 +194,10 @@ struct EssentialTile: View {
             .frame(height: metrics.essentialTileHeight)
             .background(
                 Color.clear
-                    .chromeGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous), lit: isSelected || showsHover)
+                    .chromeGlass(in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous), lit: isSelected || showsHover)
                     .opacity(isSelected || showsHover ? 1 : 0.5))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(accent.opacity(isSelected ? 0.9 : 0), lineWidth: 1.5)
             )
             .overlay(alignment: .topTrailing) {
@@ -208,7 +208,7 @@ struct EssentialTile: View {
                 }
             }
             .animation(Motion.hover, value: tab.unread)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .animation(Motion.hover, value: isHovering)
             .animation(Motion.pop, value: isSelected)
             // report each tile's frame in the shared drag space, so the grid can
@@ -223,7 +223,10 @@ struct EssentialTile: View {
                 }
             }
             .onTapGesture { click(NSApp.currentEvent) }
-            .onHover { isHovering = $0 }
+            .onHover { hovering in
+                isHovering = hovering
+                tabManager.hoverRow(tab, hovering)
+            }
             .modifier(TabPreviewHover(tab: tab))
             // inside the element, so its words never become the tile's name
             .tooltip(tab.badgedTitle)
@@ -281,7 +284,7 @@ struct EssentialTile: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: metrics.essentialFaviconSize, height: metrics.essentialFaviconSize)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: metrics.essentialFaviconSize - 2))

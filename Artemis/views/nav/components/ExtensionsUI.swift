@@ -25,7 +25,7 @@ private struct ExtensionActionButton: View {
 
     /// bare icons match the url bar's own glyphs (a 13pt bold symbol reads ~16pt)
     private var iconSize: CGFloat { tile ? boxSize - 16 : 16 }
-    private var corner: CGFloat { tile ? 11 : 6 }
+    private var corner: CGFloat { tile ? Radius.row : Radius.control }
     /// popover tiles take the popover's own ink; the url-bar strip takes the sidebar's
     private var ink: Color { tile ? .primary : chromeInk }
     private var plate: AnyShape {
@@ -103,7 +103,7 @@ private struct ExtensionActionButton: View {
     @ViewBuilder private var badge: some View {
         if let action = extensions.action(for: ext), !action.badgeText.isEmpty {
             Text(action.badgeText)
-                .font(.system(size: 8, weight: .bold))
+                .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 3)
                 .frame(minWidth: 12, minHeight: 12)
@@ -294,7 +294,7 @@ struct ExtensionsDropdownSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Extensions")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.body.weight(.semibold))
                 .foregroundStyle(.primary.opacity(0.9))
 
             LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
@@ -306,8 +306,8 @@ struct ExtensionsDropdownSection: View {
 
             if let addError {
                 Text(addError)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.red.opacity(0.9))
+                    .font(.subheadline)
+                    .foregroundStyle(.error.opacity(0.9))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -320,10 +320,10 @@ struct ExtensionsDropdownSection: View {
                 .foregroundStyle(.primary.opacity(addHovering ? 0.95 : 0.7))
                 .frame(width: 44, height: 44)
                 .background(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                         .fill(.primary.opacity(addHovering ? 0.18 : 0.08))
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { addHovering = $0 }
@@ -387,8 +387,8 @@ private struct AddSourceRow: View {
                     .font(.system(size: 14, weight: .medium))
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title).font(.system(size: 13, weight: .medium))
-                    Text(subtitle).font(.system(size: 11)).foregroundStyle(.primary.opacity(0.5))
+                    Text(title).font(.body.weight(.medium))
+                    Text(subtitle).font(.subheadline).foregroundStyle(.primary.opacity(0.5))
                 }
                 Spacer(minLength: 0)
             }
@@ -397,10 +397,10 @@ private struct AddSourceRow: View {
             .frame(height: 40)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isHovering ? 0.13 : 0))
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
@@ -451,8 +451,9 @@ private enum ExtensionConsent {
         alert.informativeText = lines.joined(separator: "\n")
 
         if let icon = ext.icon(size: 64) { alert.icon = icon }
-        alert.addButton(withTitle: "Install")
-        alert.addButton(withTitle: "Cancel")
+        // click-only: no Return, real or synthesized, installs
+        alert.addButton(withTitle: "Install").keyEquivalent = ""
+        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
         return alert.runModal() == .alertFirstButtonReturn
     }
 }

@@ -49,7 +49,10 @@ final class TabManager {
         if tabsOnTop { isTabBarHidden.toggle() } else { isSidebarCollapsed.toggle() }
     }
 
-    var selectedSpaceID: Space.ID
+    var selectedSpaceID: Space.ID {
+        // a row slid away stays hovered until the pointer moves; a middle click must not close it
+        didSet { if selectedSpaceID != oldValue { hoveredRow = nil } }
+    }
 
     /// fractional index into `spaces` driving the sidebar pager: 1.2 is 20% of
     /// the way from space 1 to space 2. springs with overshoot on a swipe release
@@ -199,10 +202,15 @@ final class TabManager {
         isZapping = true
         tab.webHost?.focusHostedWebView()
         Task {
-            await BoostZap.pick(in: tab, keep: keep) { selector in
+            await BoostZap.pick(in: tab, keep: keep) { pick in
+                guard keep else {
+                    if !tab.onceZaps.contains(where: { $0.selector == pick.selector }) { tab.onceZaps.append(pick) }
+                    return
+                }
                 let store = BoostStore.shared
                 store.edit(store.covering(host ?? site) ?? Boost(host: host ?? site), unsaved: tab.isPrivate) { boost in
-                    if boost.zaps?.contains(selector) != true { boost.zaps = (boost.zaps ?? []) + [selector] }
+                    if boost.zaps?.contains(pick.selector) != true { boost.zaps = (boost.zaps ?? []) + [pick.selector] }
+                    boost.zapNames = (boost.zapNames ?? [:]).merging([pick.selector: pick.name]) { $1 }
                     boost.isEnabled = true
                 }
             }
@@ -300,22 +308,6 @@ final class TabManager {
     var renamingTab: BrowserTab?
     /// the new-space creator is up; it is the only way a space is created
     var isSpaceCreatorVisible = false
-    /// the Payment Card Vault popover is open
-    var isCardVaultOpen = false
-
-    func openCardVault() {
-        guard !SpaceLock.shared.isLocked(currentSpace) else { return }
-        if isSidebarCollapsed, !BrowserToolbar.isShown { sidebarPeekRequest += 1 }
-        isCardVaultOpen = true
-    }
-
-    func toggleCardVault() {
-        if isCardVaultOpen {
-            isCardVaultOpen = false
-        } else {
-            openCardVault()
-        }
-    }
     /// a window drag is in flight: the floating sidebar must not read the window
     /// moving under a still pointer as the pointer leaving
     var isDraggingWindow = false
@@ -334,6 +326,55 @@ final class TabManager {
     @ObservationIgnored private var hoveredLinkPage: ObjectIdentifier?
     /// where the pointer hovered that link, in the window's top-left coordinates (SwiftUI's .global)
     var hoveredLinkPointer: CGPoint?
+    /// the Library panel is open in place of the sidebar's tab list; the window
+    /// layout widens the sidebar by its rail meanwhile
+    var isLibraryOpen = false
+
+    /// only a browser window has a Library: an incognito one has no way back out of it
+    func openLibrary(_ mode: LibraryMode) {
+        guard kind == .main else { return }
+        UserDefaults.standard.set(mode.rawValue, forKey: LibraryMode.storageKey)
+        isLibraryOpen = true
+    }
+    /// the space a click-jump is leaving, while the slide runs. a jump of any
+    /// length slides one slot: the strip starts one slot short of the
+    /// destination with the origin drawn there, so 1 → 10 is drawn as 1 → 2
+    private(set) var glideOrigin: Int?
+    private var glideToken = 0
+
+    /// `spaces` as the filmstrip, backdrop and switcher lay them out — the real
+    /// order, except that during a jump the space being left sits in the slot
+    /// next to the destination
+    var stripSpaces: [Space] {
+        if let privateSpace { return [privateSpace] }
+        guard let glideOrigin, spaces.indices.contains(glideOrigin),
+            let target = spaces.firstIndex(where: { $0.id == selectedSpaceID }),
+            abs(target - glideOrigin) > 1
+        else { return spaces }
+        var strip = spaces
+        strip.swapAt(glideOrigin, target - (target > glideOrigin ? 1 : -1))
+        return strip
+    }
+    var urlFieldFocusRequest = 0
+    /// ⌘G / ⌘⇧G: bumped by the menu, watched by the find bar, which owns the search
+    var findNextRequest = 0
+    var findPreviousRequest = 0
+    /// a space whose editor the top header opens once that space's header is up;
+    /// the header clears it, so it survives a header mounted after it was set
+    var editSpacePending: Space.ID?
+    /// bumped to peek a collapsed sidebar, as a dwell on the window edge does
+    var sidebarPeekRequest = 0
+    /// bumped to peek a collapsed sidebar for a moment, long enough to see a tab arrive
+    var sidebarGlanceRequest = 0
+    /// true while a sidebar-spawned popover (e.g. the space editor) is open,
+    /// so the floating overlay sidebar won't dismiss out from under it
+    var isSidebarPopoverOpen = false
+    /// the sidebar is on screen and done sliding in, so a popover can anchor inside it
+    var isSidebarSettled = true
+    /// a folder's peek panel hangs off the sidebar's trailing edge, over the page
+    var isFolderPeekOpen = false
+    var isCardVaultOpen = false
+
     struct ToastInfo: Equatable, Identifiable {
         let id = UUID()
         let icon: String
@@ -389,53 +430,14 @@ final class TabManager {
     func showCopyToast(asMarkdown: Bool = false) {
         showToast(icon: "link", message: asMarkdown ? "Markdown link copied" : "Clean URL copied")
     }
-    /// the Library panel is open in place of the sidebar's tab list; the window
-    /// layout widens the sidebar by its rail meanwhile
-    var isLibraryOpen = false
 
-    /// only a browser window has a Library: an incognito one has no way back out of it
-    func openLibrary(_ mode: LibraryMode) {
-        guard kind == .main else { return }
-        UserDefaults.standard.set(mode.rawValue, forKey: LibraryMode.storageKey)
-        isLibraryOpen = true
+    /// the menu, its key and the command bar open the card popover through this; a locked space shows no cards
+    func toggleCardVault() {
+        guard !isCardVaultOpen else { return isCardVaultOpen = false }
+        guard !SpaceLock.shared.isLocked(currentSpace), unlockedContentTab != nil else { return }
+        if isSidebarCollapsed, !BrowserToolbar.isShown { sidebarPeekRequest += 1 }
+        isCardVaultOpen = true
     }
-    /// the space a click-jump is leaving, while the slide runs. a jump of any
-    /// length slides one slot: the strip starts one slot short of the
-    /// destination with the origin drawn there, so 1 → 10 is drawn as 1 → 2
-    private(set) var glideOrigin: Int?
-    private var glideToken = 0
-
-    /// `spaces` as the filmstrip, backdrop and switcher lay them out — the real
-    /// order, except that during a jump the space being left sits in the slot
-    /// next to the destination
-    var stripSpaces: [Space] {
-        if let privateSpace { return [privateSpace] }
-        guard let glideOrigin, spaces.indices.contains(glideOrigin),
-            let target = spaces.firstIndex(where: { $0.id == selectedSpaceID }),
-            abs(target - glideOrigin) > 1
-        else { return spaces }
-        var strip = spaces
-        strip.swapAt(glideOrigin, target - (target > glideOrigin ? 1 : -1))
-        return strip
-    }
-    var urlFieldFocusRequest = 0
-    /// ⌘G / ⌘⇧G: bumped by the menu, watched by the find bar, which owns the search
-    var findNextRequest = 0
-    var findPreviousRequest = 0
-    /// a space whose editor the top header opens once that space's header is up;
-    /// the header clears it, so it survives a header mounted after it was set
-    var editSpacePending: Space.ID?
-    /// bumped to peek a collapsed sidebar, as a dwell on the window edge does
-    var sidebarPeekRequest = 0
-    /// bumped to peek a collapsed sidebar for a moment, long enough to see a tab arrive
-    var sidebarGlanceRequest = 0
-    /// true while a sidebar-spawned popover (e.g. the space editor) is open,
-    /// so the floating overlay sidebar won't dismiss out from under it
-    var isSidebarPopoverOpen = false
-    /// the sidebar is on screen and done sliding in, so a popover can anchor inside it
-    var isSidebarSettled = true
-    /// a folder's peek panel hangs off the sidebar's trailing edge, over the page
-    var isFolderPeekOpen = false
     /// the live tab list's scrolling, for the sidebar and for what sits beside it
     let sidebarScroll = SidebarScroll()
 
@@ -495,7 +497,7 @@ final class TabManager {
     static var pinnedLinksPeek: Bool { UserDefaults.standard.object(forKey: pinnedLinksPeekKey) as? Bool ?? true }
     static let newTabOpensPageKey = "newTabOpensPage"
     static var newTabOpensPage: Bool { UserDefaults.standard.bool(forKey: newTabOpensPageKey) }
-    /// whether links opened in the background wait to load until clicked, off (loads immediately) by default
+    /// background tabs wait for a click before loading, when this is on
     static let lazyBackgroundTabsKey = "lazyBackgroundTabs"
     static var lazyBackgroundTabs: Bool { UserDefaults.standard.bool(forKey: lazyBackgroundTabsKey) }
 
@@ -625,6 +627,7 @@ final class TabManager {
         SharedWebContent.everywhere { ucc in
             FingerprintNoise.install(into: ucc)
             ChromeDisguise.install(into: ucc)
+            WebRTCRelay.shared.install(into: ucc)
         }
 
         // status-capsule link hover, reported from every tab via the shared UCC to
@@ -642,8 +645,9 @@ final class TabManager {
 
         // playing-media state, for the sidebar speaker indicator, tab mute and Now Playing
         let media = MediaStateReporter { [weak self] webView, info, frame, playing, pageMedia in
-            guard let tab = (webView.navigationDelegate as? BrowserTab)
-                ?? (self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed)?.tab(hosting: webView)
+            // the first window's manager installs this for every window, and may close first
+            guard let tab = (webView.navigationDelegate as? BrowserTab).flatMap({ $0.madeWebView === webView ? $0 : nil })
+                ?? (self ?? BrowserWindows.shared.browserOrSeed)?.tab(hosting: webView)
             else { return }
             tab.setFramePlaying(playing, frame: frame)
             tab.setFrameMedia(pageMedia, frame: frame, info: info)
@@ -657,7 +661,6 @@ final class TabManager {
             EditingFocusReporter.install(into: ucc)
             ScrollReporter.install(into: ucc)
             HomeEgg.install(into: ucc)
-            AgentPage.install(into: ucc)
         }
         mediaStateReporter = media
 
@@ -937,6 +940,8 @@ final class TabManager {
             ExtensionAPIBridge.forgetIncognitoContentSettings()
             ChromeDisguise.forgetEphemeral()
             ContentBlocker.shared.forgetEphemeral()
+            FaviconStore.shared.forgetPrivate()
+            BrowserTab.forgetPrivateWarmPage()
         }
     }
 
@@ -1133,12 +1138,14 @@ final class TabManager {
     /// grown out of the sidebar's pill, or centred like ⌘T under the toolbar
     func editAddress() {
         guard kind != .scout else { return }
+        // a developer page's address grows where it sits, toolbar or not
+        let inBar = BrowserToolbar.isShown && unlockedContentTab?.isDevPage != true
         if isCommandBarVisible {
-            if BrowserToolbar.isShown { commandBarEditsAddress = true }
+            if inBar { commandBarEditsAddress = true }
             commandBarFocusRequest += 1
             return
         }
-        if BrowserToolbar.isShown {
+        if inBar {
             commandBarEditsAddress = true
         } else {
             addressBarOrigin = urlPillFrame.flatMap { isInWindow($0) ? $0 : nil } ?? .zero
@@ -1264,6 +1271,24 @@ final class TabManager {
         } else {
             requestClose(selectedTab)
         }
+    }
+
+    /// the sidebar tab row or favourite under the pointer
+    @ObservationIgnored weak var hoveredRow: BrowserTab?
+
+    func hoverRow(_ tab: BrowserTab, _ hovering: Bool) {
+        if hovering { hoveredRow = tab } else if hoveredRow === tab { hoveredRow = nil }
+    }
+
+    /// what a sidebar row's close button does: an open pinned tab closes and keeps its pin
+    func closeRow(_ tab: BrowserTab) {
+        requestClose(tab, keepingPin: tab.isPinned && tab.pendingURL == nil)
+    }
+
+    /// a middle click on the sidebar closes the hovered row as its close button would; a favourite goes home
+    func closeHoveredRow() {
+        guard let tab = hoveredRow, allTabs.contains(where: { $0 === tab }) else { return }
+        closeRow(tab)
     }
 
     /// `close` / `closeAndKeepPinned` once the page's `beforeunload` allows it. A page whose
@@ -1465,8 +1490,8 @@ final class TabManager {
         guard let scheme = url.scheme, scheme == "http" || scheme == "https" else { return }
         Task { [weak tab] in
             try? await Task.sleep(for: .milliseconds(1500))
-            guard let tab, tab.url == url else { return }
-            guard let text = await PageText.extract(from: tab.webView) else { return }
+            guard let tab, tab.url == url, !tab.holdsAgentFill else { return }
+            guard let text = await PageText.extract(from: tab.webView), !tab.holdsAgentFill else { return }
             await index.record(url: url, title: title, body: text)
         }
     }
@@ -2190,10 +2215,10 @@ final class TabManager {
     func demoteEssential(_ tab: BrowserTab, to container: SidebarContainer, at index: Int) {
         guard tab.isEssential else { return }
         recordingLayout("Move to Tabs") {
-            essentials.removeAll { $0.id == tab.id }
             tab.isEssential = false
-            // moveTab adopts it into the current space and slots it in
+            // moveTab adopts it into the current space and slots it in, while it's still a favourite
             moveTab(tab, to: container, at: index)
+            essentials.removeAll { $0.id == tab.id }
             selectedTabID = tab.id
             forgetEssentials([tab])
         }
@@ -2293,6 +2318,9 @@ final class TabManager {
     func moveTab(
         _ tab: BrowserTab, in target: Space? = nil, to container: SidebarContainer, at index: Int
     ) {
+        // a tab closed while it was being dragged stays closed
+        guard core.allEssentials.contains(where: { $0.id == tab.id }) || allSpaces.contains(where: { $0.tabs.contains { $0.id == tab.id } })
+        else { return }
         recordingLayout("Move Tab") {
             let space = target ?? currentSpace
             // a tab another space still holds (a drag carried across a space switch) moves over
@@ -2478,7 +2506,7 @@ final class TabManager {
         archiveStaleTabs()
         archiveTimer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
+                guard let manager = self ?? BrowserWindows.shared.browserOrSeed else { return }
                 manager.archiveStaleTabs()
             }
         }
@@ -2601,7 +2629,7 @@ final class TabManager {
         source.setEventHandler { [weak self, weak source] in
             let critical = source?.data.contains(.critical) ?? true
             Task { @MainActor in
-                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
+                guard let manager = self ?? BrowserWindows.shared.browserOrSeed else { return }
                 await manager.relieveMemoryPressure(critical: critical)
             }
         }
@@ -2612,7 +2640,7 @@ final class TabManager {
             withTimeInterval: PerfFlags.keepsNewestAwake ? 60 : 300, repeats: true
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let manager = self ?? BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed else { return }
+                guard let manager = self ?? BrowserWindows.shared.browserOrSeed else { return }
                 Task { await manager.hibernateIdleTabs() }
             }
         }
@@ -3120,6 +3148,16 @@ final class TabManager {
         themeStepStack.removeAllActions()
     }
 
+    /// move a tab to another profile, rebuilding its web view in that profile's jar
+    func setProfile(_ profileID: Profile.ID, for tab: BrowserTab) {
+        guard tab.profileID != profileID else { return }
+        let space = space(of: tab) ?? currentSpace
+        tab.customProfileID = (profileID == space.profileID ? nil : profileID)
+        let store = ProfileStore.dataStore(for: profileID)
+        tab.rebuildWebView(with: store)
+        scheduleSave()
+    }
+
     /// move a space to another profile, rebuilding its tabs' web views in that
     /// profile's jar. the pages reload signed in as the new profile
     func setProfile(_ profileID: Profile.ID, for space: Space) {
@@ -3143,16 +3181,6 @@ final class TabManager {
             manager.essentialBySpace[space.id] = nil
             if manager.currentSpace === space { manager.prepareCurrentSpace() }
         }
-        scheduleSave()
-    }
-
-    /// move a tab to another profile, rebuilding its web view in that profile's jar
-    func setProfile(_ profileID: Profile.ID, for tab: BrowserTab) {
-        guard tab.profileID != profileID else { return }
-        let space = space(of: tab) ?? currentSpace
-        tab.customProfileID = (profileID == space.profileID ? nil : profileID)
-        let store = ProfileStore.dataStore(for: profileID)
-        tab.rebuildWebView(with: store)
         scheduleSave()
     }
 
@@ -3212,6 +3240,7 @@ final class TabManager {
         LiveSource.forget(profile.id)
         PasswordStore.shared.deleteAll(in: profile.id)
         AutofillStore.shared.deleteAll(in: profile.id)
+        AgentBridge.shared.powers[profile.id] = nil
         // before the jar goes: an extension controller still holding it keeps it on disk
         ExtensionManager.shared.profileDeleted(profile.id)
         profile.discardFiles()
@@ -3276,14 +3305,19 @@ final class TabManager {
         }
     }
 
-    /// the page launch will show gets its web view, unloaded, once a window is on screen (or
-    /// after 1 s), so building it never delays the window and overlaps the rule-list lookup
-    private func makeLaunchPageOnceVisible() async {
+    /// returns once one of this manager's windows is on screen, or after 1 s
+    func untilWindowVisible() async {
         let start = ContinuousClock.now
         while !NSApp.windows.contains(where: { $0.occlusionState.contains(.visible) && BrowserWindows.shared.manager(for: $0) === self }),
             ContinuousClock.now - start < .seconds(1) {
             try? await Task.sleep(for: .milliseconds(4))
         }
+    }
+
+    /// the page launch will show gets its web view, unloaded, once a window is on screen (or
+    /// after 1 s), so building it never delays the window and overlaps the rule-list lookup
+    private func makeLaunchPageOnceVisible() async {
+        await untilWindowVisible()
         #if ARTEMIS_LAB
             Bench.mark("launch page: window visible")
         #endif
@@ -3413,15 +3447,6 @@ final class TabManager {
     func setMutedForSelection(_ muted: Bool) {
         for tab in selectedTabs where tab.isMuted != muted { tab.toggleMuted() }
         clearSelection()
-    }
-
-    func canHibernate(_ tab: BrowserTab) -> Bool {
-        !visibleTabIDs.contains(tab.id) && tab.canHibernate
-    }
-
-    func hibernate(_ tab: BrowserTab) {
-        guard canHibernate(tab) else { return }
-        tab.hibernate()
     }
 
     /// put the selection to sleep now, sparing whatever is on screen
@@ -3697,6 +3722,9 @@ final class TabManager {
     /// against a whole-group outer edge, or onto another pane's centre to swap.
     /// the dragged pane stays focused
     func rearrangeSplit(_ group: SplitGroup, _ action: SplitRearrange) {
+        // a pane closed while the drag was in flight is no longer a place to drop or a pane to move
+        guard group.contains(action.draggedID) else { return }
+        if case .besideLeaf(_, let target, _, _) = action, !group.contains(target) { return }
         recordingLayout("Rearrange Split") {
             // linking points at tab ids, so it survives a move — but `removeLeaf` drops
             // it when an endpoint is the moved pane; restore both ends after
@@ -4372,9 +4400,7 @@ final class TabManager {
                 tab, at: tab.isPinned ? destination.pinnedTabs.count : destination.tabs.count)
             destination.normalizeTree()
             destination.selectedTabID = tab.id
-            if tab.customProfileID == nil {
-                tab.rebuildWebView(with: dataStore(for: destination))
-            }
+            tab.rebuildWebView(with: dataStore(for: destination))
             tab.touch()
             if selectedSpaceID == source.id { prepareCurrentSpace() }
             scheduleSave()
@@ -4452,7 +4478,7 @@ final class TabManager {
         return BrowsingSession(
             profiles: profiles.map { profile in
                 ProfileData(
-                    id: profile.id, name: profile.name, icon: profile.icon, color: profile.color,
+                    id: profile.id, name: profile.name, icon: profile.icon,
                     favourites: profile.essentials.compactMap { tab in
                         tabURL(tab).map { url in
                             TabRecord(
@@ -4501,7 +4527,7 @@ final class TabManager {
         // the default profile's settings are the app-wide keys, which it reads itself
         let own = data.id != Profile.defaultID
         let profile = Profile(
-            id: data.id, name: data.name, icon: data.icon, color: data.color,
+            id: data.id, name: data.name, icon: data.icon,
             searchEngine: own ? data.searchEngine.flatMap(SearchEngine.init) : nil,
             suggestsSearches: own ? data.searchSuggestions : nil,
             archiveAfterHours: own ? data.archiveAfterHours : nil)
@@ -4515,6 +4541,7 @@ final class TabManager {
             tab.homeLanding = record.landing.flatMap(URL.init(string:))
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
+            if let saved = record.title { tab.adopt(restoredTitle: saved) }
             return tab
         }
         return profile
@@ -4528,12 +4555,10 @@ final class TabManager {
         let ordered = data.tabs.filter(\.isPinned) + data.tabs.filter { !$0.isPinned }
         let tabs = ordered.compactMap { record -> BrowserTab? in
             guard let url = URL(string: record.url) else { return nil }
-            let tabProfileID = record.profileID ?? profileID
-            let tabStore = (tabProfileID == profileID) ? store : ProfileStore.dataStore(for: tabProfileID)
             let tab = BrowserTab(
                 id: record.id, restoring: url, pinned: record.isPinned,
                 pinnedURL: record.pinnedURL.flatMap(URL.init(string:)),
-                lastAccessed: record.lastAccessed, dataStore: tabStore)
+                lastAccessed: record.lastAccessed, dataStore: store)
             if record.isPinned { tab.homeLanding = record.landing.flatMap(URL.init(string:)) }
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name

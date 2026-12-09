@@ -127,7 +127,7 @@ struct LockedSpaceView: View {
             .accessibilityLabel("Unlock \(space.name)")
             if SpaceLock.shared.lockOffElsewhere.contains(space.id) {
                 Text("Lock turned off on another device.")
-                    .font(.system(size: 13))
+                    .font(.body)
             }
         }
         .foregroundStyle(ink.opacity(0.85))

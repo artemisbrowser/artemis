@@ -103,6 +103,17 @@ final class ArtemisWebView: WKWebView {
         super.rightMouseDown(with: event)
     }
 
+    /// mouse buttons 4 and 5 go back and forward on release, after the page has seen it
+    override func otherMouseUp(with event: NSEvent) {
+        guard !isOverSidebar(event) else { return }
+        super.otherMouseUp(with: event)
+        switch event.buttonNumber {
+        case 3: owningTab?.goBack()
+        case 4: owningTab?.goForward()
+        default: break
+        }
+    }
+
     /// SwiftUI hands a press the sidebar's host left unhandled on to the page under it
     private func isOverSidebar(_ event: NSEvent) -> Bool {
         guard let frame = window?.contentView?.superview, let hit = frame.hitTest(event.locationInWindow) else { return false }

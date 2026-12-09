@@ -37,7 +37,7 @@ enum SearchSuggest {
     /// own proxy and share no connection with another profile's
     private static var sessions: [Profile.ID: (proxy: UUID?, session: URLSession)] = [:]
 
-    private static func session(for profile: Profile.ID) -> URLSession {
+    static func session(for profile: Profile.ID) -> URLSession {
         let proxy = ExtensionProxyBridge.shared.activeProxy(in: profile)
         if let cached = sessions[profile], cached.proxy == proxy?.id { return cached.session }
         sessions[profile]?.session.finishTasksAndInvalidate()
@@ -50,7 +50,7 @@ enum SearchSuggest {
         return session
     }
 
-    private static func url(for query: String, engine: SearchEngine) -> URL? {
+    static func url(for query: String, engine: SearchEngine) -> URL? {
         guard let template = endpoint(engine),
             let escaped = query.addingPercentEncoding(withAllowedCharacters: Bangs.queryAllowed)
         else { return nil }
@@ -67,6 +67,7 @@ enum SearchSuggest {
         case .ecosia: "https://ac.ecosia.org/autocomplete?q={q}&type=list"
         case .wikipedia:
             "https://en.wikipedia.org/w/api.php?action=opensearch&limit=5&namespace=0&format=json&search={q}"
+        case .bang(let trigger): Bangs.lookup(trigger)?.suggest
         case .yahoo, .startpage, .kagi, .qwant, .perplexity: nil
         }
     }

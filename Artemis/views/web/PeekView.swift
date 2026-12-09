@@ -35,6 +35,7 @@ enum PeekControlsCorner: String, CaseIterable, Identifiable {
 /// (`TabManager.peekTab`) is born in the current space's container, so logins carry
 struct PeekView: View {
     @Environment(TabManager.self) private var tabManager
+    @Environment(\.colorScheme) private var scheme
     @AppStorage(PeekControlsCorner.storageKey) private var cornerRaw = PeekControlsCorner.topTrailing.rawValue
     let tab: BrowserTab
     @State private var escMonitor: Any?
@@ -73,12 +74,12 @@ struct PeekView: View {
             }
             .pageDialog(for: tab)
         }
-        .background(Color(white: 0.1))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .background(Color(white: scheme == .dark ? 0.1 : 0.9))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.window, style: .continuous))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.window))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(0.12), lineWidth: 1)
+            RoundedRectangle(cornerRadius: Radius.window, style: .continuous)
+                .strokeBorder(.contrast.opacity(0.12), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.4), radius: 30, y: 12)
         .overlay(alignment: corner.alignment) {
@@ -98,8 +99,8 @@ struct PeekView: View {
             }
             Text(site).lineLimit(1).truncationMode(.head)
         }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(.white.opacity(0.6))
+        .font(.subheadline.weight(.medium))
+        .foregroundStyle(.contrast.opacity(0.6))
         .padding(.horizontal, 16)
         .frame(maxWidth: .infinity)
         .frame(height: 26)
@@ -134,8 +135,9 @@ struct PeekView: View {
     /// sees every window's keys, and leaves Esc to a page dialog or an IME composition
     private func startEscMonitor() {
         stopEscMonitor()
-        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak tabManager, weak tab] event in
             guard event.keyCode == 53,  // Esc
+                let tabManager, let tab,
                 let window = event.window, BrowserWindows.shared.manager(for: window) === tabManager,
                 tab.pendingDialog == nil,
                 (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
@@ -161,7 +163,7 @@ private struct PeekControlButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.body.weight(.semibold))
                 .foregroundStyle(.white.opacity(isHovering ? 1 : 0.8))
                 .frame(width: 30, height: 30)
                 .glassEffect(.regular.interactive(), in: .circle)

@@ -66,13 +66,14 @@ struct MediaSettings: View {
 /// the per-site checklist of page buttons the mini-player may proxy as pills; the
 /// player re-reads the allowlist every poll tick, so toggles apply live
 private struct PiPSiteButtonsList: View {
+    @State private var forgetting: String?
     @State private var catalog: [String: [String: Bool]] = [:]
 
     var body: some View {
         Group {
             if catalog.isEmpty {
                 Text("Nothing yet. Open the mini-player on a site and its buttons show up here.")
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .settingsAnchor(.miniPlayerSiteButtons)
@@ -82,10 +83,15 @@ private struct PiPSiteButtonsList: View {
                         ForEach((catalog[host] ?? [:]).keys.sorted(), id: \.self) { label in
                             Toggle(label, isOn: binding(host: host, label: label))
                         }
-                        Button("Forget This Site", role: .destructive) {
-                            PiPSiteButtons.forget(host: host)
-                            catalog = PiPSiteButtons.all()
-                        }
+                        Button("Forget This Site", role: .destructive) { forgetting = host }
+                            .confirmationDialog(
+                                "Forget \(host)’s buttons?", isPresented: Binding { forgetting == host } set: { if !$0 { forgetting = nil } }
+                            ) {
+                                Button("Forget This Site", role: .destructive) {
+                                    PiPSiteButtons.forget(host: host)
+                                    catalog = PiPSiteButtons.all()
+                                }
+                            }
                     } label: {
                         HStack {
                             Text(host)

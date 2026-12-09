@@ -58,7 +58,7 @@ struct RowHighlight: View {
     @Environment(\.chromeInk) private var ink
     let opacity: Double
     var isSelected = false
-    var radius: CGFloat = 10
+    var radius: CGFloat = Radius.row
     static let glassBleed: CGFloat = 4
     /// from selection until the pane has faded out
     @State private var paneMounted = false

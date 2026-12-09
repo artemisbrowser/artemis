@@ -72,6 +72,9 @@ struct CommandItem: Identifiable {
         case openURL(URL)
         case search(String)
         case scope(CommandScope)
+        case answer(Answer)
+        /// an earlier search, offered by the empty bar
+        case recent(String)
     }
 
     let id: String
@@ -100,12 +103,31 @@ struct CommandItem: Identifiable {
         return false
     }
 
+    /// row heights it takes up; a card is two
+    var rows: Int {
+        if case .answer(let answer) = kind, answer.isCard { return 2 }
+        return 1
+    }
+
+    /// rows of one section sit together; ⌘↑ and ⌘↓ step between sections
+    fileprivate var section: Int {
+        switch kind {
+        case .tab: 0
+        case .closed: 1
+        case .history, .pageText: 2
+        case .space: 3
+        case .action: 4
+        case .answer: 5
+        case .bang, .suggestion, .openURL, .search, .scope, .recent: 6
+        }
+    }
+
     /// what the bar learns this input meant, so the same keys land here again
     fileprivate var learningKey: String? {
         switch kind {
         case .action(let action): "action:" + action.id
         case .space(let space): "space:" + space.id.uuidString
-        case .suggestion, .search, .scope, .bang: nil
+        case .suggestion, .search, .scope, .bang, .answer, .recent: nil
         default: url?.absoluteString
         }
     }
@@ -117,6 +139,8 @@ struct CommandBarEngine {
     let manager: TabManager
     /// the feeds the page on screen declares, which a live folder can follow
     var pageFeeds: [URL] = []
+    /// the engine picked for this bar only
+    var searchEngine: SearchEngine?
 
     /// an incognito window reaches only its own tabs: no spaces, no undo stack
     private var spaces: [Space] { manager.kind == .main ? manager.spaces : [] }
@@ -138,7 +162,7 @@ struct CommandBarEngine {
 
     func items(
         input: String, scope: CommandScope?, textHits: [PageTextHit], suggestions: [String],
-        autofill: CommandAutofill? = nil
+        autofill: CommandAutofill? = nil, answer: Answer? = nil
     ) -> [CommandItem] {
         let trimmed = input.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return recents(scope: scope) }
@@ -174,22 +198,20 @@ struct CommandBarEngine {
             } else {
                 head.append(searchItem(trimmed))
             }
-            if let autofill, let url = URLInput.directURL(autofill.host) { head.insert(openItem(url), at: 0) }
-            if let answer = Arithmetic.evaluate(trimmed) {
-                let text = answer.formatted(.number.grouping(.never).precision(.fractionLength(0...10)))
-                head.append(
-                    actionItem(
-                        CommandAction(
-                            id: "calculate", title: "= \(text)", symbol: "equal", keywords: [],
-                            run: {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(text, forType: .string)
-                            }),
-                        score: 0, ranges: []))
+            let lead = answer.flatMap { $0.trails ? nil : $0 }
+            if let answer = lead ?? LocalAnswers.answer(for: trimmed) ?? CurrencyAnswer.answer(for: trimmed) {
+                // above the search row when it's plainly no search; a completed host still takes row 0
+                head.insert(answerItem(answer), at: answer.leads && autofill == nil && head[0].isSearch ? 0 : 1)
             }
+            if let autofill, let url = URLInput.directURL(autofill.host) { head.insert(openItem(url), at: 0) }
         }
 
         var ranked = rank(trimmed, scope: scope, textHits: textHits)
+        // a command typed by its whole name is no search either
+        if head.first?.isSearch == true, let first = ranked.first, case .action(let action) = first.kind,
+            action.title.lowercased().trimmingCharacters(in: ["…"]) == trimmed.lowercased() {
+            head.insert(ranked.removeFirst(), at: 0)
+        }
         let headURLs = head.compactMap(\.url)
         // an open tab stays listed even when its address is row 0
         ranked.removeAll { item in
@@ -201,17 +223,42 @@ struct CommandBarEngine {
 
         // suggestions arrive late, so they only fill rows below what's shown:
         // the list grows, it never reshuffles under the cursor
-        let matched = ranked.prefix(5)
+        let taken = head.reduce(0) { $0 + $1.rows }
+        let matched = ranked.prefix(min(5, Self.rowLimit - taken))
         var tail: [CommandItem] = []
         // an address in row 0 is never also offered as a search
         if !head.contains(where: { $0.isSearch || $0.url != nil }) { tail.append(searchItem(trimmed)) }
-        let room = Self.rowLimit - head.count - matched.count - tail.count
+        let room = Self.rowLimit - taken - matched.count - tail.count
         tail += suggestions.prefix(max(0, min(4, room))).map(suggestionItem)
+        // only into rows nothing else wanted, so it never pushes a row out
+        if let answer, answer.trails, room - min(4, suggestions.count) >= 2 { tail.append(answerItem(answer)) }
         return deduped(head + matched + tail)
+    }
+
+    /// what ↵ runs: a modifier means a page to open, which for an answer that only copies is the search under it
+    func picked(_ item: CommandItem, of items: [CommandItem], modifiers: EventModifiers) -> CommandItem {
+        guard !modifiers.intersection([.shift, .command, .option]).isEmpty, case .answer(let answer) = item.kind,
+            case .copy = answer.action
+        else { return item }
+        return items.first(where: \.isSearch) ?? item
     }
 
     /// rows the unscoped bar shows; it never scrolls
     static let rowLimit = 8
+
+    /// where an answer's value is copied; the self-test gives its own
+    static var pasteboard = NSPasteboard.general
+
+    static func copy(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    /// the first row of the next or previous section, wrapping; `index` is -1 with nothing selected
+    static func sectionStart(from index: Int, by delta: Int, in items: [CommandItem]) -> Int {
+        let starts = items.indices.filter { $0 == 0 || items[$0].section != items[$0 - 1].section }
+        return (delta > 0 ? starts.first { $0 > index } ?? starts.first : starts.last { $0 < index } ?? starts.last) ?? index
+    }
 
     /// the list is keyed by id, so ids must be unique
     private func deduped(_ items: [CommandItem]) -> [CommandItem] {
@@ -234,11 +281,14 @@ struct CommandBarEngine {
         return key(lhs) == key(rhs)
     }
 
-    /// the bar with nothing typed lists nothing until a scope is picked, then
+    /// the bar with nothing typed lists the last searches until a scope is picked, then
     /// that scope's most recent
     private func recents(scope: CommandScope?) -> [CommandItem] {
         switch scope {
-        case nil: []
+        case nil:
+            (habits?.searches ?? []).map {
+                CommandItem(id: "recent-\($0)", kind: .recent($0), title: $0, hint: "", ranges: [], score: 0)
+            }
         case .actions: actions.map { actionItem($0, score: 0, ranges: []) }
         case .spaces: spaces.map { spaceItem($0, score: 0, ranges: []) }
         case .history:
@@ -393,9 +443,14 @@ struct CommandBarEngine {
         let now = Date()
         var best: (host: String, frecency: Double)?
         var runnerUp: Double = 0
+        // a known site spelled out in full is where the user is going, never a longer host it begins
+        var known = false
 
         func offer(_ host: String, _ frecency: Double) {
-            guard host.count > typed.count else { return }
+            guard host.count > typed.count else {
+                if host == typed { known = true }
+                return
+            }
             guard let current = best else {
                 best = (host, frecency)
                 return
@@ -421,7 +476,7 @@ struct CommandBarEngine {
             offer(host, 6)
         }
 
-        guard let winner = best, winner.frecency >= 2, winner.frecency >= 1.5 * runnerUp
+        guard !known, let winner = best, winner.frecency >= 2, winner.frecency >= 1.5 * runnerUp
         else { return nil }
         return CommandAutofill(
             host: winner.host, completion: String(winner.host.dropFirst(typed.count)))
@@ -476,10 +531,15 @@ struct CommandBarEngine {
         case .bang(let bang, let trigger, let query):
             let url = bang?.url(for: query) ?? Bangs.fallbackURL(trigger: trigger, query: query)
             if let url { open(url, launch) }
-        case .suggestion(let text):
-            if let url = URLInput.searchURL(for: text) { open(url, launch) }
-        case .search(let text):
-            if let url = URLInput.searchURL(for: text) { open(url, launch) }
+        case .suggestion(let text), .search(let text), .recent(let text):
+            habits?.recordSearch(text)
+            if let url = (searchEngine ?? .current).searchURL(for: text) { open(url, launch) }
+        case .answer(let answer):
+            switch answer.action {
+            case .copy(let text): Self.copy(text)
+            case .open(let url):
+                if url.scheme == "https" { open(url, launch) } else { NSWorkspace.shared.open(url) }
+            }
         case .scope:
             break
         }
@@ -568,6 +628,12 @@ struct CommandBarEngine {
             title: url.absoluteString, hint: "", ranges: [], score: 0)
     }
 
+    private func answerItem(_ answer: Answer) -> CommandItem {
+        CommandItem(
+            id: "answer-" + answer.id, kind: .answer(answer), title: answer.title, hint: answer.caption, ranges: [],
+            score: 0)
+    }
+
     private func searchItem(_ query: String) -> CommandItem {
         CommandItem(
             id: "search-\(query)", kind: .search(query), title: query,
@@ -590,6 +656,9 @@ struct CommandBarEngine {
     }
 
     // MARK: - Actions catalog
+
+    /// the action a shortcut names, when the bar would offer it now
+    func action(_ id: String) -> CommandAction? { actions.first { $0.id == id } }
 
     /// every command the bar can run. tab-scoped ones drop out when there's no
     /// tab, so the list never offers something that would do nothing
@@ -652,14 +721,14 @@ struct CommandBarEngine {
                 run: { ProfilesNavigator.show(.passwords, for: manager.currentProfile.id) }),
             CommandAction(
                 id: "card-vault", title: "Payment Card Vault", symbol: "creditcard",
-                keywords: ["cards", "cards vault", "credit card", "debit card", "checkout", "pay", "autofill", "cvc", "cvv"],
-                run: {
-                    Task {
-                        try? await Task.sleep(for: .milliseconds(120))
-                        manager.openCardVault()
-                    }
-                }),
+                keywords: ["cards", "credit card", "debit card", "checkout", "pay", "autofill", "cvc", "cvv"],
+                run: { manager.toggleCardVault() }),
         ]
+        if Addons.shared.installed.contains(.capture) {
+            out.append(CommandAction(
+                id: "captures", title: "Captures", symbol: "camera.viewfinder",
+                keywords: ["screenshots", "images"], run: { manager.openLibrary(.captures) }))
+        }
         if BoostInjection.isAvailable {
             out.append(CommandAction(
                 id: "boosts", title: "Manage Boosts", symbol: "wand.and.stars",
@@ -680,7 +749,7 @@ struct CommandBarEngine {
                 out.append(CommandAction(
                     id: "boost-toggle", title: "Turn \(boost.isEnabled ? "Off" : "On") Boost for This Site",
                     symbol: "power", keywords: ["disable", "enable", "style"],
-                    run: { BoostStore.shared.edit(boost) { $0.isEnabled.toggle() } }))
+                    run: { BoostStore.shared.boosts.first { $0.id == boost.id }.map { BoostStore.shared.setEnabled($0, !$0.isEnabled) } }))
             }
         }
         // with tabs on top the toolbar is the bar itself
@@ -693,7 +762,7 @@ struct CommandBarEngine {
         // an incognito window has no spaces to add to and no way back out of the Library
         if manager.kind != .main {
             out.removeAll {
-                ["new-space", "new-live-folder", "import", "library", "history", "archive", "downloads"].contains($0.id)
+                ["new-space", "new-live-folder", "import", "library", "history", "archive", "downloads", "captures"].contains($0.id)
             }
         }
 
@@ -844,11 +913,22 @@ struct CommandBarEngine {
             CommandAction(
                 id: "export-archive", title: "Save Page as Web Archive", symbol: "archivebox",
                 keywords: ["save", "offline", "download"], run: { Task { await tab.export(.webArchive) } }))
-        out.append(
-            CommandAction(
-                id: "export-image", title: "Capture Full Page", symbol: "camera.viewfinder",
-                keywords: ["screenshot", "image", "png", "save"],
-                run: { Task { await tab.export(.fullPageImage) } }))
+        if Addons.shared.installed.contains(.capture) {
+            out.append(
+                CommandAction(
+                    id: "capture", title: "Capture…", symbol: "camera.viewfinder",
+                    keywords: ["screenshot", "element", "area", "region", "snip", "image"],
+                    run: { PageCaptureFlow.pick(on: tab) }))
+            out.append(
+                CommandAction(
+                    id: "capture-visible", title: "Capture Visible Area", symbol: "macwindow",
+                    keywords: ["screenshot", "image", "png"], run: { Task { await PageCaptureFlow.take(.visible, of: tab) } }))
+            out.append(
+                CommandAction(
+                    id: "export-image", title: "Capture Full Page", symbol: "arrow.up.and.down.text.horizontal",
+                    keywords: ["screenshot", "image", "png", "save"],
+                    run: { Task { await PageCaptureFlow.take(.fullPage, of: tab) } }))
+        }
         if tab.isCapturing {
             out.append(
                 CommandAction(
@@ -860,6 +940,13 @@ struct CommandBarEngine {
                 id: "keep-loaded", title: tab.keepsLoaded ? "Stop Keeping Tab Loaded" : "Keep Tab Loaded",
                 symbol: "lock", keywords: ["sleep", "hibernate", "memory"],
                 run: { manager.toggleKeepsLoaded(tab) }))
+        if DevMode.isEnabled, !tab.isPrivate, let scheme = tab.url?.scheme, scheme == "http" || scheme == "https" {
+            out.append(
+                CommandAction(
+                    id: "developer-mode", title: "Turn \(DevMode.isOn(tab.url) ? "Off" : "On") Developer Mode for This Site",
+                    symbol: "terminal", keywords: ["dev", "localhost", "console", "debug", "developer mode"],
+                    run: { DevMode.toggle(for: tab) }))
+        }
         for plugin in AddonPlugins.shared.commands {
             out.append(
                 CommandAction(

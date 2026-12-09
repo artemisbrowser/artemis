@@ -21,7 +21,7 @@ struct AgentPanel: View {
             } else if let task = tabManager.agentTask {
                 if SpaceLock.shared.isLocked(task.space) {
                     Label("This chat's space is locked.", systemImage: "lock.fill")
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .padding(16)
                 } else if isListing {
@@ -51,9 +51,9 @@ private struct AgentSetup: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Turn on the agent?")
-                .font(.system(size: 13, weight: .semibold))
+                .font(.body.weight(.semibold))
             Text("It runs on Claude Code on this Mac, under your Claude account. What it does counts against that plan.")
-                .font(.system(size: 12))
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -102,7 +102,7 @@ private struct AgentChatList: View {
                     .tooltip("Back to the chat")
                     .accessibilityLabel("Back")
                 Text("Chats")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                 Spacer(minLength: 0)
             }
             .padding([.horizontal, .top], 12)
@@ -122,7 +122,7 @@ private struct AgentChatList: View {
             .padding(.horizontal, 8)
             if task.isWorking {
                 Text("Opening another chat stops this task. It stays saved.")
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(ink.opacity(0.6))
                     .padding(.horizontal, 14)
                     .padding(.top, 6)
@@ -133,7 +133,7 @@ private struct AgentChatList: View {
                 .padding(.horizontal, 12)
             if chats.isEmpty {
                 Text("No saved chats.")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(ink.opacity(0.6))
                     .padding(.horizontal, 14)
             }
@@ -147,7 +147,7 @@ private struct AgentChatList: View {
             if !chats.isEmpty {
                 Button { isConfirmingDeleteAll = true } label: {
                     Text("Delete All Chats…")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.callout.weight(.medium))
                         .foregroundStyle(.red)
                         .padding(.horizontal, 12)
                         .frame(height: AgentConversation.slim)
@@ -175,7 +175,7 @@ private struct AgentChatList: View {
         if renaming == chat.id {
             TextField("Name", text: $draft)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.body)
                 .focused($isNaming)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -269,7 +269,7 @@ private struct AgentConversation: View {
         HStack(spacing: 6) {
             if task.chatID == nil {
                 Image(systemName: "eye.slash")
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(ink.opacity(0.6))
                     .tooltip("Throwaway chat, never saved")
                     .accessibilityLabel("Throwaway chat")
@@ -305,7 +305,7 @@ private struct AgentConversation: View {
                 Text(short.count == 2 ? "\(short[0].prefix(1)) \(short[1]) \(chosenEffort.short)" : "\(name) \(chosenEffort.short)")
             }
             .lineLimit(1)
-            .font(.system(size: 12, weight: .medium))
+            .font(.callout.weight(.medium))
             .foregroundStyle(ink.opacity(0.8))
             .padding(.horizontal, 12)
             .frame(height: Self.slim)
@@ -333,7 +333,7 @@ private struct AgentConversation: View {
                     .padding(.vertical, 5)
                 if let running, running.model != model || running.effort != effort {
                     Text("Applies from the next task.")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.top, 4)
@@ -350,8 +350,8 @@ private struct AgentConversation: View {
                 "Bypass never asks. A page can trick the agent into acting as you on any site you are signed in to.",
                 systemImage: "exclamationmark.triangle"
             )
-            .font(.system(size: 11))
-            .foregroundStyle(.orange)
+            .font(.subheadline)
+            .foregroundStyle(.warning)
             HStack {
                 Button("Cancel") { isWarning = false }
                 Spacer(minLength: 0)
@@ -372,7 +372,7 @@ private struct AgentConversation: View {
     private var modeButton: some View {
         HoverIconButton(size: 12, weight: .regular, boxSize: Self.slim) { isChoosingMode.toggle() } icon: {
             Image(systemName: mode.symbol)
-                .foregroundStyle(mode == .bypass ? AnyShapeStyle(.orange) : AnyShapeStyle(.foreground))
+                .foregroundStyle(mode == .bypass ? AnyShapeStyle(.warning) : AnyShapeStyle(.foreground))
         }
         .chromeGlass(in: .circle, interactive: true)
         .tooltip("\(mode.rawValue) mode")
@@ -423,7 +423,7 @@ private struct AgentConversation: View {
         VStack(alignment: .trailing, spacing: 8) {
             TextField("Instruct \(AgentTask.assistant)…", text: $draft, axis: .vertical)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.body)
                 .lineLimit(1...4)
                 .focused($isFocused)
                 // Return is a new line; text an input method is still composing is left to it
@@ -450,7 +450,7 @@ private struct AgentConversation: View {
             .buttonStyle(.plain)
         }
         .padding(10)
-        .background(.primary.opacity(0.08), in: .rect(cornerRadius: 12))
+        .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.card))
         .padding(10)
     }
 
@@ -497,7 +497,7 @@ private struct AgentStatus: View {
 
     var body: some View {
         Text(shown)
-            .font(.system(size: 12, weight: .medium))
+            .font(.callout.weight(.medium))
             .foregroundStyle(ink.opacity(0.6))
             .frame(height: 16, alignment: .leading)
             .task(id: word) {
@@ -538,7 +538,7 @@ struct AgentEffortSlider: View {
     var body: some View {
         HStack(spacing: 8) {
             Text("Effort \(Text("(\(effort.label))").foregroundStyle(.secondary))")
-                .font(.system(size: 13))
+                .font(.body)
                 .accessibilityHidden(true)
             Spacer(minLength: 0)
             GeometryReader { geometry in
@@ -609,10 +609,10 @@ private struct AgentMenuRow: View {
                 }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(title)
-                        .font(.system(size: 13))
+                        .font(.body)
                     if !note.isEmpty {
                         Text(note)
-                            .font(.system(size: 11))
+                            .font(.subheadline)
                             .foregroundStyle(inChrome ? AnyShapeStyle(ink.opacity(0.6)) : AnyShapeStyle(.secondary))
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -620,7 +620,7 @@ private struct AgentMenuRow: View {
                 Spacer(minLength: 8)
                 if !inChrome {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .opacity(isChosen ? 1 : 0)
                 }
             }
@@ -632,7 +632,7 @@ private struct AgentMenuRow: View {
                 if inChrome {
                     RowHighlight(opacity: isChosen ? 0.22 : isHovered ? 0.09 : 0, isSelected: isChosen)
                 } else {
-                    RoundedRectangle(cornerRadius: 7).fill(.primary.opacity(isHovered ? 0.1 : 0))
+                    RoundedRectangle(cornerRadius: Radius.row).fill(.primary.opacity(isHovered ? 0.1 : 0))
                 }
             }
             .animation(Motion.hover, value: isHovered)
@@ -691,17 +691,17 @@ struct AgentEntryRow: View {
         switch entry.kind {
         case .user:
             Text(entry.text)
-                .font(.system(size: 13))
+                .font(.body)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
-                .background(.primary.opacity(0.1), in: .rect(cornerRadius: 10))
+                .background(.primary.opacity(0.1), in: .rect(cornerRadius: Radius.row))
                 .frame(maxWidth: .infinity, alignment: .trailing)
         case .agent:
             MarkdownText(source: entry.text) { tabManager.newTab(url: $0) }
         case .step, .refused, .problem:
             Label(entry.text, systemImage: symbol)
-                .font(.system(size: 11))
-                .foregroundStyle(entry.kind == .step ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                .font(.subheadline)
+                .foregroundStyle(entry.kind == .step ? AnyShapeStyle(.secondary) : AnyShapeStyle(.warning))
                 .lineLimit(entry.kind == .problem ? nil : 2)
         }
     }
@@ -754,12 +754,12 @@ private struct AgentQuestionCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(question.title)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.callout.weight(.semibold))
             if !question.detail.isEmpty {
                 // never truncated
                 ScrollView {
                     Text(question.detail)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(.subheadline, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -794,7 +794,7 @@ private struct AgentQuestionCard: View {
         .buttonStyle(.plain)
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.primary.opacity(0.08), in: .rect(cornerRadius: 10))
+        .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.row))
         .padding(.horizontal, 12)
         .task {
             try? await Task.sleep(for: PermissionPrompt.armDelay)
@@ -847,7 +847,7 @@ private struct AgentCapsule: View {
                     .opacity(0.7)
             }
         }
-        .font(.system(size: 12, weight: .medium))
+        .font(.callout.weight(.medium))
         .foregroundStyle(tint == nil ? ink.opacity(0.8) : .white)
         .padding(.horizontal, 12)
         .frame(maxWidth: fills ? .infinity : nil)

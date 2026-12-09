@@ -1,6 +1,6 @@
 # Keyboard shortcuts
 
-The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them. Each one sits beside its item in the menu, so the menu bar is the reference when this page and the app disagree.
+The standard shortcuts, menu by menu, as `Artemis/models/Shortcuts.swift` lists them. Settings › Shortcuts changes any of them and gives keys to commands that have none, so the menu bar is the reference when this page and the app disagree.
 
 ## File
 
@@ -23,13 +23,14 @@ The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them
 | ⌘G / ⌘⇧G | Find Next / Find Previous                                              |
 | ⌥⌘F      | Ask About This Page…                                                   |
 | ⌘P       | Print…                                                                 |
+| ⌘⇧2      | Capture an element or area                                             |
 
 ## Edit
 
 | Shortcut  | Action                                                                                                      |
 | --------- | ----------------------------------------------------------------------------------------------------------- |
 | ⌘Z / ⌘⇧Z  | Undo / Redo the last sidebar action, the typing in a focused field or page, or in Settings the last change |
-| ⌥⌘Y       | Payment Card Vault…                                                                                         |
+| ⌥⌘Y       | Payment Card Vault…                                                                                        |
 
 ## View
 
@@ -76,6 +77,29 @@ The menu bar's shortcuts, menu by menu, as `Artemis/ArtemisApp.swift` binds them
 | ⌥⌘← / ⌥⌘→ | Previous Space / Next Space                  |
 | ⌃1–⌃9     | The first nine spaces, in sidebar order      |
 | Hold ⌃    | Number the space dots, to see which is which |
+
+## Capture editor
+
+Needs the Capture add-on. Every tool is one key, shown in its tooltip.
+
+| Shortcut            | Action                                                                  |
+| ------------------- | ----------------------------------------------------------------------- |
+| V                   | Select: drag a box, then act on it                                      |
+| A / L / R / O       | Arrow / Line / Box / Oval                                               |
+| H / P / T / N       | Highlight / Pen / Text / Counter                                        |
+| B / X / E / S       | Blur / Pixelate / Erase / Spotlight (on the selection when there is one) |
+| M / I               | Measure / Colour picker                                                 |
+| 1–6                 | Ink colour                                                              |
+| [ / ]               | Thinner / thicker, or shrink / grow the selection                       |
+| Return              | Crop to the selection                                                   |
+| Arrows (⇧ for 10)   | Nudge the selection or the picked mark; ⌘-arrows resize                 |
+| Tab                 | Copy the colour under the pointer                                       |
+| D                   | Scan for sensitive text and cover it                                    |
+| ⇧⌘C (T on a selection) | Copy the capture's text                                              |
+| K / J               | Look / Presets                                                          |
+| ⌘+ / ⌘− / ⌘0 / ⌘1 / ⌘2 | Zoom in / out / to fit / actual size / to the selection              |
+| ⌘C / ⌘S             | Copy / Export…                                                          |
+| Esc                 | Clear the selection, then close                                         |
 
 ## Mouse and trackpad
 

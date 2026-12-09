@@ -21,6 +21,7 @@ IDENTITY="${ARTEMIS_SIGN_IDENTITY:-$(cd "$(dirname "$0")" && cat "$(git rev-pars
   || cat "$(git rev-parse --path-format=absolute --git-common-dir)/../.signing-identity" 2>/dev/null || echo "Apple Development")}"
 
 if [[ "${1-}" != "--launch" ]]; then
+  # the flags of a Debug tools/perflab.sh build, so the two share one set of products
   xcodebuild -scheme Artemis -configuration Debug -derivedDataPath .build build \
     | grep -E "error:|BUILD" | tee /dev/stderr | grep -q "BUILD SUCCEEDED"
   rm -rf "$LAB" && mkdir -p ".build/$ID"

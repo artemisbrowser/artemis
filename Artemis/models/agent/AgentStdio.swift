@@ -2,23 +2,32 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
-import Foundation
 
-/// `Artemis mcp` and `Artemis repl`: stdio MCP server and fast CLI client that relay calls
-/// to the running app over `AgentSocket`. Single-threaded poll loop over stdin and the socket
+/// `Artemis mcp`: the stdio MCP server a coding agent launches. It answers the
+/// handshake and the tool catalog itself and relays each `tools/call` to the
+/// running app over `AgentSocket`. Single-threaded: one poll loop over stdin and the socket
 enum AgentStdio {
     private static let protocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
-    private static let maxBufferBytes = 16 << 20
+    /// an unterminated line past this ends the connection it came on
+    private static let maxLineBytes = 16 << 20
     private static var socket: Int32 = -1
     private static var input = Data()
     private static var replies = Data()
-    /// relay call id -> the client's JSON-RPC id
+    /// relay call id → the client's JSON-RPC id
     private static var pending: [Int: Any] = [:]
     private static var nextCallID = 0
     private static var clientInfo: [String: Any] = [:]
     /// names the built-in task whose CLI launched this server
     static let taskVariable = "ARTEMIS_AGENT_TASK"
     private static let task = ProcessInfo.processInfo.environment[taskVariable]
+    /// the powers any profile gives outside agents, read afresh; each call is checked again in the app
+    private static func powers() -> Set<AgentPower> {
+        guard task == nil else { return [] }
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        return AgentPower.stored().values.reduce([]) { $0.union($1) }
+    }
+    /// what the client's tool list was made from, so a change is announced
+    private static var listed: Set<AgentPower>?
 
     static func run() -> Never {
         signal(SIGPIPE, SIG_IGN)
@@ -26,19 +35,20 @@ enum AgentStdio {
         while true {
             var fds = [pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)]
             if socket >= 0 { fds.append(pollfd(fd: socket, events: Int16(POLLIN), revents: 0)) }
-            guard poll(&fds, nfds_t(fds.count), -1) >= 0 else {
+            guard poll(&fds, nfds_t(fds.count), 1000) >= 0 else {
                 if errno == EINTR { continue }
                 exit(1)
+            }
+            if let shown = listed, case let now = powers(), now != shown {
+                listed = now
+                send(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"])
             }
             if fds.count > 1, fds[1].revents != 0 {
                 let n = read(socket, &chunk, chunk.count)
                 if n > 0 {
                     replies.append(contentsOf: chunk[0..<n])
-                    if replies.count > maxBufferBytes {
-                        disconnect("Artemis sent a reply exceeding the 16 MB framing limit.")
-                    } else {
-                        for line in replies.takeLines() { relayReply(line) }
-                    }
+                    for line in replies.takeLines() { relayReply(line) }
+                    if replies.count > maxLineBytes { disconnect("Artemis sent a reply over 16 MB.") }
                 } else if n < 0, errno == EINTR {
                     continue
                 } else {
@@ -51,154 +61,10 @@ enum AgentStdio {
                 if n < 0, errno == EINTR { continue }
                 guard n > 0 else { exit(0) }
                 input.append(contentsOf: chunk[0..<n])
-                if input.count > maxBufferBytes { exit(1) }
                 for line in input.takeLines() { handle(line) }
+                if input.count > maxLineBytes { exit(1) }
             }
         }
-    }
-
-    /// `Artemis repl [--session <id>] [--file <path>] [--title <name>] [--json] [code]`
-    static func runRepl() -> Never {
-        signal(SIGPIPE, SIG_IGN)
-        let args = Array(CommandLine.arguments.dropFirst(2))
-        var sessionKey = "cli"
-        var filePath: String?
-        var title = "CLI repl"
-        var rawJSON = false
-        var positional: [String] = []
-        var idx = 0
-        while idx < args.count {
-            let arg = args[idx]
-            switch arg {
-            case "-h", "--help":
-                let usage = """
-                    Usage: Artemis repl [options] [code]
-                      -s, --session <id>   Persistent REPL session name (default: cli)
-                      -f, --file <path>    Execute JavaScript file
-                      -t, --title <name>   Label for this execution
-                      --json               Print raw MCP result JSON
-                    """
-                FileHandle.standardOutput.write(Data((usage + "\n").utf8))
-                exit(0)
-            case "-s", "--session":
-                idx += 1
-                if idx < args.count { sessionKey = args[idx] }
-            case "-f", "--file":
-                idx += 1
-                if idx < args.count { filePath = args[idx] }
-            case "-t", "--title":
-                idx += 1
-                if idx < args.count { title = args[idx] }
-            case "--json":
-                rawJSON = true
-            default:
-                positional.append(arg)
-            }
-            idx += 1
-        }
-
-        let codeFromArgs: String?
-        if let filePath {
-            guard let text = try? String(contentsOfFile: filePath, encoding: .utf8) else {
-                FileHandle.standardError.write(Data("Failed to read file: \(filePath)\n".utf8))
-                exit(1)
-            }
-            codeFromArgs = text
-        } else if !positional.isEmpty {
-            codeFromArgs = positional.joined(separator: " ")
-        } else if isatty(STDIN_FILENO) == 0 {
-            let data = FileHandle.standardInput.readDataToEndOfFile()
-            codeFromArgs = String(decoding: data, as: UTF8.self)
-        } else {
-            codeFromArgs = nil
-        }
-
-        guard let fd = AgentSocket.connect() else {
-            let msg = unreachable(String(cString: strerror(errno)))
-            FileHandle.standardError.write(Data((msg + "\n").utf8))
-            exit(1)
-        }
-        defer { close(fd) }
-
-        let attach: [String: Any] = [
-            "version": 1,
-            "sessionKey": sessionKey,
-            "client": [
-                "name": "Artemis CLI",
-                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
-                "parentPath": parentPath() ?? "",
-            ],
-        ]
-        AgentSocket.writeAll(fd, AgentSocket.line(["attach": attach]))
-
-        var callSeq = 0
-        var buf = Data()
-        func sendRepl(_ snippet: String) -> (result: [String: Any], isError: Bool) {
-            callSeq += 1
-            let call: [String: Any] = [
-                "id": callSeq,
-                "name": "repl",
-                "arguments": ["title": title, "code": snippet],
-            ]
-            AgentSocket.writeAll(fd, AgentSocket.line(["call": call]))
-            var chunk = [UInt8](repeating: 0, count: 1 << 16)
-            while true {
-                for line in buf.takeLines() {
-                    if let msg = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                        let env = msg["result"] as? [String: Any],
-                        env["id"] as? Int == callSeq,
-                        let res = env["result"] as? [String: Any]
-                    {
-                        return (res, res["isError"] as? Bool == true)
-                    }
-                }
-                let n = read(fd, &chunk, chunk.count)
-                if n < 0, errno == EINTR { continue }
-                guard n > 0 else {
-                    return (failure("Artemis closed the connection before answering."), true)
-                }
-                buf.append(contentsOf: chunk[0..<n])
-                if buf.count > maxBufferBytes {
-                    return (failure("Reply exceeded 16 MB framing limit."), true)
-                }
-            }
-        }
-
-        func printResult(_ res: [String: Any], isError: Bool) {
-            if rawJSON {
-                AgentSocket.writeAll(STDOUT_FILENO, AgentSocket.line(res))
-                return
-            }
-            let content = res["content"] as? [[String: Any]] ?? []
-            for block in content {
-                if block["type"] as? String == "text", let text = block["text"] as? String {
-                    let target = isError ? FileHandle.standardError : FileHandle.standardOutput
-                    target.write(Data((text + "\n").utf8))
-                } else if block["type"] as? String == "image", let data = block["data"] as? String {
-                    let mime = block["mimeType"] as? String ?? "image/png"
-                    FileHandle.standardOutput.write(Data("[image \(mime) \(data.count) base64 chars]\n".utf8))
-                }
-            }
-        }
-
-        if let codeFromArgs {
-            let (res, isError) = sendRepl(codeFromArgs)
-            printResult(res, isError: isError)
-            exit(isError ? 1 : 0)
-        }
-
-        // interactive TTY loop
-        FileHandle.standardOutput.write(Data("Artemis REPL (session: \(sessionKey)). Type .exit to quit.\n> ".utf8))
-        while let line = readLine(strippingNewline: true) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed == ".exit" || trimmed == ".quit" { break }
-            if !trimmed.isEmpty {
-                let (res, isError) = sendRepl(trimmed)
-                printResult(res, isError: isError)
-            }
-            FileHandle.standardOutput.write(Data("> ".utf8))
-        }
-        exit(0)
     }
 
     private static func handle(_ line: Data) {
@@ -216,18 +82,28 @@ enum AgentStdio {
             let asked = params["protocolVersion"] as? String ?? ""
             reply(id, [
                 "protocolVersion": protocolVersions.contains(asked) ? asked : protocolVersions[0],
-                "capabilities": ["tools": ["listChanged": false]],
+                "capabilities": ["tools": ["listChanged": true]],
                 "serverInfo": [
                     "name": "artemis",
                     "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
                 ],
-                "instructions": instructions,
+                "instructions": powers().isEmpty ? instructions : instructions + advancedNote,
             ])
         case "ping":
             reply(id, [String: Any]())
         case "tools/list":
-            let hidden: Set<String> = task == nil ? ["fill_saved"] : AgentBridge.externalOnlyTools
-            reply(id, ["tools": tools.filter { !hidden.contains($0["name"] as? String ?? "") }])
+            var hidden: Set = task == nil ? ["fill_saved"] : ["list_spaces", "evaluate_script"]
+            let granted = powers()
+            listed = granted
+            hidden.formUnion(AgentPower.tools.filter { !granted.contains($0.value) }.keys)
+            reply(id, ["tools": tools.filter { !hidden.contains($0["name"] as? String ?? "") }.map { tool in
+                // modifiers widens a basic argument to Meta, which only native input takes
+                guard let extra = advancedArguments[tool["name"] as? String ?? ""]?.filter({ granted.contains(AgentPower.arguments[$0.key] ?? .native) }),
+                    !extra.isEmpty, var schema = tool["inputSchema"] as? [String: Any]
+                else { return tool }
+                schema["properties"] = (schema["properties"] as? [String: Any] ?? [:]).merging(extra) { _, new in new }
+                return tool.merging(["inputSchema": schema]) { _, new in new }
+            }])
         case "tools/call":
             guard let name = params["name"] as? String else {
                 send(["jsonrpc": "2.0", "id": id, "error": ["code": -32602, "message": "Missing tool name"]])
@@ -318,22 +194,55 @@ enum AgentStdio {
         Artemis is the user's own browser: its tabs are real and signed in. The tools work only while \
         the Artemis app is open; if a reply says it isn't, ask the user to open it. Work in tabs \
         you open with open_tab where you can, and leave the user's tabs as they are unless asked. \
-        Call take_snapshot before click/fill/hover; uids (e12, or f1e3 inside cross-origin iframes) \
-        come from the latest snapshot. Use diff: true on repeat snapshots to stay compact. \
-        External agents can also use the persistent JavaScript `repl` tool (with Playwright-style \
-        page/locator helpers, snapshot(), display(), cookie-backed fetch(), and sandboxed fs). \
-        Passwords, card details and one-time codes are never typed by agents. \
-        When a reply says Artemis is waiting for the user, that is a safety prompt, not a block to \
-        work around: tell the user what to click, then call wait_for on the tab.
+        Call take_snapshot before click/fill/hover; uids come from the latest snapshot. Input is \
+        synthesized DOM events, so a few sites may ignore it. Passwords, card details and one-time codes are never typed by agents. \
+        Downloads, site permissions, page dialogs and file pickers wait for the user, and agents can't answer them. \
+        When a reply says Artemis is waiting for the user, that is a safety prompt, not a block to work around: \
+        tell the user what to click, then call wait_for on the tab, which returns once they have answered.
         """
+
+    private static let advancedNote = """
+         Where the user has given agents more power in a profile, handle_dialog answers a page's \
+        alert, confirm, prompt or leave question (persist arms the answer for your next act on the tab); cookie tools read \
+        and change the tab's own site's cookies, never httpOnly ones unless the user allows it; upload_files, download, download_url and saves work \
+        with the one folder the user picked for agent files, never replacing a file; mode native sends real input to a \
+        tab showing in a window; and repl runs JavaScript with fetch and file access. Password, card and code fields, \
+        tabs Artemis filled them in, and incognito windows stay out of reach, and downloads and dialogs a page raises on its own still wait for the user.
+        """
+
+    private static let mode: [String: Any] = [
+        "type": "string", "enum": ["dom", "native"],
+        "description": "native sends real mouse and key events, for sites that ignore synthetic ones; the tab must be showing in a window. Default dom.",
+    ]
+    /// each listed only while some profile has its power; the app refuses them elsewhere
+    private static let advancedArguments: [String: [String: Any]] = [
+        "click": ["mode": mode, "count": ["type": "integer", "description": "2 double-clicks; native mode only."]],
+        "hover": ["mode": mode], "fill": ["mode": mode], "type_text": ["mode": mode],
+        "press_key": [
+            "mode": mode,
+            "modifiers": ["type": "array", "items": ["type": "string", "enum": ["Shift", "Meta"]],
+                          "description": "Meta only in native mode, with A (select all) or Z (undo; with Shift, redo)."],
+        ],
+        "wait_for": [
+            "selector": string("Wait for an element matching this CSS selector instead of text."),
+            "load_state": ["type": "string", "enum": ["load", "domcontentloaded"], "description": "With neither text nor selector: wait for the page to load (default) or only to be parsed."],
+        ],
+        "screenshot": ["save": save], "pdf": ["save": save],
+        "list_cookies": ["site": site], "get_cookies": ["site": site], "set_cookies": ["site": site], "delete_cookies": ["site": site],
+        "take_snapshot": ["frames": ["type": "boolean", "description": "Also read frames from other sites, as sections whose uids start f1:, f2:…; click, hover, fill and scroll take those uids with dom mode."]],
+    ]
+
+    private static let site: [String: Any] = [
+        "type": "string", "description": "Another site's host, such as example.com, instead of the tab's own; every cookie of that site's in the tab's profile.",
+    ]
+
+    private static let save: [String: Any] = [
+        "type": "string", "description": "Save as a new file of this name in the folder the user picked for agent files instead of returning it.",
+    ]
 
     private static let tab: [String: Any] = ["type": "string", "description": "Tab id from list_tabs or open_tab."]
     private static let uid: [String: Any] = [
-        "type": "string", "description": "Element uid from the latest take_snapshot, e.g. e12 or f1e3.",
-    ]
-    private static let inputMode: [String: Any] = [
-        "type": "string", "enum": ["native", "dom"],
-        "description": "Input dispatch mode. Defaults to native trusted events for external agents.",
+        "type": "string", "description": "Element uid from the latest take_snapshot, e.g. e12.",
     ]
 
     private static func tool(
@@ -348,33 +257,23 @@ enum AgentStdio {
         ["type": "string", "description": description]
     }
 
-    private static func bool(_ description: String) -> [String: Any] {
-        ["type": "boolean", "description": description]
-    }
-
-    private static func integer(_ description: String) -> [String: Any] {
-        ["type": "integer", "description": description]
-    }
-
     private static let tools: [[String: Any]] = [
         tool("list_spaces", "List the Artemis spaces the user has shared with agents."),
         tool(
             "list_tabs",
-            "List tabs (id, space, title, url, isPinned, selected) in shared spaces. waitingForUser names a prompt on the tab only the user can answer.",
+            "List tabs (id, space, title, url, isPinned, selected, status) in shared spaces. status is the page's HTTP status. waitingForUser names a prompt on the tab only the user can answer.",
             ["space": string("Only this space (id or name).")]),
         tool(
             "open_tab", "Open an http(s) URL in a new tab. Opens in the background unless show is true.",
-            ["space": string("Space id or name from list_spaces. Defaults to the active or first shared space."),
-             "url": string("http or https URL."),
-             "show": bool("Bring the new tab to the front.")],
-            required: ["url"]),
+            ["space": string("Space id or name from list_spaces."), "url": string("http or https URL."),
+             "show": ["type": "boolean", "description": "Bring the new tab to the front."]],
+            required: task == nil ? ["space", "url"] : ["url"]),
         tool(
             "search",
             "Search the web with the search engine the user chose, in a new tab. Use this to look anything up; open no other search engine unless the user names one.",
-            ["space": string("Space id or name from list_spaces. Defaults to the active or first shared space."),
-             "query": string("What to search for."),
-             "show": bool("Bring the new tab to the front.")],
-            required: ["query"]),
+            ["space": string("Space id or name from list_spaces."), "query": string("What to search for."),
+             "show": ["type": "boolean", "description": "Bring the new tab to the front."]],
+            required: task == nil ? ["space", "query"] : ["query"]),
         tool(
             "navigate", "Load a URL in a tab, or go back, forward or reload. Pass url or action.",
             ["tab": tab, "url": string("http or https URL."),
@@ -384,201 +283,158 @@ enum AgentStdio {
         tool("close_tab", "Close a tab. Pinned tabs and favourites can't be closed.", ["tab": tab], required: ["tab"]),
         tool(
             "take_snapshot",
-            "Text accessibility outline of the page and its cross-origin iframes. Interactive elements carry [uid=...] for click, hover, fill and scroll.",
+            "Text accessibility outline of the page, same-site frames included. Interactive elements carry [uid=…] for click, hover, fill and scroll. Take a new one after the page changes.",
             ["tab": tab,
-             "interactive": bool("Only include interactive elements and iframes."),
-             "showHidden": bool("Include elements hidden by CSS or aria-hidden."),
-             "ref": string("Scope the snapshot to this element uid."),
-             "selector": string("Scope the snapshot to the first element matching this CSS selector."),
-             "diff": bool("Return a compact line diff against the previous snapshot for this tab."),
-             "maxBytes": integer("Maximum output bytes (default 60000, or 16384 in diff mode).")],
+             "interactive": ["type": "boolean", "description": "Only controls, headings and landmarks; no text."],
+             "uid": ["type": "string", "description": "Only this element's part of the page, e.g. a dialog or list from an earlier snapshot."],
+             "max_chars": ["type": "integer", "description": "Character budget, 200 to 60000 (default)."],
+             "diff": ["type": "boolean", "description": "Only the lines changed since your last snapshot of this tab with the same interactive and uid."]],
             required: ["tab"]),
-        tool(
-            "click", "Click an element using trusted native pointer input (with automatic DOM fallback).",
-            ["tab": tab, "uid": uid,
-             "button": ["type": "string", "enum": ["left", "right", "middle"]],
-             "clickCount": integer("Click count, e.g. 2 for double-click."),
-             "modifiers": ["type": "array", "items": ["type": "string", "enum": ["Shift", "Control", "Alt", "Meta"]]],
-             "mode": inputMode],
-            required: ["tab", "uid"]),
-        tool(
-            "hover", "Move the pointer over an element.",
-            ["tab": tab, "uid": uid, "mode": inputMode],
-            required: ["tab", "uid"]),
+        tool("click", "Click an element.", ["tab": tab, "uid": uid], required: ["tab", "uid"]),
+        tool("hover", "Move the pointer over an element.", ["tab": tab, "uid": uid], required: ["tab", "uid"]),
         tool(
             "fill",
-            "Set a text field, contenteditable editor or textarea, pick a select option (value or label), or set a checkbox with \"true\"/\"false\". Refuses password, card and one-time-code fields.",
-            ["tab": tab, "uid": uid, "value": string("The value to set."), "mode": inputMode],
-            required: ["tab", "uid", "value"]),
+            "Set a text field or textarea, pick a select option (value or label), or set a checkbox with \"true\"/\"false\". Refuses password, card and one-time-code fields.",
+            ["tab": tab, "uid": uid, "value": string("The value to set.")], required: ["tab", "uid", "value"]),
         tool(
-            "type_text", "Type text into the focused text field or rich editor. Refuses password, card and one-time-code fields.",
-            ["tab": tab, "text": string("Text to type."), "mode": inputMode],
-            required: ["tab", "text"]),
+            "type_text", "Type text key by key into the focused text field. Refuses password, card and one-time-code fields.",
+            ["tab": tab, "text": string("Text to type.")], required: ["tab", "text"]),
         tool(
             "press_key",
-            "Press a key or shortcut (such as Enter, Tab, Escape, Backspace, Delete, arrows, or Meta+A for external agents) on the focused element. Refuses typing into secret fields.",
-            ["tab": tab, "key": string("Key name or chord, e.g. Enter or Meta+A."),
-             "modifiers": ["type": "array", "items": [
-                 "type": "string",
-                 "enum": task == nil ? ["Shift", "Control", "Alt", "Meta"] : ["Shift"],
-             ]],
-             "mode": inputMode],
+            "Press Enter, Tab, Escape, Backspace, an arrow, Home, End, PageUp or PageDown on the focused element, or a character in a focused text field. Enter in a form field submits its form.",
+            ["tab": tab, "key": string("KeyboardEvent.key value."),
+             "modifiers": ["type": "array", "items": ["type": "string", "enum": ["Shift"]]]],
             required: ["tab", "key"]),
         tool(
             "scroll",
-            "Scroll the page, or the element uid, by dy/dx CSS pixels (default: most of a screen). With only uid, scroll that element into view.",
-            ["tab": tab, "uid": uid,
-             "dy": ["type": "number", "description": "Vertical pixels; negative scrolls up."],
-             "dx": ["type": "number", "description": "Horizontal pixels; negative scrolls left."],
-             "mode": inputMode],
+            "Scroll the page, or the element uid, by dy CSS pixels (default: most of a screen). With only uid, scroll that element into view.",
+            ["tab": tab, "uid": uid, "dy": ["type": "number", "description": "Pixels; negative scrolls up."]],
             required: ["tab"]),
         tool(
-            "screenshot", "Capture a PNG or JPEG screenshot of the viewport, full page, or a specific element.",
-            ["tab": tab,
-             "fullPage": bool("Capture the entire scrollable document."),
-             "uid": uid,
-             "selector": string("Capture the bounding box of this CSS selector."),
-             "format": ["type": "string", "enum": ["png", "jpeg"]],
-             "quality": ["type": "number", "description": "JPEG quality between 0.1 and 1.0."],
-             "maxWidth": integer("Maximum image width in pixels (default 1600, max 4096)."),
-             "path": string("Optional file path on disk to save directly without base64 output.")],
-            required: ["tab"]),
-        tool(
-            "annotated_screenshot",
-            "Capture a screenshot with uid badges overlaid on interactive elements, then remove the overlay.",
-            ["tab": tab,
-             "fullPage": bool("Capture the entire scrollable document."),
-             "format": ["type": "string", "enum": ["png", "jpeg"]],
-             "quality": ["type": "number", "description": "JPEG quality between 0.1 and 1.0."],
-             "maxWidth": integer("Maximum image width in pixels (default 1600, max 4096)."),
-             "path": string("Optional file path on disk to save directly.")],
-            required: ["tab"]),
-        tool(
-            "pdf", "Export the current page as a PDF.",
-            ["tab": tab,
-             "path": string("Optional file path to write the PDF to disk."),
-             "transparent": bool("Allow transparent page background.")],
+            "screenshot", "Image of the tab's viewport, one element, or the whole page; at most 1600px wide and 8000px tall.",
+            ["tab": tab, "uid": ["type": "string", "description": "Only this element, scrolled into view."],
+             "full_page": ["type": "boolean", "description": "The whole page, not just the viewport."],
+             "format": ["type": "string", "enum": ["png", "jpeg"], "description": "Default png; jpeg is much smaller."],
+             "quality": ["type": "integer", "description": "JPEG quality 10 to 100, default 80."]],
             required: ["tab"]),
         tool(
             "wait_for",
-            "Wait until text or a CSS selector appears on the page, or until the page finishes loading. Uses MutationObserver when possible and also waits on user safety prompts.",
-            ["tab": tab,
-             "text": string("Text to wait for."),
-             "selector": string("CSS selector to wait for."),
-             "loadState": ["type": "string", "enum": ["load", "domcontentloaded"]],
-             "timeout_ms": integer("Default 10000, at most 60000.")],
+            "Wait until text appears on the page, or until it finishes loading when text is omitted. Also waits while Artemis is asking the user about the tab (a download, a permission, a page dialog), and says so if they haven't answered by the timeout.",
+            ["tab": tab, "text": string("Text to wait for."),
+             "gone": ["type": "boolean", "description": "Wait for text to leave the page instead, e.g. a loading message."],
+             "timeout_ms": ["type": "integer", "description": "Default 10000, at most 60000."]],
             required: ["tab"]),
-        tool(
-            "upload_files",
-            "Upload one or more local files into a file input element without opening a system file picker.",
-            ["tab": tab,
-             "uid": uid,
-             "selector": string("CSS selector for the file input or trigger if uid is omitted."),
-             "paths": ["type": "array", "items": ["type": "string"], "description": "Absolute local file paths to upload."]],
-            required: ["tab", "paths"]),
-        tool(
-            "download_url",
-            "Download a URL in the tab's cookie context directly to disk without a save panel.",
-            ["tab": tab,
-             "url": string("http or https URL to download."),
-             "path": string("Destination file or directory path. Defaults to Artemis temp downloads."),
-             "timeout_ms": integer("Timeout in ms (default 60000).")],
-            required: ["tab", "url"]),
-        tool(
-            "wait_for_download",
-            "Arm a download capture on the tab and wait for the next download to finish without a save panel.",
-            ["tab": tab,
-             "path": string("Destination file or directory path."),
-             "timeout_ms": integer("Timeout in ms (default 30000).")],
-            required: ["tab"]),
-        tool(
-            "list_downloads",
-            "List recent non-private downloads with their state, file path, size and MIME type.",
-            ["tab": tab]),
-        tool(
-            "handle_dialog",
-            "Answer a pending JS alert/confirm/prompt/beforeunload dialog, arm an automatic policy for the next dialog, or inspect recent dialogs.",
-            ["tab": tab,
-             "action": ["type": "string", "enum": ["accept", "dismiss", "clear", "status"]],
-             "accept": bool("Accept (true) or dismiss (false) the dialog."),
-             "promptText": string("Text to enter for prompt() dialogs."),
-             "persist": bool("Keep this policy active for subsequent dialogs on the tab.")],
-            required: ["tab"]),
-        tool(
-            "get_cookies",
-            "Read cookies from the tab's profile cookie store (never incognito).",
-            ["tab": tab,
-             "url": string("Filter cookies matching this URL (defaults to the tab's current URL)."),
-             "all": bool("Return all cookies in the tab's profile store.")],
-            required: ["tab"]),
-        tool(
-            "set_cookies",
-            "Set one or more cookies in the tab's profile cookie store.",
-            ["tab": tab,
-             "cookies": [
-                 "type": "array",
-                 "items": [
-                     "type": "object",
-                     "properties": [
-                         "name": string("Cookie name."),
-                         "value": string("Cookie value."),
-                         "domain": string("Cookie domain."),
-                         "path": string("Cookie path (default /)."),
-                         "url": string("Origin URL to infer domain."),
-                         "expires": ["type": "number", "description": "Unix timestamp in seconds."],
-                         "secure": bool("Secure flag."),
-                         "httpOnly": bool("HttpOnly flag."),
-                         "sameSite": ["type": "string", "enum": ["Strict", "Lax", "None"]],
-                     ],
-                     "required": ["name", "value"],
-                 ],
-             ]],
-            required: ["tab", "cookies"]),
-        tool(
-            "delete_cookies",
-            "Delete matching cookies from the tab's profile cookie store.",
-            ["tab": tab,
-             "name": string("Exact cookie name."),
-             "domain": string("Domain substring match."),
-             "path": string("Exact cookie path."),
-             "url": string("URL scope.")],
-            required: ["tab"]),
-        tool(
-            "search_page_text",
-            "Full-text search across pages indexed in Artemis's local SQLite FTS5 page index for shared spaces.",
-            ["query": string("Search terms."),
-             "space": string("Optional space id or name to narrow the search."),
-             "limit": integer("Maximum results (default 10, max 50).")],
-            required: ["query"]),
-        tool(
-            "console_messages",
-            "Read recent console logs, warnings, errors and unhandled rejections captured from the tab.",
-            ["tab": tab,
-             "level": ["type": "string", "enum": ["log", "info", "warn", "error", "debug"]],
-             "limit": integer("Maximum entries to return (default 100, max 200)."),
-             "clear": bool("Clear the buffer after reading.")],
-            required: ["tab"]),
-        tool(
-            "network_requests",
-            "Read recent document, subframe, fetch and XHR network requests captured from the tab.",
-            ["tab": tab,
-             "urlFilter": string("Case-insensitive URL substring filter."),
-             "statusFilter": integer("Exact HTTP status code filter."),
-             "limit": integer("Maximum entries to return (default 100, max 200)."),
-             "clear": bool("Clear the buffer after reading.")],
-            required: ["tab"]),
-        tool(
-            "repl",
-            "Execute JavaScript in a persistent in-process JavaScriptCore session with top-level await, Playwright-style page/locator helpers, snapshot(), annotatedScreenshot(), display(), cookie-backed fetch(), and sandboxed fs.",
-            ["title": string("Short description of what this script does."),
-             "code": string("JavaScript source to execute. Top-level bindings persist across calls."),
-             "timeout_ms": integer("Timeout in ms (default 120000, max 300000).")],
-            required: ["title", "code"]),
         tool(
             "fill_saved",
             "Have Artemis fill the user's saved login, one-time code or card into the page's form. The user approves each fill and picks which one when several fit; you never see what was filled. Refused when the user has this off.",
             ["tab": tab, "kind": ["type": "string", "enum": ["login", "code", "card"]]],
             required: ["tab", "kind"]),
+        tool(
+            "handle_dialog",
+            "Answer the alert, confirm, prompt or leave-page question open on a tab: accept true is OK or Leave, false is Cancel or Stay. Never answers sign-in or open-another-app prompts, and never types into a prompt that asks for a password, card or code.",
+            ["tab": tab, "accept": ["type": "boolean", "description": "true to accept, false to cancel."],
+             "text": string("A prompt's answer; omit to keep the page's default."),
+             "persist": ["type": "boolean", "description": "true answers the alerts, confirms and prompts your next act on this tab raises itself, that act only; false disarms it. No dialog need be open; leave questions always wait for the user."]],
+            required: ["tab", "accept"]),
+        tool(
+            "list_cookies",
+            "List the cookies the tab's site has set: name, domain, path, expiry, secure, httpOnly and sameSite. Values are never shown.",
+            ["tab": tab], required: ["tab"]),
+        tool(
+            "upload_files",
+            "Choose files for the page's file field by clicking it: uid of the field or the button that opens it. Files are names of files directly in the folder the user picked for agent files, not in a subfolder; nothing outside it can be uploaded.",
+            ["tab": tab, "uid": uid, "files": ["type": "array", "items": ["type": "string"], "description": "File names in the agent files folder."]],
+            required: ["tab", "uid", "files"]),
+        tool(
+            "download",
+            "Click a link or button that downloads a file and save it, unasked, into the folder the user picked for agent files. Waits up to 30 s for it to finish and returns its name and state.",
+            ["tab": tab, "uid": uid], required: ["tab", "uid"]),
+        tool(
+            "download_url",
+            "Download an http or https address with the tab's sign-ins, unasked, into the folder the user picked for agent files, never replacing a file there. Waits up to timeout_ms for it to finish.",
+            ["tab": tab, "url": string("http or https URL."),
+             "timeout_ms": ["type": "integer", "description": "Default 60000, at most 300000."]],
+            required: ["tab", "url"]),
+        tool(
+            "wait_for_download",
+            "Wait for the next download the tab's page starts, which asks the user as usual, and return its name and state once it ends.",
+            ["tab": tab, "timeout_ms": ["type": "integer", "description": "Default 30000, at most 300000."]],
+            required: ["tab"]),
+        tool(
+            "get_cookies",
+            "The cookies the tab's site gets, with the values its own scripts can read. httpOnly values are never shown.",
+            ["tab": tab], required: ["tab"]),
+        tool(
+            "set_cookies",
+            "Set cookies for the tab's own site. httpOnly cookies are never set or changed.",
+            ["tab": tab,
+             "cookies": ["type": "array", "items": [
+                 "type": "object", "required": ["name", "value"],
+                 "properties": [
+                     "name": string("Name."), "value": string("Value."),
+                     "domain": string("The site or one of its subdomains; default the page's host."),
+                     "path": string("Default /."), "expires": ["type": "number", "description": "Unix time in seconds; default a session cookie."],
+                     "secure": ["type": "boolean"], "sameSite": ["type": "string", "enum": ["Strict", "Lax"]],
+                 ],
+             ]]],
+            required: ["tab", "cookies"]),
+        tool(
+            "delete_cookies",
+            "Delete the tab's site's cookies that its scripts can read, or only those named name. httpOnly cookies stay.",
+            ["tab": tab, "name": string("Only cookies of this name.")], required: ["tab"]),
+        tool(
+            "list_downloads",
+            "List the files agents downloaded from this tab, with each one's state and percent arrived.",
+            ["tab": tab], required: ["tab"]),
+        tool(
+            "annotated_screenshot", "Image of the tab's viewport with each element of your latest take_snapshot labelled by its uid.",
+            ["tab": tab], required: ["tab"]),
+        tool("pdf", "The tab's page as a PDF.", ["tab": tab], required: ["tab"]),
+        tool(
+            "console_messages",
+            "The page's uncaught errors, and its console logs where the user lets agents run scripts, kept from your first call on this page on.",
+            ["tab": tab, "level": ["type": "string", "enum": ["log", "info", "warn", "error", "debug"]],
+             "limit": ["type": "integer", "description": "Default 100, at most 200."],
+             "clear": ["type": "boolean", "description": "Forget what was kept after reading it."]],
+            required: ["tab"]),
+        tool(
+            "network_requests",
+            "The page's own load and the files and requests it has fetched since: address, type, HTTP status, time and size.",
+            ["tab": tab, "url_filter": string("Only addresses containing this."),
+             "status": ["type": "integer", "description": "Only this HTTP status."],
+             "limit": ["type": "integer", "description": "Default 100, at most 200."]],
+            required: ["tab"]),
+        tool(
+            "set_viewport", "Size the page of a tab in the background, for example to see a phone layout. Tabs showing in a window keep the user's size.",
+            ["tab": tab, "width": ["type": "integer", "description": "320 to 3840."], "height": ["type": "integer", "description": "320 to 4000."]],
+            required: ["tab", "width", "height"]),
+        tool(
+            "search_page_text",
+            "Search the saved text of the pages open in shared spaces, where the user keeps page text. Returns matching tabs with a snippet.",
+            ["query": string("Words to find."), "limit": ["type": "integer", "description": "Default 10, at most 50."]],
+            required: ["query"]),
+        tool(
+            "page_content",
+            "The page's HTML, up to a million characters, with password, card and code fields' values left out. Only works when the user has allowed scripts.",
+            ["tab": tab], required: ["tab"]),
+        tool(
+            "locate",
+            "Up to 50 elements matching a CSS selector, each with a uid for click, fill and hover, its role, name and whether it shows.",
+            ["tab": tab, "selector": string("CSS selector."),
+             "attribute": string("Also return this attribute of each; needs scripts allowed, and is never a password, card or code field's.")],
+            required: ["tab", "selector"]),
+        tool(
+            "repl",
+            """
+            Run JavaScript in your own session, outside any page; its globals last until you disconnect, and nothing of it runs between calls. \
+            Code without await runs as a script whose last expression is the result; code with await runs in an async function: return the result. \
+            In it: call(tool, args) runs any of these tools and resolves to its text; fetch(url, {method, headers, body, tab, credentials: 'omit', binary}) \
+            reaches http and https, with the sign-ins of tab, or of the first shared profile, where the user allows signed requests, and resolves to {status, ok, headers, text(), json()}, or base64 with binary; \
+            fs.readFile/writeFile/readdir/exists/mkdir/unlink work in scratch and, where the user allows files, the agent files folder and the folders they added, never replacing a file; \
+            display(base64 or path) returns an image; console.log, setTimeout and sleep(ms).
+            """,
+            ["code": string("JavaScript."), "timeout_ms": ["type": "integer", "description": "Default 30000, at most 300000."]],
+            required: ["code"]),
         tool(
             "evaluate_script",
             "Run a JavaScript function such as `() => document.title` in the page and return its JSON result. Only works when the user has allowed scripts.",

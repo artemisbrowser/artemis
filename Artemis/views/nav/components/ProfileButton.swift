@@ -44,7 +44,7 @@ private struct ProfilePanel: View {
         let space = tabManager.currentSpace
         VStack(alignment: .leading, spacing: 2) {
             Text("\(space.name.uppercased()) BROWSES AS")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.primary.opacity(0.45))
                 .padding(.horizontal, 8)
                 .padding(.top, 2)
@@ -91,15 +91,17 @@ private struct ProfilePanel: View {
                 SpaceGlyph(icon: icon, size: 13)
                     .foregroundStyle(.primary.opacity(0.85))
                     .frame(width: 26, height: 26)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(.primary.opacity(0.1)))
+                    .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(.primary.opacity(0.1)))
             }
             .buttonStyle(.plain)
+            .tooltip("Choose Icon")
+            .accessibilityLabel("Choose icon")
             .popover(isPresented: $showingIconPicker, arrowEdge: .trailing) {
                 IconPicker(icon: $icon, name: name)
             }
             TextField("Profile name", text: $name)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.body)
                 .focused($nameFocused)
                 .onAppear { nameFocused = true }
                 .onSubmit(create)
@@ -131,7 +133,7 @@ private struct ProfileRow: View {
                 SpaceGlyph(icon: profile.icon, size: 12, weight: .medium)
                     .frame(width: 16)
                 Text(profile.name)
-                    .font(.system(size: 13))
+                    .font(.body)
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if isCurrent {
@@ -144,9 +146,9 @@ private struct ProfileRow: View {
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isHovering ? 0.13 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .animation(Motion.hover, value: isHovering)
         }
         .buttonStyle(.plain)

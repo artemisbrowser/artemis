@@ -472,8 +472,8 @@ private struct IntroChrome: View {
                     hold = nil
                     withAnimation(.easeOut(duration: 0.3)) { held = 0 }
                 } else if !event.isARepeat {
-                    hold?.cancel()
                     withAnimation(.linear(duration: 1)) { held = 1 }
+                    hold?.cancel()
                     hold = Task {
                         try? await Task.sleep(for: .seconds(1))
                         if !Task.isCancelled { skip() }

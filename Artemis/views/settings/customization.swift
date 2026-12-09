@@ -45,8 +45,8 @@ struct AppearanceSettings: View {
                 }
                 if let failed = AppIconAddons.shared.failed {
                     Text("Couldn't download \(failed.label). Check your connection and try again.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.red)
+                        .font(.subheadline)
+                        .foregroundStyle(.error)
                         .padding(.leading, 10)
                 }
             }
@@ -55,7 +55,7 @@ struct AppearanceSettings: View {
 }
 
 /// the window's top trailing corner at true size: sidebar rows, and the page card inside its rim
-private struct WindowEdgePreview: View {
+struct WindowEdgePreview: View {
     let inset: Double
     let ink: Color
 
@@ -64,7 +64,7 @@ private struct WindowEdgePreview: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach([0.5, 0.72, 0.6, 0.44], id: \.self) { width in
                     HStack(spacing: 8) {
-                        RoundedRectangle(cornerRadius: 4).frame(width: 16, height: 16)
+                        RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous).frame(width: 16, height: 16)
                         Capsule().frame(width: 120 * width, height: 7)
                     }
                 }
@@ -74,12 +74,13 @@ private struct WindowEdgePreview: View {
             .padding(.leading, 16)
             .padding(.top, 18)
             .frame(width: 180, alignment: .leading)
-            // as in the browser: flush, the card rounds only its sidebar side
+            // as in the browser: flush, the card wears the window's corners, which here are the stage's
             let radius = WindowChrome.cardRadius(inset: inset)
             let near = radius == 0 ? WindowChrome.outerWindowRadius : radius
+            let far = radius == 0 ? Radius.card : radius
             UnevenRoundedRectangle(
                 topLeadingRadius: near, bottomLeadingRadius: near,
-                bottomTrailingRadius: radius, topTrailingRadius: radius, style: .continuous)
+                bottomTrailingRadius: far, topTrailingRadius: far, style: .continuous)
                 .fill(Color(nsColor: .textBackgroundColor))
                 .padding(.vertical, inset)
                 .padding(.trailing, inset)
@@ -93,25 +94,35 @@ private struct WindowEdgePreview: View {
 struct SearchSettings: View {
     @Environment(TabManager.self) private var tabManager
     @AppStorage(Bangs.enabledKey) private var bangsEnabled = true
+    @AppStorage(WebAnswers.enabledKey) private var answersFromWeb = true
     @AppStorage(FullTextIndex.enabledKey) private var indexPageText = false
-    @State private var isEditingBangs = false
+    @State private var isEditingEngines = false
     @State private var indexStatus: String?
 
     var body: some View {
         SettingsPage {
             SettingsCard(title: "Shortcuts", info: "Each profile picks its own search engine, in Profiles.") {
-                SettingsPlainRow(
+                SettingsToggle(
                     title: "Bangs",
-                    info: "Typing “!yt cats” searches YouTube directly. \(Bangs.builtin.count) bangs are built in and DuckDuckGo handles the rest."
-                ) {
-                    Button("Custom…") { isEditingBangs = true }
-                        .disabled(!bangsEnabled)
-                    Toggle("Bangs", isOn: $bangsEnabled.undoable("Bangs"))
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                }
+                    info: "Typing “!yt cats” searches YouTube directly. \(Bangs.builtin.count) bangs are built in and DuckDuckGo handles the rest.",
+                    isOn: $bangsEnabled.undoable("Bangs")
+                )
                 .settingsAnchor(.bangs)
+                SettingsPlainRow(
+                    title: "Custom search engines",
+                    info: "Add your own, like a self-hosted SearXNG. Each gets a bang, and can be a profile's search engine."
+                ) {
+                    Button("Edit…") { isEditingEngines = true }
+                }
+                .settingsAnchor(.customSearchEngines)
+            }
+
+            SettingsCard(title: "Answers") {
+                SettingsToggle(
+                    title: "Instant answers from the web",
+                    info: "Currency, Wikipedia and weather answers in the command bar. A query is sent only when it asks for one, after you stop typing, and never from incognito. Sums, units, times and definitions are worked out on this Mac either way.",
+                    isOn: $answersFromWeb.undoable("Instant Answers"))
+                .settingsAnchor(.instantAnswers)
             }
 
             SettingsCard(title: "Page Contents") {
@@ -134,7 +145,7 @@ struct SearchSettings: View {
             }
         }
         .task { await refreshIndexStatus() }
-        .sheet(isPresented: $isEditingBangs) { CustomBangsEditor() }
+        .sheet(isPresented: $isEditingEngines) { SearchEnginesEditor(tabManager: tabManager) }
     }
 
     private func refreshIndexStatus() async {
@@ -158,6 +169,7 @@ struct SidebarSettings: View {
     @AppStorage("sidebarHoverAreaWidth") private var sidebarHoverAreaWidth = 8.0
     @AppStorage("sidebarRevealDuration") private var sidebarRevealDuration = 0.2
     @AppStorage("spaceTransitionDuration") private var spaceTransitionDuration = 0.2
+    @AppStorage(SpaceHeaderStyle.storageKey) private var spaceHeader = SpaceHeaderStyle.name
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     @AppStorage(FolderPeekDetail.storageKey) private var folderPeekDetailRaw = FolderPeekDetail.none.rawValue
@@ -244,6 +256,14 @@ struct SidebarSettings: View {
                     range: 0...800, step: 50, standard: 200, ends: ("Fast", "Slow"))
                 .settingsAnchor(.spaceSwitchSpeed)
                 .onHover { if $0 { focus = .switching } }
+
+                SettingsPopUp(
+                    title: "Space header",
+                    info: "Above a space's tabs: its name, a line, or nothing. Edit Space… and Hide Pinned Tabs are also on the sidebar's right-click menu.",
+                    selection: $spaceHeader.undoable("Space Header"),
+                    options: SpaceHeaderStyle.allCases.map { ($0, $0.label) })
+                .settingsAnchor(.spaceHeader)
+                .onHover { if $0 { focus = .header } }
             }
 
             SettingsCard(title: "Folders") {
@@ -527,7 +547,7 @@ private struct AppIconTile: View {
             .padding(6)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: 10)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .fill(isSelected ? Color.accentColor.opacity(0.18) : .clear))
             .contentShape(Rectangle())
         }
@@ -539,7 +559,7 @@ private struct AppIconTile: View {
 private struct LockedIconTile: View {
     var body: some View {
         VStack(spacing: 4) {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(.quaternary)
                 .overlay(Image(systemName: "lock.fill").font(.title3).foregroundStyle(.secondary))
                 .frame(width: 50, height: 50)
@@ -557,78 +577,256 @@ private struct LockedIconTile: View {
     }
 }
 
-/// bangs of your own, which win over the built-in table when the trigger clashes
-private struct CustomBangsEditor: View {
+/// search engines of your own. each is a bang, which wins over a built-in one with its trigger,
+/// and can be a profile's search engine
+struct SearchEnginesEditor: View {
+    enum Form: Hashable { case new, edit(Bang) }
+
+    let tabManager: TabManager
+    /// the form in place of the list
+    @State private var form: Form?
     @Environment(\.dismiss) private var dismiss
     @State private var bangs: [Bang] = Bangs.custom
-    @State private var trigger = ""
-    @State private var name = ""
-    @State private var template = ""
 
-    /// the trigger as stored: lowercased, without its `!`
-    private var key: String {
-        trigger.lowercased().trimmingCharacters(in: .whitespaces)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "!"))
+    init(tabManager: TabManager, form: Form? = nil) {
+        self.tabManager = tabManager
+        _form = State(initialValue: form)
     }
 
-    /// a trigger is one word, since the bar splits what you type on spaces, and the
-    /// destination is a web address
-    private var canAdd: Bool {
-        let scheme = URL(string: template.replacingOccurrences(of: "{q}", with: "x"))?.scheme?.lowercased()
-        return !key.isEmpty && !key.contains(where: \.isWhitespace) && !name.isEmpty
-            && template.contains("{q}") && (scheme == "http" || scheme == "https")
-    }
+    private var profile: Profile { tabManager.currentProfile }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Custom Bangs")
-                .font(.headline)
-
-            Table(bangs) {
-                TableColumn("Bang") { Text("!" + $0.trigger).monospaced() }
-                    .width(90)
-                TableColumn("Name", value: \.name)
-                TableColumn("Destination", value: \.template)
-                TableColumn("") { bang in
-                    Button("Remove") { remove(bang) }
-                        .buttonStyle(.link)
+        VStack(alignment: .leading, spacing: 16) {
+            if let form {
+                let editing: Bang? = if case .edit(let bang) = form { bang } else { nil }
+                SearchEngineForm(editing: editing) { saved in
+                    if let saved { save(saved, over: editing?.trigger) }
+                    self.form = nil
                 }
-                .width(70)
-            }
-            .frame(minHeight: 200)
-
-            HStack {
-                TextField("trigger", text: $trigger).frame(width: 80)
-                TextField("Name", text: $name).frame(width: 140)
-                TextField("https://example.com/search?q={q}", text: $template)
-                Button("Add", action: add).disabled(!canAdd)
-            }
-
-            Text("{q} is where the rest of what you type goes.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack {
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+                .transition(.opacity)
+            } else {
+                list.transition(.opacity)
             }
         }
         .padding(20)
-        .frame(width: 620)
+        .frame(width: 460)
+        .animation(Motion.pop, value: form)
+        .animation(Motion.pop, value: bangs)
     }
 
-    private func add() {
-        guard canAdd else { return }
-        bangs.removeAll { $0.trigger == key }
-        bangs.append(Bang(trigger: key, name: name, template: template))
+    @ViewBuilder private var list: some View {
+        HStack(spacing: 6) {
+            Text("Custom Search Engines").font(.title3.weight(.bold))
+            InfoButton("Each gets a bang, and can be a profile's search engine. Yours win over a built-in bang with the same letters.")
+            Spacer()
+            if !bangs.isEmpty {
+                Button("Add", systemImage: "plus") { form = .new }.buttonStyle(.glass)
+            }
+        }
+        if bangs.isEmpty {
+            SettingsCard {
+                VStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.largeTitle.weight(.light))
+                        .foregroundStyle(.tertiary)
+                        .padding(.bottom, 4)
+                    Text("No custom engines").font(.body.weight(.semibold))
+                    Text("Add your own, like a self-hosted SearXNG.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Add Search Engine") { form = .new }
+                        .buttonStyle(.glassProminent)
+                        .padding(.top, 10)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+            }
+        } else {
+            let card = SettingsCard {
+                ForEach(bangs) { bang in
+                    SearchEngineRow(
+                        bang: bang, profile: profile.name, isDefault: profile.searchEngine == .bang(bang.trigger),
+                        makeDefault: { profile.searchEngine = .bang(bang.trigger) }, edit: { form = .edit(bang) },
+                        remove: { remove(bang) })
+                }
+            }
+            if bangs.count > 6 { ScrollView { card }.frame(height: 330) } else { card }
+        }
+        HStack {
+            Spacer()
+            Button("Done") { dismiss() }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func save(_ bang: Bang, over replaced: String?) {
+        let place = bangs.firstIndex { $0.trigger == replaced } ?? bangs.count
+        bangs.removeAll { $0.trigger == replaced || $0.trigger == bang.trigger }
+        bangs.insert(bang, at: min(place, bangs.count))
         Bangs.setCustom(bangs)
-        trigger = ""
-        name = ""
-        template = ""
+        if let replaced, replaced != bang.trigger { repoint(replaced, to: .bang(bang.trigger)) }
     }
 
     private func remove(_ bang: Bang) {
         bangs.removeAll { $0.trigger == bang.trigger }
         Bangs.setCustom(bangs)
+        repoint(bang.trigger, to: .duckduckgo)
+    }
+
+    /// profiles searching with a bang that was renamed or removed
+    private func repoint(_ trigger: String, to engine: SearchEngine) {
+        for profile in tabManager.profiles where profile.searchEngine == .bang(trigger) { profile.searchEngine = engine }
+    }
+}
+
+/// one engine: its site's icon, name and host, its bang as a keycap, and its actions under the pointer
+private struct SearchEngineRow: View {
+    let bang: Bang
+    let profile: String
+    let isDefault: Bool
+    let makeDefault: () -> Void
+    let edit: () -> Void
+    let remove: () -> Void
+    @State private var isHovering = false
+    @State private var confirmsRemove = false
+
+    private var host: String {
+        URL(string: bang.template.replacingOccurrences(of: "{q}", with: "x"))?.host() ?? bang.template
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            let tile = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+            ZStack {
+                tile.fill(.background.secondary)
+                if let icon = FaviconStore.shared.icon(for: host) {
+                    Image(nsImage: icon).resizable().interpolation(.high).scaledToFit().padding(5)
+                } else {
+                    Image(systemName: "magnifyingglass")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 28, height: 28)
+            .overlay(tile.strokeBorder(.primary.opacity(0.08)))
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(bang.name).font(.body.weight(.semibold)).lineLimit(1)
+                    if isDefault {
+                        Text("Default")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.tint.opacity(0.15), in: .capsule)
+                            .transition(Motion.grow(from: 0.8))
+                    }
+                }
+                Text(host).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            HStack(spacing: 0) {
+                if !isDefault { action("star", "Make Default in \(profile)", makeDefault) }
+                action("pencil", "Edit", edit)
+                action("trash", "Remove") { confirmsRemove = true }
+            }
+            .opacity(isHovering || confirmsRemove ? 1 : 0)
+            Text("!" + bang.trigger)
+                .font(.system(.subheadline, design: .monospaced, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
+                .frame(minHeight: 20)
+                .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.glyph, style: .continuous))
+        }
+        .contentShape(.rect)
+        .onHover { isHovering = $0 }
+        .animation(Motion.hover, value: isHovering)
+        .animation(Motion.pop, value: isDefault)
+        .contextMenu {
+            if !isDefault { Button("Make Default in \(profile)", action: makeDefault) }
+            Button("Edit", action: edit)
+            Button("Remove", role: .destructive) { confirmsRemove = true }
+        }
+        .confirmationDialog("Remove \(bang.name)?", isPresented: $confirmsRemove, titleVisibility: .visible) {
+            Button("Remove", role: .destructive, action: remove)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("!\(bang.trigger) goes with it. A profile searching with it goes back to DuckDuckGo.")
+        }
+    }
+
+    private func action(_ symbol: String, _ label: String, _ run: @escaping () -> Void) -> some View {
+        Button(action: run) {
+            Image(systemName: symbol)
+                .font(.callout.weight(.medium))
+                .frame(width: 26, height: 24)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .tooltip(label)
+        .accessibilityLabel(label)
+    }
+}
+
+/// the fields of a new engine, or of one being changed; `done` takes the engine, or nil on Cancel
+private struct SearchEngineForm: View {
+    let editing: Bang?
+    let done: (Bang?) -> Void
+    @State private var name: String
+    @State private var trigger: String
+    @State private var template: String
+    @State private var suggest: String
+
+    init(editing: Bang?, done: @escaping (Bang?) -> Void) {
+        self.editing = editing
+        self.done = done
+        let shown = { (address: String?) in (address ?? "").replacingOccurrences(of: "{q}", with: "%s") }
+        _name = State(initialValue: editing?.name ?? "")
+        _trigger = State(initialValue: editing?.trigger ?? "")
+        _template = State(initialValue: shown(editing?.template))
+        _suggest = State(initialValue: shown(editing?.suggest))
+    }
+
+    var body: some View {
+        let draft = Bangs.make(trigger: trigger, name: name, template: template, suggest: suggest)
+        let taken = draft.flatMap { Bangs.clash($0.trigger, besides: editing?.trigger) }
+        Text(editing == nil ? "New Search Engine" : "Edit Search Engine").font(.title3.weight(.bold))
+        SettingsCard {
+            field("Name", nil, "SearXNG", $name)
+            field("Bang", "Type ! and these letters before a search to use this engine once.", "sx", $trigger)
+            field(
+                "Search URL", "%s is where what you type goes. http works, for an engine on this Mac or your network.",
+                "http://localhost:8080/search?q=%s", $template)
+            field(
+                "Suggestions",
+                "Optional. An address that answers in the OpenSearch format, like SearXNG's /autocompleter?q=%s. "
+                    + "Asked only while this is a profile's search engine with suggestions on.",
+                "Optional", $suggest)
+        }
+        HStack {
+            if let taken {
+                Text("!\(taken.trigger) is \(taken.name).").font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Cancel") { done(nil) }
+                .buttonStyle(.glass)
+                .keyboardShortcut(.cancelAction)
+            Button(editing == nil ? "Add" : "Save") { done(draft) }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(draft == nil || taken != nil)
+        }
+    }
+
+    private func field(_ title: String, _ info: String?, _ prompt: String, _ text: Binding<String>) -> some View {
+        SettingsPlainRow(title: title, info: info) {
+            TextField(title, text: text, prompt: Text(prompt))
+                .textFieldStyle(.plain)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 270)
+        }
     }
 }

@@ -26,22 +26,22 @@ struct PermissionPrompt: View {
             HStack(spacing: 10) {
                 ForEach(request.permissions) { permission in
                     Image(systemName: permission.icon)
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.title3.weight(.medium))
                         .frame(width: 26, height: 26)
-                        .background(.white.opacity(0.1), in: .circle)
+                        .background(.contrast.opacity(0.1), in: .circle)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(host)
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.body.weight(.semibold))
                     Text("wants to \(request.summary).")
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                 }
             }
 
             Toggle("Remember this for \(host)", isOn: $remember)
                 .toggleStyle(.checkbox)
-                .font(.system(size: 11))
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
@@ -61,7 +61,7 @@ struct PermissionPrompt: View {
         }
         .padding(14)
         .frame(width: 340, alignment: .leading)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .shadow(color: .black.opacity(0.35), radius: 20, y: 6)
         .accessibilityElement(children: .contain)
         // the page stays live under it, so VoiceOver is told rather than moved

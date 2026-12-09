@@ -16,6 +16,7 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
     case links = "Links"
     case search = "Search"
     case media = "Media"
+    case shortcuts = "Shortcuts"
     case extensions = "Extensions"
     case addons = "Add-ons"
     case intelligence = "Intelligence"
@@ -23,7 +24,7 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
     fileprivate static let groups: [[SettingsPane]] = {
         var groups: [[SettingsPane]] = [
             [.general, .about, .appearance, .profiles, .privacy],
-            [.sidebar, .tabs, .links, .search, .media],
+            [.sidebar, .tabs, .links, .search, .media, .shortcuts],
             [.extensions, .addons, .intelligence],
         ]
         return groups
@@ -46,6 +47,7 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
         case .links: "arrow.triangle.branch"
         case .search: "magnifyingglass"
         case .media: "play.rectangle.fill"
+        case .shortcuts: "keyboard.fill"
         case .extensions: "puzzlepiece.extension.fill"
         case .addons: "shippingbox.fill"
         case .intelligence: "sparkles"
@@ -61,6 +63,7 @@ struct SettingsView: View {
     /// where Back or Forward is moving to, which records no history of its own
     @State private var stepTarget: SettingsPane?
     @State private var query = ""
+    @FocusState private var searching: Bool
     @State private var profiles = ProfilesNavigator.shared
     @State private var spotlight = SettingsSpotlight.shared
     @State private var tabsSection = TabsSection.tabs
@@ -91,6 +94,9 @@ struct SettingsView: View {
                 selection: shownPane, query: query, hits: hits, asking: asking,
                 select: go, open: openProfilePage, reveal: { spotlight.reveal($0) })
                 .searchable(text: $query, placement: .sidebar, prompt: "Search settings")
+                .searchFocused($searching)
+                // reached before the menu's Find, which opens the find bar of a browser window
+                .background { Button("Search settings") { searching = true }.keyboardShortcut(Shortcuts.shared[.find]).hidden() }
                 .onSubmit(of: .search) { if let first = hits.first { spotlight.reveal(first) } }
                 .task(id: query) { await find(query) }
                 .navigationSplitViewColumnWidth(240)
@@ -109,10 +115,11 @@ struct SettingsView: View {
                 ToolbarItemGroup(placement: .navigation) {
                     Button(action: goBack) { Image(systemName: "chevron.left") }
                         .disabled(back.isEmpty && subpage == nil)
-                        .help(subpage == nil ? "Back" : "Back to \(profiles.profile.name)")
+                        .tooltip(subpage == nil ? "Back" : "Back to \(profiles.profile.name)")
                         .accessibilityLabel("Back")
                     Button(action: goForward) { Image(systemName: "chevron.right") }
                         .disabled(forward.isEmpty)
+                        .tooltip("Forward")
                         .accessibilityLabel("Forward")
                 }
                 if selectedPane == .tabs {
@@ -187,8 +194,9 @@ struct SettingsView: View {
 
     private func openProfilePage(_ page: ProfilesNavigator.Page) {
         profiles.selected = profiles.profile.id
-        go(.profiles)
-        withAnimation(Motion.panel) { profiles.page = page }
+        // the pane mounts on its page: a slide between pages starts only from a pane already showing
+        withAnimation(selectedPane == .profiles ? Motion.panel : nil) { profiles.page = page }
+        selectedPane = .profiles
     }
 
     private func find(_ query: String) async {
@@ -215,7 +223,6 @@ struct SettingsView: View {
 
     /// shows the setting's page, scrolls its row to the middle and lights it for a moment
     private func reveal(_ id: SettingID, _ proxy: ScrollViewProxy) async {
-        spotlight.pending = nil
         let entry = id.entry
         if entry.pane == .tabs { tabsSection = entry.section == "Split View" ? .split : .tabs }
         if let page = entry.page {
@@ -228,6 +235,7 @@ struct SettingsView: View {
         try? await Task.sleep(for: .milliseconds(120))
         // unanimated: SwiftUI drops any scroll asked for while an animated one is still settling
         proxy.scrollTo(id, anchor: .center)
+        spotlight.pending = nil
         spotlight.lit = id
         try? await Task.sleep(for: .seconds(1.8))
         if spotlight.lit == id { spotlight.lit = nil }
@@ -264,6 +272,7 @@ struct SettingsView: View {
         case .addons: AddonsSettings()
         case .search: SearchSettings()
         case .media: MediaSettings()
+        case .shortcuts: ShortcutsSettings()
         case .sidebar: SidebarSettings()
         case .tabs: TabsSettings(section: tabsSection)
         case .links: LinksSettings()
@@ -310,53 +319,45 @@ private struct SettingsSidebar: View {
     private var icon: AppIconChoice { AppIconChoice(rawValue: iconRaw) ?? .bundled }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if query.isEmpty {
-                    AppCard(icon: icon)
-                    ForEach(SettingsPane.groups, id: \.self) { group in
-                        rows(group.filter(\.isListed))
-                    }
-                } else {
-                    let found = SettingsPane.allCases.filter { $0.isListed && $0.rawValue.localizedCaseInsensitiveContains(query) }
-                    let pages = [ProfilesNavigator.Page.passwords, .autofill, .clearData].filter {
-                        $0.title.localizedCaseInsensitiveContains(query)
-                    }
-                    if asking {
-                        ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                    } else if hits.isEmpty && found.isEmpty && pages.isEmpty {
-                        Text("Nothing matches “\(query)”")
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                    }
-                    if !hits.isEmpty {
-                        VStack(spacing: 2) {
-                            ForEach(hits, id: \.self) { id in
-                                SettingHitRow(id: id, icon: icon) { reveal(id) }
-                            }
-                        }
-                    }
-                    // a profile's own pages, reached in one click rather than via Profiles
-                    if !pages.isEmpty {
-                        VStack(spacing: 2) {
-                            ForEach(pages, id: \.self) { page in
-                                ProfilePageRow(page: page, icon: icon) { open(page) }
-                            }
-                        }
-                    }
-                    rows(found)
+        List(selection: Binding<SettingsPane?> { selection } set: { if let pane = $0 { select(pane) } }) {
+            if query.isEmpty {
+                AppCard(icon: icon)
+                ForEach(SettingsPane.groups, id: \.self) { group in
+                    Section { rows(group.filter(\.isListed)) }
                 }
+            } else {
+                let found = SettingsPane.allCases.filter { $0.isListed && $0.rawValue.localizedCaseInsensitiveContains(query) }
+                let pages = [ProfilesNavigator.Page.passwords, .autofill, .clearData].filter {
+                    $0.title.localizedCaseInsensitiveContains(query)
+                }
+                if asking {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                } else if hits.isEmpty && found.isEmpty && pages.isEmpty {
+                    Text("Nothing matches “\(query)”").foregroundStyle(.secondary)
+                }
+                ForEach(hits, id: \.self) { id in
+                    SettingHitRow(id: id, icon: icon) { reveal(id) }
+                }
+                // a profile's own pages, reached in one click rather than via Profiles
+                ForEach(pages, id: \.self) { page in
+                    ProfilePageRow(page: page, icon: icon) { open(page) }
+                }
+                rows(found)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
         }
+        .listStyle(.sidebar)
     }
 
     private func rows(_ panes: [SettingsPane]) -> some View {
-        VStack(spacing: 2) {
-            ForEach(panes) { pane in
-                SettingsRow(pane: pane, icon: icon, isSelected: pane == selection) { select(pane) }
+        ForEach(panes) { pane in
+            HStack(spacing: 10) {
+                SettingsBadge(pane: pane, icon: icon)
+                Text(pane.rawValue)
             }
+            .padding(.vertical, 3)
+            .padding(.leading, 4)
+            // the list reports no selection of the row already chosen, and Profiles steps back up on one
+            .simultaneousGesture(TapGesture().onEnded { if pane == selection { select(pane) } })
         }
     }
 }
@@ -379,9 +380,8 @@ private struct ProfilePageRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .padding(.vertical, 2)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
     }
@@ -407,9 +407,8 @@ private struct SettingHitRow: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .padding(.vertical, 2)
+            .contentShape(.rect)
         }
         .buttonStyle(.plain)
     }
@@ -429,33 +428,6 @@ private struct AppCard: View {
                 Text(AboutSettings.version).font(.callout).foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 4)
-    }
-}
-
-private struct SettingsRow: View {
-    let pane: SettingsPane
-    let icon: AppIconChoice
-    let isSelected: Bool
-    let select: () -> Void
-
-    var body: some View {
-        Button(action: select) {
-            HStack(spacing: 10) {
-                SettingsBadge(pane: pane, icon: icon)
-                Text(pane.rawValue)
-                    .foregroundStyle(isSelected ? .white : .primary)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(isSelected ? Color.accentColor : .clear))
-            .contentShape(RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
@@ -468,7 +440,7 @@ private struct SettingsBadge: View {
 
     var body: some View {
         let dark = AppIconChoice.iconsAreDark
-        let shape = RoundedRectangle(cornerRadius: size * 0.28)
+        let shape = RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
         shape
             .fill(LinearGradient(
                 colors: dark ? [Color(white: 0.2), Color(white: 0.06)] : [.white, Color(white: 0.9)],

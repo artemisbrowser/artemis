@@ -49,12 +49,11 @@ final class ZoomStore {
         scheduleSave()
     }
 
-    /// the next step up (or down) from `current`, clamped at the ends
+    /// the first step above (or below) `current`, which may sit between steps; clamped at the ends
     static func step(from current: Double, by delta: Int) -> Double {
-        let index = steps.enumerated().min {
-            abs($0.element - current) < abs($1.element - current)
-        }?.offset ?? steps.firstIndex(of: defaultZoom)!
-        return steps[min(max(index + delta, 0), steps.count - 1)]
+        delta > 0
+            ? steps.first { $0 > current + 0.001 } ?? steps.last!
+            : steps.last { $0 < current - 0.001 } ?? steps.first!
     }
 
     /// forget every per-site zoom

@@ -4,25 +4,30 @@
 import AppKit
 import SwiftUI
 
-/// tiling film-grain. the noise tile is generated once and cached
+/// tiling film-grain: one random grey per point, drawn unsmoothed at every backing scale
 struct NoiseTexture: View {
     var body: some View {
         Image(nsImage: Self.tile)
             .resizable(resizingMode: .tile)
     }
 
-    static let tile: NSImage = {
+    static let tile = grain()
+
+    static func grain() -> NSImage {
         let size = 128
-        let image = NSImage(size: NSSize(width: size, height: size))
-        image.lockFocus()
-        for x in 0..<size {
-            for y in 0..<size {
-                let v = CGFloat.random(in: 0...1)
-                NSColor(white: v, alpha: 1).setFill()
-                NSRect(x: x, y: y, width: 1, height: 1).fill()
-            }
+        let grain = Data((0..<size * size).map { _ in UInt8.random(in: 0...255) })
+        guard let provider = CGDataProvider(data: grain as CFData),
+            let space = CGColorSpace(name: CGColorSpace.genericGrayGamma2_2),
+            let pixels = CGImage(
+                width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: size, space: space,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: provider, decode: nil,
+                shouldInterpolate: false, intent: .defaultIntent)
+        else { return NSImage(size: NSSize(width: size, height: size)) }
+        return NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.interpolationQuality = .none
+            context.draw(pixels, in: rect)
+            return true
         }
-        image.unlockFocus()
-        return image
-    }()
+    }
 }

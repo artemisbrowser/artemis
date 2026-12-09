@@ -67,7 +67,7 @@ final class StripView: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
-        selection.cornerRadius = 8
+        selection.cornerRadius = Radius.field
         selection.isHidden = true
         addSubview(selection)
         addTrackingArea(
@@ -80,8 +80,6 @@ final class StripView: NSView {
 
     deinit {
         edgeTimer?.invalidate()
-        dwell?.cancel()
-        thaw?.cancel()
         resign.map(NotificationCenter.default.removeObserver)
     }
 
@@ -235,7 +233,7 @@ final class StripView: NSView {
         CATransaction.setDisableActions(true)
         while folderFills.count < runs.count {
             let fill = CALayer()
-            fill.cornerRadius = 11
+            fill.cornerRadius = Radius.field + 2
             layer?.insertSublayer(fill, at: 0)
             folderFills.append(fill)
         }
@@ -382,8 +380,6 @@ final class StripView: NSView {
             return
         }
         self.drag = nil
-        edgeTimer?.invalidate()
-        edgeTimer = nil
         dwell?.cancel()
         drop?.target = nil
         cells[drag.id]?.layer?.zPosition = 0
@@ -660,7 +656,7 @@ final class StripCell: NSView {
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        fill.cornerRadius = 8
+        fill.cornerRadius = Radius.field
         layer?.addSublayer(fill)
         closeMark.contentsGravity = .center
         layer?.addSublayer(closeMark)

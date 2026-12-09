@@ -24,22 +24,22 @@ struct WebAppPanel: View {
                         dockIcon(app).frame(width: 36, height: 36)
                         TextField("Name", text: $name)
                             .textFieldStyle(.plain)
-                            .font(.system(size: 13))
+                            .font(.body)
                             .modifier(EditorField())
                             .onSubmit(commitName)
                     }
-                    group("WEBSITE") {
+                    group("Website") {
                         HStack(spacing: 6) {
                             TextField("https://", text: $website)
                                 .textFieldStyle(.plain)
-                                .font(.system(size: 13))
+                                .font(.body)
                                 .modifier(EditorField())
                                 .onSubmit(commitWebsite)
                             Button {
                                 website = tab.url?.absoluteString ?? website
                                 commitWebsite()
                             } label: {
-                                Image(systemName: "arrow.down.doc").font(.system(size: 13))
+                                Image(systemName: "arrow.down.doc").font(.body)
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
@@ -47,13 +47,13 @@ struct WebAppPanel: View {
                             .tooltip("Start on the page that's open")
                         }
                     }
-                    group("ICON") { iconChoices(app) }
-                    group("FRAME") {
+                    group("Icon") { iconChoices(app) }
+                    group("Frame") {
                         FrameEditor(
                             style: binding(\.look), appearance: binding(\.appearance),
                             spaceInfo: "The frame wears the colours of the space it signs in as.")
                     }
-                    group("EDGE") {
+                    group("Edge") {
                         HStack(spacing: 10) {
                             Slider(
                                 value: Binding(
@@ -61,19 +61,19 @@ struct WebAppPanel: View {
                                     set: { value in edit { $0.edgeInset = value.rounded() } }),
                                 in: WindowChrome.range)
                             Text("\(Int(app.edgeInset ?? WindowChrome.edgeInset)) pt")
-                                .font(.system(size: 12).monospacedDigit())
+                                .font(.callout.monospacedDigit())
                                 .foregroundStyle(.primary.opacity(0.5))
                                 .frame(width: 34, alignment: .trailing)
                         }
                     }
-                    group("WINDOW") {
+                    group("Window") {
                         toggle("Hide toolbar", \.collapsed, info: "Point at the window's top edge to show it.")
                         toggle("Back, forward and reload", \.showsNavigation)
                         toggle("Keep other sites in the app", \.keepsLinks, info: "When off, links to other sites open in Artemis.")
                         toggle("Float above other windows", \.floats)
                         toggle("Dock badge", \.badges, info: "Shows the unread count the page puts in its title.")
                     }
-                    group("SIGNED IN AS") {
+                    group("Signed in as") {
                         VStack(alignment: .leading, spacing: 2) {
                             ForEach(tabManager.spaces) { space in
                                 SpaceMenuRow(space: space, isTarget: space.id == app.space(in: tabManager.spaces)?.id) {
@@ -93,7 +93,7 @@ struct WebAppPanel: View {
                             NSWorkspace.shared.activateFileViewerSelecting([apps.launcher(of: app)])
                         }
                     }
-                    .font(.system(size: 12))
+                    .font(.callout)
                 }
                 .padding(16)
             }
@@ -147,17 +147,17 @@ struct WebAppPanel: View {
     private func choice<Face: View>(
         _ label: String, selected: Bool, @ViewBuilder face: () -> Face, action: @escaping () -> Void
     ) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
         return Button(action: action) {
             VStack(spacing: 4) {
                 face()
-                    .font(.system(size: 17))
+                    .font(.title2)
                     .foregroundStyle(.primary.opacity(0.8))
                     .frame(width: 40, height: 40)
                     .background(shape.fill(.primary.opacity(0.06)))
                     .clipShape(shape)
                     .overlay(shape.strokeBorder(.primary.opacity(selected ? 0.55 : 0), lineWidth: 2))
-                Text(label).font(.system(size: 11)).foregroundStyle(.primary.opacity(0.6))
+                Text(label).font(.subheadline).foregroundStyle(.primary.opacity(0.6))
             }
             .contentShape(Rectangle())
         }
@@ -172,7 +172,7 @@ struct WebAppPanel: View {
             {
                 Image(nsImage: icon).resizable().scaledToFit()
             } else {
-                Image(systemName: "app.dashed").font(.system(size: 26)).foregroundStyle(.secondary)
+                Image(systemName: "app.dashed").font(.largeTitle).foregroundStyle(.secondary)
             }
         }
         .accessibilityLabel("Dock icon")
@@ -209,7 +209,7 @@ struct WebAppPanel: View {
         }
         .toggleStyle(.switch)
         .controlSize(.mini)
-        .font(.system(size: 12))
+        .font(.callout)
     }
 
     private func commitName() {
@@ -231,9 +231,7 @@ struct WebAppPanel: View {
 
     private func group<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.45))
+            Text(title).font(.body).foregroundStyle(.secondary)
             content()
         }
     }

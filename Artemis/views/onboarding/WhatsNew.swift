@@ -123,7 +123,7 @@ struct WhatsNewOverlay: View {
     }
 }
 
-private struct WhatsNewView: View {
+struct WhatsNewView: View {
     let note: WhatsNew.Note
     let finish: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -167,17 +167,13 @@ private struct WhatsNewView: View {
     private var card: some View {
         let tint = (note.accent ?? icon).glyph
         return VStack(alignment: .leading, spacing: 0) {
-            Text("What's new in Artemis \(Updates.running)")
-                .font(.headline)
-                .foregroundStyle(.secondary)
             Text(note.headline)
                 .font(.system(size: 30, weight: .semibold))
-                .padding(.top, 6)
             VStack(alignment: .leading, spacing: 20) {
                 ForEach(Array(note.highlights.enumerated()), id: \.offset) { index, each in
                     HStack(alignment: .top, spacing: 16) {
                         Image(systemName: each.symbol)
-                            .font(.system(size: 22, weight: .medium))
+                            .font(.title.weight(.medium))
                             .foregroundStyle(tint.light)
                             .frame(width: 34, height: 26)
                         VStack(alignment: .leading, spacing: 5) {
@@ -212,7 +208,7 @@ private struct WhatsNewView: View {
         }
         .padding(40)
         .frame(width: 560)
-        .glassEffect(.regular, in: .rect(cornerRadius: 32))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.stage))
     }
 
     private func leave() {

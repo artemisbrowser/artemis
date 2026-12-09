@@ -31,6 +31,12 @@ final class SidebarScroll {
     @ObservationIgnored private var ticker: Task<Void, Never>?
     @ObservationIgnored private var isRelaying = false
 
+    #if ARTEMIS_LAB
+        /// every live instance, for the suite
+        static let made = NSHashTable<SidebarScroll>.weakObjects()
+        init() { Self.made.add(self) }
+    #endif
+
     deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
         fade?.cancel()

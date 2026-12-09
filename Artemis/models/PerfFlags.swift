@@ -23,6 +23,9 @@ enum PerfFlags {
     /// empty slots of the same width
     static var windowsFilmstripPanels: Bool { on("filmstrip-window") }
 
+    /// a new window's first frame builds only the shown space's panel, its neighbours once it is on screen
+    static var buildsShownPanelFirst: Bool { on("shown-panel-first") }
+
     /// hide (rather than merely make transparent) a mounted page nobody is
     /// looking at, so WebKit stops rendering it
     static var hidesOffscreenPages: Bool { on("hide-offscreen") }

@@ -10,6 +10,9 @@ struct Bang: Identifiable, Hashable, Codable {
     let name: String
     /// destination with `{q}` where the query goes
     let template: String
+    /// where completions come from while it is a profile's search engine: `{q}` again, answered
+    /// with OpenSearch's `[query, [suggestions]]`
+    var suggest: String?
 
     var id: String { trigger }
 
@@ -64,6 +67,38 @@ enum Bangs {
         guard let data = try? JSONEncoder().encode(bangs) else { return }
         UserDefaults.standard.set(data, forKey: customKey)
         merged = nil
+    }
+
+    /// the custom engine already answering to `trigger`, other than the one being changed
+    static func clash(_ trigger: String, besides editing: String?) -> Bang? {
+        trigger == editing ? nil : custom.first { $0.trigger == trigger }
+    }
+
+    /// a custom bang from what was typed, or nil when it can't work: the trigger is one word, and each
+    /// address is http or https with the query's place in it, written `%s` or `{q}`
+    static func make(trigger: String, name: String, template: String, suggest: String) -> Bang? {
+        let key = trigger.lowercased().trimmingCharacters(in: .whitespaces)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "!"))
+        func address(_ typed: String) -> String? {
+            let address = typed.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "%s", with: "{q}")
+            let scheme = URL(string: address.replacingOccurrences(of: "{q}", with: "x"))?.scheme?.lowercased()
+            return address.contains("{q}") && (scheme == "http" || scheme == "https") ? address : nil
+        }
+        let name = name.trimmingCharacters(in: .whitespaces)
+        let wantsSuggestions = !suggest.allSatisfy(\.isWhitespace)
+        guard !key.isEmpty, !key.contains(where: \.isWhitespace), !name.isEmpty, let template = address(template),
+            !wantsSuggestions || address(suggest) != nil
+        else { return nil }
+        return Bang(trigger: key, name: name, template: template, suggest: address(suggest))
+    }
+
+    /// a backup's engines join the custom ones, replacing those with their triggers. a backup is a
+    /// file anyone can write, so each passes `make` again
+    static func merge(_ restored: [Bang]) {
+        let engines = restored.compactMap {
+            make(trigger: $0.trigger, name: $0.name, template: $0.template, suggest: $0.suggest ?? "")
+        }
+        setCustom(custom.filter { mine in !engines.contains { $0.trigger == mine.trigger } } + engines)
     }
 
     static func lookup(_ trigger: String) -> Bang? {

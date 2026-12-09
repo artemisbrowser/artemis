@@ -264,6 +264,10 @@ extension BrowserTab {
             if let space = Scripting.space(of: self), SpaceLock.shared.isLocked(space) {
                 return command.resumeExecution(withResult: Scripting.fail(command, "That space is locked."))
             }
+            guard !holdsAgentFill else {
+                return command.resumeExecution(withResult: Scripting.fail(
+                    command, "Artemis filled a saved password, code or card in this tab for an agent, so AppleScript runs no JavaScript here."))
+            }
             webView.evaluateJavaScript(source) { result, error in
                 if let error = error as NSError? {
                     command.scriptErrorNumber = errAEEventFailed

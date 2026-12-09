@@ -40,6 +40,7 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
             reply(added ? "added" : "ready", "")
         case "install":
             guard UserGesture.recent(in: webView, within: 5) != nil else { return }
+            if (webView.navigationDelegate as? BrowserTab)?.nativeInputUntil ?? .distantPast > Date() { return }
             reply("adding", "")
             Task {
                 do {

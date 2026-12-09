@@ -21,7 +21,7 @@ struct SavedCopyLabel: View {
                         .tooltip("Open \(live.host() ?? "the page") in a new tab")
                 }
             }
-            .font(.system(size: 11))
+            .font(.subheadline)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

@@ -14,6 +14,8 @@ struct CommandBar: View {
     var grown = false
     /// false while it closes: it takes no seed and no focus
     var live: () -> Bool = { true }
+    /// counts worked out again since launch; none come once the bar closes
+    private(set) static var ticks = 0
     @Environment(TabManager.self) private var tabManager
     @Environment(\.colorScheme) private var colorScheme
     /// the field's text: what was typed, then any host completion, selected
@@ -23,7 +25,10 @@ struct CommandBar: View {
     /// the text `autofill` last wrote, so its own write isn't read as typing
     @State private var written: String?
     @State private var selection: TextSelection?
-    @State private var selectedIndex = 0
+    /// -1 while the empty bar lists recent searches, so ↵ and ⌫ touch none until one is picked
+    @State private var selectedIndex = -1
+    /// which of the selected answer's boxes ↵ and ⌘C take: 0 is the title's
+    @State private var part = 0
     @State private var items: [CommandItem] = []
     /// the host completion standing selected in the field
     @State private var fill: CommandAutofill?
@@ -33,6 +38,10 @@ struct CommandBar: View {
     /// item list can stay a synchronous function of what's typed
     @State private var textHits: [PageTextHit] = []
     @State private var suggestions: [String] = []
+    /// an answer worked out after the keystroke, keyed by what it's for; nil once nothing was found
+    @State private var late: (request: LateAnswer, answer: Answer?)?
+    /// the engine the magnifier's menu picked for this bar only
+    @State private var searchEngine: SearchEngine?
     /// the page's declared feeds, read once the bar is up
     @State private var pageFeeds: [URL] = []
     /// hover only takes the selection once the pointer has actually moved, so a
@@ -60,7 +69,7 @@ struct CommandBar: View {
         static let padding: CGFloat = 18
         static let icon: CGFloat = 22
         static let iconGap: CGFloat = 12
-        static let radius: CGFloat = 22
+        static let radius: CGFloat = Radius.panel
         static let inset: CGFloat = 8
         static let rowHeight: CGFloat = 40
         /// a scoped list scrolls past this many rows
@@ -77,7 +86,11 @@ struct CommandBar: View {
 
     private var fieldHeight: CGFloat { grown ? Self.addressFieldHeight : Metrics.fieldHeight }
 
-    private var engine: CommandBarEngine { CommandBarEngine(manager: tabManager, pageFeeds: pageFeeds) }
+    private var engine: CommandBarEngine {
+        CommandBarEngine(manager: tabManager, pageFeeds: pageFeeds, searchEngine: searchEngine)
+    }
+
+    private var restingIndex: Int { typed.isEmpty && scope == nil ? -1 : 0 }
 
     var body: some View {
         // a capsule while it's only the field, a card once results hang from it
@@ -96,13 +109,24 @@ struct CommandBar: View {
         .animation(Motion.pop, value: isFolded)
         .animation(Motion.pop, value: items.isEmpty)
         .onAppear {
+            ChanceAnswer.forget()
             if address { startOnAddress() }
             syncModifiers()
             flagsMonitor.map(NSEvent.removeMonitor)
             // a pointer move carries the keys held now, so it unsticks a missed release
-            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .mouseMoved]) { event in
-                syncModifiers(event.modifierFlags)
-                return event
+            flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .mouseMoved, .keyDown]) { event in
+                guard event.type == .keyDown else {
+                    syncModifiers(event.modifierFlags)
+                    return event
+                }
+                // text selected in the field is what ⌘C copies; with none, a selected answer's value
+                guard live(), event.charactersIgnoringModifiers == "c",
+                    event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                    (event.window?.firstResponder as? NSTextView)?.selectedRange().length == 0,
+                    case .answer(let answer) = selected?.kind, !answer.isPending
+                else { return event }
+                CommandBarEngine.copy(chosen(answer))
+                return nil
             }
             refresh()
             DispatchQueue.main.async { isFocused = true }
@@ -117,7 +141,13 @@ struct CommandBar: View {
             guard live() else { return }
             if address && !grown { startOnAddress() }
             syncModifiers()
-            isFocused = true
+            // focus AppKit moved away can leave isFocused reading true, where writing true does nothing
+            if BrowserWindows.shared.window(of: tabManager)?.firstResponder is NSTextView {
+                isFocused = true
+            } else {
+                isFocused = false
+                DispatchQueue.main.async { if live() { isFocused = true } }
+            }
         }
         .onDisappear {
             scope = nil
@@ -135,6 +165,7 @@ struct CommandBar: View {
         }
         // folding re-hosts the field, which drops its focus
         .onChange(of: isFolded) { isFocused = true }
+        .onChange(of: typed) { part = 0 }
         .onChange(of: query) { _, new in
             guard new != written else { return written = nil }
             written = nil
@@ -142,15 +173,45 @@ struct CommandBar: View {
             autofill(new)
             // a suggestion for what you typed a moment ago is still right while
             // you're extending it, and wrong the moment you aren't
-            let prefix = typed.trimmingCharacters(in: .whitespaces).lowercased()
+            let trimmed = typed.trimmingCharacters(in: .whitespaces)
+            let prefix = trimmed.lowercased()
             suggestions.removeAll { !$0.lowercased().hasPrefix(prefix) }
-            selectedIndex = 0
+            let request =
+                scope == nil
+                ? LateAnswer(
+                    trimmed, web: WebAnswers.isEnabled && WebAnswers.mayAsk(trimmed, incognito: tabManager.kind == .incognito),
+                    unasked: SearchSuggest.isEnabled && fill == nil) : nil
+            if request != late?.request { late = request.map { ($0, $0.held(in: tabManager.currentProfile.id)) } }
+            selectedIndex = restingIndex
             pointerMoved = false
             refresh()
         }
         .onChange(of: scope) {
             fill = nil
-            selectedIndex = 0
+            late = nil
+            selectedIndex = restingIndex
+            refresh()
+        }
+        // a live count works itself out again each time its value turns over, until the bar closes
+        .task(id: counting.map { [$0.from.timeIntervalSinceReferenceDate, $0.every] }) {
+            guard let tick = counting else { return }
+            while true {
+                let phase = Date().timeIntervalSince(tick.from).truncatingRemainder(dividingBy: tick.every)
+                try? await Task.sleep(for: .seconds((phase >= 0 ? tick.every - phase : -phase) + 0.01))
+                guard !Task.isCancelled, live() else { return }
+                Self.ticks += 1
+                refresh()
+            }
+        }
+        .task(id: late?.request) {
+            guard let request = late?.request else { return }
+            // an unasked article is skipped when a row already opens a tab or history page
+            if case .wikipedia(_, asked: false) = request, items.contains(where: { $0.url != nil && !$0.isSearch }) {
+                return
+            }
+            let found = await request.answer(profile: tabManager.currentProfile.id)
+            guard !Task.isCancelled, late?.request == request else { return }
+            late = (request, found)
             refresh()
         }
         // searching the page-text index is async and off the main thread; the
@@ -175,10 +236,7 @@ struct CommandBar: View {
         // so a fast typist doesn't fire a request per character
         .task(id: typed) {
             let trimmed = typed.trimmingCharacters(in: .whitespaces)
-            guard scope == nil, SearchSuggest.isEnabled, tabManager.kind != .incognito,
-                !trimmed.isEmpty, !URLInput.isPathLike(trimmed), URLInput.directURL(trimmed) == nil,
-                !(Bangs.isEnabled && (Bangs.partial(trimmed) != nil || Bangs.split(trimmed) != nil))
-            else {
+            guard scope == nil, SearchSuggest.isEnabled, WebAnswers.mayAsk(trimmed, incognito: tabManager.kind == .incognito) else {
                 if !suggestions.isEmpty {
                     suggestions = []
                     refresh()
@@ -192,15 +250,29 @@ struct CommandBar: View {
             suggestions = fetched
             refresh()
         }
-        .onKeyPress(.downArrow) { move(1) }
-        .onKeyPress(.upArrow) { move(-1) }
+        .onKeyPress(keys: [.downArrow, .upArrow], phases: [.down, .repeat]) { press in
+            let delta = press.key == .downArrow ? 1 : -1
+            guard press.modifiers.contains(.command), !items.isEmpty else { return move(delta) }
+            return select(CommandBarEngine.sectionStart(from: selectedIndex, by: delta, in: items))
+        }
         .onKeyPress(.tab, phases: .down) { press in
             press.modifiers.contains(.shift) ? move(-1) : acceptCompletionOrMove(1)
         }
         // the field moves the caret past the completion itself
-        .onKeyPress(keys: [.rightArrow, .end], phases: .down) { _ in
-            acceptFill()
-            return .ignored
+        .onKeyPress(keys: [.rightArrow, .end], phases: .down) { press in
+            guard fill == nil, press.key == .rightArrow, press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]), case .answer(let answer) = selected?.kind,
+                part < answer.parts.count, let field = NSApp.keyWindow?.firstResponder as? NSTextView,
+                field.selectedRange() == NSRange(location: field.string.utf16.count, length: 0)
+            else {
+                acceptFill()
+                return .ignored
+            }
+            return choose(part + 1, of: answer)
+        }
+        // back along the boxes; from the title's the caret moves as ever
+        .onKeyPress(.leftArrow, phases: .down) { press in
+            guard part > 0, press.modifiers.isDisjoint(with: [.shift, .command, .option, .control]), case .answer(let answer) = selected?.kind else { return .ignored }
+            return choose(part - 1, of: answer)
         }
         // taken before the field sees it, so the field never ends editing on the way out
         .onKeyPress(.return, phases: .down) { press in
@@ -224,7 +296,13 @@ struct CommandBar: View {
             return .handled
         }
         .onKeyPress(.delete) {
-            guard query.isEmpty, scope != nil else { return .ignored }
+            guard query.isEmpty else { return .ignored }
+            if case .recent(let text) = selected?.kind {
+                tabManager.currentProfile.inputHistory.forgetSearch(text)
+                refresh()
+                return .handled
+            }
+            guard scope != nil else { return .ignored }
             scope = nil
             return .handled
         }
@@ -249,10 +327,27 @@ struct CommandBar: View {
         let held = selectedIndex == 0 ? nil : selected?.id
         tabBang = scope == nil ? Bangs.tabTarget(typed) : nil
         items = engine.items(
-            input: typed, scope: scope, textHits: textHits, suggestions: suggestions, autofill: fill)
+            input: typed, scope: scope, textHits: textHits, suggestions: suggestions, autofill: fill,
+            answer: late?.answer)
         selectedIndex =
             held.flatMap { id in items.firstIndex { $0.id == id } }
-            ?? min(selectedIndex, max(items.count - 1, 0))
+            ?? min(selectedIndex, items.count - 1)
+    }
+
+    /// what ⌘C, ↵ and Tab take from an answer: the chosen box's value
+    private func chosen(_ answer: Answer) -> String {
+        answer.parts.indices.contains(part - 1) ? answer.parts[part - 1].value : answer.value
+    }
+
+    private func choose(_ index: Int, of answer: Answer) -> KeyPress.Result {
+        part = index
+        let spoken = index == 0 ? answer.title : [answer.parts[index - 1].label, answer.parts[index - 1].value].joined(separator: " ")
+        AccessibilityNotification.Announcement(spoken).post()
+        return .handled
+    }
+
+    private var counting: (from: Date, every: TimeInterval)? {
+        items.lazy.compactMap { if case .answer(let answer) = $0.kind { answer.tick } else { nil } }.first
     }
 
     private var selected: CommandItem? {
@@ -261,8 +356,13 @@ struct CommandBar: View {
 
     private func move(_ delta: Int) -> KeyPress.Result {
         guard !items.isEmpty else { return .handled }
+        return select(selectedIndex < 0 && delta < 0 ? items.count - 1 : (selectedIndex + delta + items.count) % items.count)
+    }
+
+    private func select(_ index: Int) -> KeyPress.Result {
         pointerMoved = false
-        selectedIndex = (selectedIndex + delta + items.count) % items.count
+        selectedIndex = index
+        part = 0
         // focus stays in the field, so VoiceOver says nothing of the row on its own
         if let selected { AccessibilityNotification.Announcement("\(selected.title), \(kindName(selected))").post() }
         return .handled
@@ -313,6 +413,11 @@ struct CommandBar: View {
             selection = TextSelection(insertionPoint: query.endIndex)
             return .handled
         }
+        if case .answer(let answer) = selected?.kind, answer.fills {
+            query = chosen(answer)
+            selection = TextSelection(insertionPoint: query.endIndex)
+            return .handled
+        }
         return move(delta)
     }
 
@@ -338,7 +443,8 @@ struct CommandBar: View {
             fill = nil
             refresh()
         }
-        executeSelected(launch: engine.launch(for: modifiers, address: address))
+        guard let selected else { return }
+        execute(engine.picked(selected, of: items, modifiers: modifiers), launch: engine.launch(for: modifiers, address: address))
     }
 
     private func executeSelected(launch: CommandLaunch) {
@@ -357,6 +463,9 @@ struct CommandBar: View {
         where remainder.isEmpty && bang != nil && !query.hasSuffix(" "):
             query = "!\(trigger) "
             return
+        case .answer(let answer) where part > 0 && item.id == selected?.id && !answer.parts.isEmpty:
+            CommandBarEngine.copy(chosen(answer))
+            close()
         default:
             engine.run(item, input: typed, launch: launch)
             close()
@@ -371,6 +480,8 @@ struct CommandBar: View {
         query = ""
         textHits = []
         suggestions = []
+        late = nil
+        searchEngine = nil
     }
 
     // MARK: - Input
@@ -400,7 +511,7 @@ struct CommandBar: View {
 
             TextField("URL", text: $query, selection: $selection, prompt: Text(prompt).foregroundStyle(.tertiary))
                 .textFieldStyle(.plain)
-                .font(.system(size: grown ? Self.addressFontSize : 22))
+                .font(grown ? .system(size: Self.addressFontSize) : .title)
                 .focused($isFocused)
                 .onSubmit { submit([]) }
 
@@ -427,8 +538,22 @@ struct CommandBar: View {
             Image(systemName: scope.symbol)
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(scopeTint)
-        } else if query.isEmpty || selected == nil {
-            symbol("magnifyingglass", size: 16)
+        } else if query.isEmpty || selected?.isSearch != false {
+            Button {
+                NativeMenu.popUp(
+                    SearchEngine.allCases.map { engine in
+                        (engine.label, { searchEngine = engine == .current ? nil : engine })
+                    })
+            } label: {
+                Image(systemName: "magnifyingglass")
+                    .font(.title3)
+                    .foregroundStyle(searchEngine == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(scopeTint))
+                    .frame(width: Metrics.icon, height: Metrics.icon)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .tooltip("Search with…")
+            .accessibilityLabel("Search with")
         } else if let selected {
             rowIcon(selected, size: 20)
         }
@@ -440,7 +565,7 @@ struct CommandBar: View {
         case .history: "Search history"
         case .actions: "Run a command"
         case .spaces: "Jump to a space"
-        case nil: "Search or enter URL"
+        case nil: searchEngine.map { "Search \($0.label)" } ?? "Search or enter URL"
         }
     }
 
@@ -482,7 +607,8 @@ struct CommandBar: View {
 
     private var resultsList: some View {
         let limit = scope == nil ? CommandBarEngine.rowLimit : Metrics.scopedRows
-        let visible = CGFloat(min(items.count, limit))
+        let rows = items.reduce(0) { $0 + $1.rows }
+        let visible = CGFloat(min(rows, limit))
         return ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 0) {
@@ -507,7 +633,7 @@ struct CommandBar: View {
                     lastPointer = now
                 }
             }
-            .scrollDisabled(items.count <= limit)
+            .scrollDisabled(rows <= limit)
             .scrollIndicators(.never)
             .frame(height: visible * Metrics.rowHeight + Metrics.inset * 2)
             .onChange(of: selectedIndex) {
@@ -523,25 +649,37 @@ struct CommandBar: View {
     }
 
     private func row(_ item: CommandItem, isSelected: Bool) -> some View {
-        HStack(spacing: 12) {
+        HStack(alignment: item.rows > 1 ? .top : .center, spacing: 12) {
             rowIcon(item, size: 18)
                 .frame(width: 20, height: 20)
 
-            HStack(spacing: 8) {
-                titleText(item)
-                    .font(.system(size: 14))
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if !item.hint.isEmpty {
-                    Text(item.hint)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
+            if case .answer(let answer) = item.kind {
+                answerText(answer, chosen: isSelected ? part : nil)
+            } else {
+                HStack(spacing: 8) {
+                    titleText(item)
+                        .font(.system(size: 14))
                         .lineLimit(1)
-                        .truncationMode(.middle)
+                        .layoutPriority(1)
+                    if !item.hint.isEmpty {
+                        Text(item.hint)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
             }
 
             Spacer(minLength: 12)
+
+            if case .answer(let answer) = item.kind, let thumbnail = answer.thumbnail {
+                Image(decorative: thumbnail, scale: 2)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 58, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
+            }
 
             if case .tab(let tab) = item.kind, let space = elsewhere(tab) {
                 HStack(spacing: 4) {
@@ -554,18 +692,27 @@ struct CommandBar: View {
                 .lineLimit(1)
             }
 
+            if !isSelected, case .action(let action) = item.kind,
+                let combo = ShortcutCommand(rawValue: action.id).flatMap(Shortcuts.shared.combo)
+            {
+                KeyCaps(combo: combo)
+            }
+
             if isSelected {
                 HStack(spacing: 6) {
-                    Text(verb(item))
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                    keycap(keys(for: item))
+                    ForEach(hints(for: item), id: \.cap) { hint in
+                        Text(hint.verb)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                        keycap(hint.cap)
+                    }
                 }
                 .fixedSize()
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: Metrics.rowHeight)
+        .padding(.vertical, item.rows > 1 ? 11 : 0)
+        .frame(height: Metrics.rowHeight * CGFloat(item.rows), alignment: item.rows > 1 ? .top : .center)
         .background(
             RoundedRectangle(cornerRadius: Metrics.radius - Metrics.inset, style: .continuous)
                 .fill(isSelected ? selectionFill : .clear)
@@ -575,8 +722,98 @@ struct CommandBar: View {
         // would do — not an icon, a title and a hint read out separately
         .accessibilityElement(children: .combine)
         .accessibilityLabel(item.title)
-        .accessibilityValue([kindName(item), item.hint, verb(item)].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(
+            [kindName(item), item.hint, answerBody(item), spokenKeys(item)].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    /// the result large, what it's of beside it, and a card's text beneath
+    private func answerText(_ answer: Answer, chosen: Int?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(answer.title)
+                    .font(.title3.weight(.semibold))
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                    .padding(.horizontal, answer.parts.isEmpty ? 0 : 8)
+                    .frame(minHeight: answer.parts.isEmpty ? 0 : 28)
+                    .background(box(isShown: !answer.parts.isEmpty, isChosen: chosen == 0))
+                    .onHover { if $0, pointerMoved { part = 0 } }
+                ForEach(Array(answer.parts.enumerated()), id: \.offset) { index, piece in
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        if !piece.label.isEmpty {
+                            Text(piece.label)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(piece.value)
+                            .monospacedDigit()
+                    }
+                    .font(.body)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 28)
+                    .background(box(isShown: true, isChosen: chosen == index + 1))
+                    .onHover { if $0, pointerMoved { part = index + 1 } }
+                }
+                if !answer.caption.isEmpty, answer.parts.isEmpty {
+                    Text(answer.caption)
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            if let leg = answer.leg {
+                HStack(spacing: 8) {
+                    place(leg.from)
+                    ProgressView(value: leg.done)
+                        .controlSize(.small)
+                        .frame(minWidth: 40)
+                    place(leg.to)
+                }
+                .accessibilityHidden(true)
+            }
+            if let body = answer.body {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let isLive = answer.isLive, !answer.isPending {
+                        Image(systemName: "circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(isLive ? AnyShapeStyle(.green) : AnyShapeStyle(.tertiary))
+                            .accessibilityHidden(true)
+                    }
+                    Text(answer.isPending ? "Looking up…" : body)
+                        .font(.callout)
+                        .foregroundStyle(answer.isPending ? .tertiary : .secondary)
+                        .lineLimit(answer.leg == nil ? 2 : 1)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// one of an answer's results, set apart; the chosen one is what ↵ copies
+    private func box(isShown: Bool, isChosen: Bool) -> some View {
+        RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
+            .fill(.primary.opacity(isShown ? (isChosen ? 0.2 : 0.08) : 0))
+    }
+
+    /// an airport as its code and city; the city gives way first
+    private func place(_ airport: (code: String, name: String)) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            Text(airport.code)
+                .font(.callout.weight(.semibold))
+                .layoutPriority(1)
+            Text(airport.name)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .lineLimit(1)
+    }
+
+    private func answerBody(_ item: CommandItem) -> String {
+        guard case .answer(let answer) = item.kind, !answer.isPending else { return "" }
+        let leg = answer.leg.map { "\($0.from.name) to \($0.to.name), " } ?? ""
+        return leg + (answer.body ?? "")
     }
 
     /// the space's own colour marks the row ↵ will take; a glass space has none
@@ -617,6 +854,16 @@ struct CommandBar: View {
         case .action(let action): symbol(action.symbol, size: size - 4)
         case .bang: symbol("exclamationmark.circle", size: size - 4)
         case .suggestion, .search: symbol("magnifyingglass", size: size - 4)
+        case .recent: symbol("clock.arrow.circlepath", size: size - 4)
+        case .answer(let answer):
+            switch answer.art {
+            case .symbol(let name): symbol(name, size: size - 4)
+            case .swatch(let red, let green, let blue):
+                RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous)
+                    .fill(Color(.sRGB, red: red, green: green, blue: blue))
+                    .strokeBorder(.primary.opacity(0.18))
+                    .frame(width: size, height: size)
+            }
         case .scope(let mode): symbol(mode.symbol, size: size - 4)
         case .closed, .history, .pageText, .openURL:
             favicon(for: item.url?.host(), size: size)
@@ -635,7 +882,7 @@ struct CommandBar: View {
                 .frame(width: size - 4, height: size - 4)
                 .frame(width: size + 2, height: size + 2)
                 .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                         .fill(
                             isLight
                                 ? .black.opacity(colorScheme == .light ? 0.92 : 0)
@@ -666,7 +913,7 @@ struct CommandBar: View {
             .padding(.horizontal, 5)
             .frame(minWidth: 20, minHeight: 20)
             .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(0.08))
             )
     }
@@ -688,8 +935,30 @@ struct CommandBar: View {
         switch item.kind {
         case .tab: return launch == .beside ? .beside : .normal
         case .space, .action, .scope: return .normal
+        case .answer(let answer):
+            if case .open(let url) = answer.action, url.scheme == "https" { return launch }
+            return .normal
         default: return launch
         }
+    }
+
+    /// what the selected row's keys do, ↵ last
+    private func hints(for item: CommandItem) -> [(verb: String, cap: String)] {
+        var hints = [(verb(item), keys(for: item))]
+        guard case .answer(let answer) = item.kind, !answer.isPending else { return hints }
+        if answer.fills {
+            hints.insert(("Fill", "⇥"), at: 0)
+        } else if case .open = answer.action {
+            hints.insert(("Copy", "⌘C"), at: 0)
+        }
+        return hints
+    }
+
+    /// an answer's keys as VoiceOver says them: `Fill, Tab, Copy, Return`
+    private func spokenKeys(_ item: CommandItem) -> String {
+        guard case .answer = item.kind else { return verb(item) }
+        let names: [Character: String] = ["↵": "Return", "⇥": "Tab", "⌘": "Command ", "⇧": "Shift ", "⌥": "Option ", "C": "C"]
+        return hints(for: item).map { hint in "\(hint.verb), " + hint.cap.map { names[$0] ?? "" }.joined() }.joined(separator: ", ")
     }
 
     private func keys(for item: CommandItem) -> String {
@@ -714,6 +983,8 @@ struct CommandBar: View {
         case .openURL: "Address"
         case .search: "Web search"
         case .scope: "Scope"
+        case .answer(let answer): answer.kind
+        case .recent: "Recent search"
         }
     }
 
@@ -727,11 +998,12 @@ struct CommandBar: View {
         switch item.kind {
         case .tab: return "Switch to Tab"
         case .space: return "Switch to Space"
-        case .action(let action): return action.id == "calculate" ? "Copy" : "Run"
+        case .action: return "Run"
+        case .answer(let answer): return answer.verb
         case .closed: return heldLaunch(for: item) == .normal ? "Reopen" : "Open"
         case .scope: return "Narrow"
         case .bang, .suggestion: return "Search"
-        case .search: return "Search \(SearchEngine.current.label)"
+        case .search, .recent: return "Search \((searchEngine ?? .current).label)"
         case .history, .pageText, .openURL: return "Open"
         }
     }

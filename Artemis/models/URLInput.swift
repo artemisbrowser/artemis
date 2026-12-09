@@ -31,7 +31,7 @@ enum URLInput {
     /// dropped whole
     static func withoutTrackingParameters(_ url: URL) -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-            let items = components.queryItems, !items.isEmpty
+            let items = components.percentEncodedQueryItems, !items.isEmpty
         else { return url }
         let host = components.host?.lowercased() ?? ""
         let sited = siteTrackingParameters.first { host == $0.key || host.hasSuffix("." + $0.key) }?.value ?? []
@@ -40,7 +40,7 @@ enum URLInput {
             return !trackingParameters.contains(name) && !sited.contains(name)
         }
         guard kept.count != items.count else { return url }
-        components.queryItems = kept.isEmpty ? nil : kept
+        components.percentEncodedQueryItems = kept.isEmpty ? nil : kept
         return components.url ?? url
     }
 
@@ -113,7 +113,10 @@ enum URLInput {
     }
 
     /// http for loopback and private-network hosts, https otherwise
-    private static func defaultScheme(for host: String) -> String {
+    private static func defaultScheme(for host: String) -> String { isLocal(host) ? "http" : "https" }
+
+    /// a loopback, private-network or link-local host, or a name only a local network resolves
+    static func isLocal(_ host: String) -> Bool {
         let labels = host.split(separator: ".")
         let octets = labels.compactMap { UInt8($0) }
         let isPrivateIPv4 =
@@ -124,7 +127,7 @@ enum URLInput {
                 || (octets[0] == 169 && octets[1] == 254))
         let isLocalName =
             host == "localhost" || [".localhost", ".local", ".lan", ".home.arpa"].contains { host.hasSuffix($0) }
-        return isPrivateIPv4 || isLocalName || host == "::1" || host.hasPrefix("fe80:") ? "http" : "https"
+        return isPrivateIPv4 || isLocalName || host == "::1" || host.hasPrefix("fe80:")
     }
 
     /// a search on the current window's profile engine

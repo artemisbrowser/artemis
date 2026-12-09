@@ -22,7 +22,7 @@ nonisolated struct SavedLogin: Codable, Identifiable, Hashable {
     var hasOneTimeCode: Bool?
     /// nil is the default profile, which every login before profiles belongs to
     var profileID: UUID? = nil
-    /// optional human-readable label (for example from an Apple Passwords export)
+    /// a label an export gave the login
     var title: String? = nil
 
     var host: String { URL(string: origin)?.host() ?? origin }
@@ -478,24 +478,74 @@ final class PasswordStore {
         Self.queue.sync { Keychain.secret(Keychain.passkeys, passkey.id) }
     }
 
-    /// The new key is written and read back before the credential it replaces (same relying
-    /// party and user handle) is removed; false when the Keychain didn't keep it.
+    /// The new key is written and read back before the credential it replaces (same ID, or same relying
+    /// party and user handle) is removed; false when the Keychain didn't keep it or another profile owns the ID.
     func add(_ passkey: SavedPasskey, key: Data) -> Bool {
-        guard !isUnreadable else { return false }
-        let kept = Self.queue.sync {
-            Keychain.put(Keychain.passkeys, passkey.id, key) == errSecSuccess
-                && Keychain.secret(Keychain.passkeys, passkey.id) == key
-        }
+        guard !isUnreadable, !passkeys.contains(where: { $0.id == passkey.id && $0.profile != passkey.profile })
+        else { return false }
+        let kept = Self.queue.sync { Self.putKey(key, for: passkey) }
         guard kept else { return false }
-        let replaced = passkeys.filter {
-            $0.profile == passkey.profile
-                && ($0.id == passkey.id || ($0.rpID == passkey.rpID && $0.userHandle == passkey.userHandle))
-        }
+        persist(Keychain.passkeys, deleting: settle(passkey))
+        return true
+    }
+
+    private nonisolated static func putKey(_ key: Data, for passkey: SavedPasskey) -> Bool {
+        Keychain.put(Keychain.passkeys, passkey.id, key) == errSecSuccess && Keychain.secret(Keychain.passkeys, passkey.id) == key
+    }
+
+    /// indexes a passkey whose key is already kept in place of the credentials it replaces, whose
+    /// keys are returned for `persist` to delete
+    private func settle(_ passkey: SavedPasskey) -> [String] {
+        let replaced = clashes(with: passkey)
         passkeys.removeAll { old in replaced.contains { $0.id == old.id } }
         passkeys.append(passkey)
         passkeys.sort { ($0.rpID, $0.userName) < ($1.rpID, $1.userName) }
-        persist(Keychain.passkeys, deleting: replaced.map(\.id).filter { $0 != passkey.id })
-        return true
+        return replaced.map(\.id).filter { $0 != passkey.id }
+    }
+
+    private func clashes(with passkey: SavedPasskey) -> [SavedPasskey] {
+        passkeys.filter {
+            $0.profile == passkey.profile
+                && ($0.id == passkey.id || ($0.rpID == passkey.rpID && $0.userHandle == passkey.userHandle))
+        }
+    }
+
+    nonisolated struct ImportedPasskey: Sendable, CustomStringConvertible {
+        let passkey: SavedPasskey
+        let key: Data
+        var description: String { "\(passkey.rpID) \(passkey.userName)" }
+    }
+
+    /// Adds each new credential with its key written off the main thread. One whose ID, or site and user, this
+    /// profile holds under another key is kept as it is unless `replacing`; an ID another profile owns is skipped.
+    func importPasskeys(
+        _ items: [ImportedPasskey], replacing: Bool = false
+    ) async -> (added: Int, kept: [ImportedPasskey], skipped: Int)? {
+        guard !isUnreadable else { return nil }
+        var added = 0, kept: [ImportedPasskey] = [], skipped = 0, gone: [String] = []
+        for item in items {
+            let passkey = item.passkey
+            guard !passkeys.contains(where: { $0.id == passkey.id && $0.profile != passkey.profile }) else {
+                skipped += 1
+                continue
+            }
+            let held = clashes(with: passkey).map(\.id)
+            let outcome: Bool? = await withCheckedContinuation { done in
+                Self.queue.async {
+                    if held.contains(where: { Keychain.secret(Keychain.passkeys, $0) == item.key }) { return done.resume(returning: nil) }
+                    done.resume(returning: held.isEmpty || replacing ? Self.putKey(item.key, for: passkey) : false)
+                }
+            }
+            switch outcome {
+            case true?:
+                gone += settle(passkey)
+                added += 1
+            case false? where !held.isEmpty && !replacing: kept.append(item)
+            default: skipped += 1
+            }
+        }
+        if added > 0 { persist(Keychain.passkeys, deleting: gone) }
+        return (added, kept, skipped)
     }
 
     func delete(_ passkey: SavedPasskey) {
@@ -556,129 +606,98 @@ final class PasswordStore {
         return url.scheme == "https" || (url.scheme == "http" && ["localhost", "127.0.0.1"].contains(host))
     }
 
-    // MARK: - CSV & Import
+    // MARK: - Import
 
     nonisolated struct ImportSummary: Sendable {
         var added = 0
         var updated = 0
         var skipped = 0
-        var totpImported = 0
-        var notesImported = 0
+        /// rows for an app, not a website
+        var appOnly = 0
+        /// entries left unwritten because they differ from a login at least as new as the file's copy
+        var kept: [ImportEntry] = []
     }
 
-    /// one login entry ready to write into the Keychain
-    nonisolated struct ImportEntry: Sendable {
+    /// one login an import offers; it describes itself without its secrets
+    nonisolated struct ImportEntry: Sendable, CustomStringConvertible {
         let origin: String
         let username: String
         let password: String
         let code: Data?
         let title: String?
         let notes: String?
+        /// when the source last changed it, nil when the source doesn't say
+        let modified: Date?
 
-        init(
-            origin: String, username: String, password: String, code: Data? = nil, title: String? = nil,
-            notes: String? = nil
-        ) {
-            self.origin = origin
-            self.username = username
-            self.password = password
-            self.code = code
-            self.title = title?.isEmpty == true ? nil : title
-            self.notes = notes?.isEmpty == true ? nil : notes
+        init(origin: String, username: String, password: String, code: Data?, title: String?, notes: String?, modified: Date?) {
+            (self.origin, self.username, self.password, self.code, self.modified) = (origin, username, password, code, modified)
+            self.title = title?.isEmpty == false ? title : nil
+            self.notes = notes?.isEmpty == false ? notes : nil
         }
+
+        var description: String { "\(origin) \(username)" }
     }
 
-    /// Chromium-family, Firefox, Safari, Apple Passwords, Bitwarden and 1Password exports, told apart by header
-    /// names; nil when the header has no url or password column, or the store is unreadable. Each
-    /// row is its own job on `queue`, so a read made meanwhile waits for one row, not the file.
+    /// Chromium-family, Firefox, Safari, Bitwarden and 1Password exports, told apart by header
+    /// names, parsed off the main actor; nil when the header has no url or password column, or the
+    /// store is unreadable
     func importCSV(_ text: String, into profile: UUID) async -> ImportSummary? {
-        guard !isUnreadable, let rows = Self.importRows(Self.parseCSV(text)) else { return nil }
-        return await importEntries(rows, into: profile)
+        guard !isUnreadable, let parsed = await Self.parseEntries(text) else { return nil }
+        return await importEntries(parsed.entries, into: profile, counted: parsed.counted)
     }
 
-    /// writes each entry in order, deduplicating against existing logins in `profile`; nil entries count as skipped
-    func importEntries(_ rows: [ImportEntry?], into profile: UUID) async -> ImportSummary? {
+    @concurrent private nonisolated static func parseEntries(_ text: String) async -> (entries: [ImportEntry], counted: ImportSummary)? {
+        entries(text)
+    }
+
+    /// Writes each entry as its own job on `queue`, so a read made meanwhile waits for one entry, not
+    /// the file. A differing password, code, note or title replaces ours only when `replacing` or
+    /// when the entry's `modified` is newer than our login; otherwise the entry lands in `kept`.
+    func importEntries(
+        _ entries: [ImportEntry], into profile: UUID, counted: ImportSummary = ImportSummary(), replacing: Bool = false,
+        progress: ((Double) -> Void)? = nil
+    ) async -> ImportSummary? {
         guard !isUnreadable else { return nil }
-        var summary = ImportSummary()
-        for row in rows {
-            guard let row else {
-                summary.skipped += 1
+        var summary = counted
+        var known = Dictionary(logins(in: profile).map { ($0.origin + "\n" + $0.username, $0) }) { first, _ in first }
+        for (n, entry) in entries.enumerated() {
+            if n % 64 == 0 { progress?(Double(n) / Double(entries.count)) }
+            let key = entry.origin + "\n" + entry.username
+            let existing = known[key]
+            let (written, kept) = await withCheckedContinuation { continuation in
+                Self.queue.async {
+                    continuation.resume(returning: Self.write(entry, over: existing, in: profile, replacing: replacing))
+                }
+            }
+            if kept { summary.kept.append(entry) }
+            guard let written else {
+                if !kept { summary.skipped += 1 }
                 continue
             }
-            let existing = logins(in: profile).first { $0.origin == row.origin && $0.username == row.username }
-            let written = await withCheckedContinuation { continuation in
-                Self.queue.async { continuation.resume(returning: Self.write(row, over: existing, in: profile)) }
-            }
-            if let written, existing == nil {
-                logins.append(written)
-                summary.added += 1
-                if written.hasOneTimeCode == true { summary.totpImported += 1 }
-                if written.notes != nil { summary.notesImported += 1 }
-            } else if let written, let i = logins.firstIndex(where: { $0.id == written.id }) {
+            if let existing, let i = logins.firstIndex(where: { $0.id == existing.id }) {
                 // only what the import changed, over whatever was edited while it ran
                 logins[i].updated = written.updated
-                if written.hasOneTimeCode == true {
-                    logins[i].hasOneTimeCode = true
-                    summary.totpImported += 1
-                }
-                if let notes = row.notes, logins[i].notes != notes {
-                    logins[i].notes = notes
-                    summary.notesImported += 1
-                }
-                if let title = row.title, logins[i].title != title {
-                    logins[i].title = title
-                }
+                if written.hasOneTimeCode == true { logins[i].hasOneTimeCode = true }
+                if written.notes != existing.notes { logins[i].notes = written.notes }
+                if written.title != existing.title { logins[i].title = written.title }
+                known[key] = logins[i]
                 summary.updated += 1
-            } else {
-                summary.skipped += 1
+            } else if existing == nil {
+                logins.append(written)
+                known[key] = written
+                summary.added += 1
             }
         }
+        progress?(1)
         logins.sort(by: Self.loginOrder)
         persist(Keychain.passwords)
         return summary
     }
 
-    /// splits a comma- or newline-separated URL cell into unique http(s) origins
-    nonisolated static func origins(from text: String) -> [String] {
-        var seen: Set<String> = []
-        var out: [String] = []
-        for rawLine in text.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-            let parts = Self.splitURLList(line)
-            for part in parts {
-                var address = part.trimmingCharacters(in: .whitespaces)
-                guard !address.isEmpty else { continue }
-                if !address.contains("://") { address = "https://" + address }
-                guard let origin = SitePermissionStore.originString(URL(string: address)),
-                    origin.hasPrefix("http"), seen.insert(origin).inserted
-                else { continue }
-                out.append(origin)
-            }
-        }
-        return out
-    }
-
-    /// splits comma-separated URLs while keeping commas inside query or fragment strings intact
-    nonisolated private static func splitURLList(_ line: String) -> [String] {
-        guard line.contains(",") else { return [line] }
-        let pieces = line.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        var out: [String] = []
-        for piece in pieces {
-            let trimmed = piece.trimmingCharacters(in: .whitespaces)
-            let looksLikeURL = trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")
-            if let last = out.last, (last.contains("?") || last.contains("#")), !looksLikeURL {
-                out[out.count - 1] = last + "," + piece
-            } else {
-                out.append(piece)
-            }
-        }
-        return out
-    }
-
-    /// the data rows of an export, nil for each one without a password or a web address; nil when the
-    /// header names no url or password column
-    nonisolated private static func importRows(_ table: [[String]]) -> [ImportEntry?]? {
+    /// an export's logins, one per web origin in a row, with the rows it skips and those for apps
+    /// counted; nil when the header names no url or password column
+    nonisolated static func entries(_ text: String) -> (entries: [ImportEntry], counted: ImportSummary)? {
+        let table = parseCSV(text)
         guard let first = table.first else { return nil }
         let header = first.map {
             $0.replacingOccurrences(of: "\u{FEFF}", with: "").trimmingCharacters(in: .whitespaces).lowercased()
@@ -693,84 +712,147 @@ final class PasswordStore {
         let userColumn = column([
             "username", "login_username", "user name", "login name", "login", "email", "e-mail",
         ])
-        let codeColumn = column(["otpauth", "otpauth url", "login_totp", "totp", "otp", "one-time password", "2fa"])
+        let codeColumn = column(["otpauth", "login_totp", "totp", "otp", "one-time password", "otpauth url", "2fa"])
         let titleColumn = column(["title", "name", "account", "service"])
         let notesColumn = column(["notes", "note", "extra", "comment", "comments"])
-
-        var entries: [ImportEntry?] = []
+        let changedColumn = column(["timepasswordchanged"])
+        var entries: [ImportEntry] = []
+        var counted = ImportSummary()
         for row in table.dropFirst() where row.contains(where: { !$0.isEmpty }) {
             func cell(_ index: Int?) -> String {
                 guard let index, index < row.count else { return "" }
                 return row[index].trimmingCharacters(in: .whitespacesAndNewlines)
             }
-            func rawCell(_ index: Int?) -> String {
-                guard let index, index < row.count else { return "" }
-                return row[index]
-            }
-            let password = rawCell(passwordColumn)
-            let origins = Self.origins(from: cell(urlColumn))
-            guard !password.isEmpty, !origins.isEmpty else {
-                entries.append(nil)
+            let password = row.indices.contains(passwordColumn) ? row[passwordColumn] : ""
+            guard !password.isEmpty, entries.count < importLimit, row.allSatisfy({ $0.utf8.count <= 65_536 }) else {
+                counted.skipped += 1
                 continue
             }
-            let username = cell(userColumn)
+            let found = addresses(cell(urlColumn))
+            var seen = Set<String>()
+            let origins = found.compactMap(importOrigin).filter { seen.insert($0).inserted }.prefix(16)
+            guard !origins.isEmpty else {
+                if found.contains(where: { $0.contains("://") && !$0.lowercased().hasPrefix("http") }) {
+                    counted.appOnly += 1
+                } else {
+                    counted.skipped += 1
+                }
+                continue
+            }
+            // Firefox: milliseconds since 1970
+            let modified = Double(cell(changedColumn)).map { $0 / 1000 }.flatMap {
+                (0...4_102_444_800).contains($0) ? Date(timeIntervalSince1970: $0) : nil
+            }
             let code = OneTimeCode(cell(codeColumn)).map { Data($0.setup.utf8) }
             let title = cell(titleColumn)
-            let normalizedNotes = rawCell(notesColumn)
-                .replacingOccurrences(of: "\r\n", with: "\n")
-                .replacingOccurrences(of: "\r", with: "\n")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
             for origin in origins {
                 entries.append(
                     ImportEntry(
-                        origin: origin, username: username, password: password, code: code,
-                        title: title.isEmpty ? nil : title,
-                        notes: normalizedNotes.isEmpty ? nil : normalizedNotes))
+                        origin: origin, username: cell(userColumn), password: password, code: code,
+                        title: URL(string: origin)?.host() == title ? nil : title,
+                        notes: cell(notesColumn).replacingOccurrences(of: "\r\n", with: "\n"),
+                        modified: modified))
             }
         }
-        return entries
+        return (entries, counted)
     }
 
-    /// one row's Keychain writes, on `queue`: the login to index, flagged for a code only when this row
-    /// wrote one; nil when the row changes nothing or the Keychain refused it
-    nonisolated private static func write(_ row: ImportEntry, over existing: SavedLogin?, in profile: UUID) -> SavedLogin? {
+    /// the most logins one import takes
+    nonisolated static let importLimit = 100_000
+
+    /// The addresses in one url cell, split at line breaks and commas. A piece without a scheme is part
+    /// of the address before it when that one has a path, query or fragment, or when it has no dot.
+    nonisolated private static func addresses(_ cell: String) -> [String] {
+        var list: [String] = []
+        for line in cell.split(whereSeparator: \.isNewline) {
+            for piece in line.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) }) where !piece.isEmpty {
+                guard let last = list.last, !piece.contains("://") else {
+                    list.append(piece)
+                    continue
+                }
+                let rest = last.range(of: "://").map { last[$0.upperBound...] } ?? last[...]
+                if piece.contains("."), !rest.contains(where: { "/?#".contains($0) }) { list.append(piece) }
+            }
+        }
+        return list
+    }
+
+    /// An address's origin: lowercase scheme and host, the host in punycode without a trailing dot,
+    /// no default port. Nil for anything but http(s) with a host.
+    nonisolated static func importOrigin(_ address: String) -> String? {
+        let address = address.contains("://") ? address : "https://" + address
+        guard let url = URL(string: address), let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+            var host = url.host(percentEncoded: false)?.lowercased()
+        else { return nil }
+        while host.hasSuffix(".") { host.removeLast() }
+        guard !host.isEmpty, host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-._:".contains($0)) })
+        else { return nil }
+        if host.contains(":") { host = "[\(host)]" }
+        guard let port = url.port else { return "\(scheme)://\(host)" }
+        guard (1...65_535).contains(port) else { return nil }
+        return port == (scheme == "https" ? 443 : 80) ? "\(scheme)://\(host)" : "\(scheme)://\(host):\(port)"
+    }
+
+    /// One entry's Keychain writes, on `queue`, and the login to index: nil when it changes nothing or
+    /// the Keychain refused it. Missing values are always filled; `kept` when a differing one wasn't.
+    nonisolated private static func write(
+        _ row: ImportEntry, over existing: SavedLogin?, in profile: UUID, replacing: Bool
+    ) -> (login: SavedLogin?, kept: Bool) {
         let now = Date()
         let password = Data(row.password.utf8)
         guard var login = existing else {
             var login = SavedLogin(
-                id: UUID(), origin: row.origin, username: row.username, created: now, updated: now,
-                notes: row.notes, profileID: stored(profile), title: row.title)
-            guard Keychain.put(Keychain.passwords, login.id.uuidString, password) == errSecSuccess else { return nil }
+                id: UUID(), origin: row.origin, username: row.username, created: now, updated: now, notes: row.notes,
+                profileID: stored(profile), title: row.title)
+            guard Keychain.put(Keychain.passwords, login.id.uuidString, password) == errSecSuccess else { return (nil, false) }
             if let code = row.code, Keychain.put(Keychain.passwords, Keychain.code(login.id), code) == errSecSuccess {
                 login.hasOneTimeCode = true
             }
-            return login
+            return (login, false)
         }
-        let samePassword = Keychain.secret(Keychain.passwords, login.id.uuidString) == password
-        let sameCode = row.code == nil || Keychain.secret(Keychain.passwords, Keychain.code(login.id)) == row.code
-        let sameNotes = row.notes == nil || login.notes == row.notes
-        let sameTitle = row.title == nil || login.title == row.title
-        guard !samePassword || !sameCode || !sameNotes || !sameTitle else { return nil }
-        login.updated = now
-        login.hasOneTimeCode = nil
-        if !samePassword { Keychain.put(Keychain.passwords, login.id.uuidString, password) }
-        if let code = row.code, !sameCode, Keychain.put(Keychain.passwords, Keychain.code(login.id), code) == errSecSuccess {
-            login.hasOneTimeCode = true
+        let mayReplace = replacing || row.modified.map { $0 > login.updated } == true
+        var changed = false
+        var kept = false
+        func offer(_ ours: Bool, _ theirs: Bool, write: () -> Bool) {
+            guard theirs else { return }
+            if ours && !mayReplace { kept = true } else if write() { changed = true }
         }
-        if let notes = row.notes, !sameNotes { login.notes = notes }
-        if let title = row.title, !sameTitle { login.title = title }
-        return login
+        let storedPassword = Keychain.secret(Keychain.passwords, login.id.uuidString)
+        offer(storedPassword != nil, storedPassword != password) {
+            Keychain.put(Keychain.passwords, login.id.uuidString, password) == errSecSuccess
+        }
+        if let code = row.code {
+            let storedCode = Keychain.secret(Keychain.passwords, Keychain.code(login.id))
+            offer(storedCode != nil, storedCode != code) {
+                guard Keychain.put(Keychain.passwords, Keychain.code(login.id), code) == errSecSuccess else { return false }
+                login.hasOneTimeCode = true
+                return true
+            }
+        }
+        if let notes = row.notes {
+            offer(login.notes != nil, login.notes != notes) {
+                login.notes = notes
+                return true
+            }
+        }
+        if let title = row.title {
+            offer(login.title != nil, login.title != title) {
+                login.title = title
+                return true
+            }
+        }
+        if changed { login.updated = now }
+        return (changed ? login : nil, kept)
     }
 
-    /// RFC 4180: quoted fields may hold commas, doubled quotes and line breaks; leading UTF-8 BOM is stripped
+    /// RFC 4180: quoted fields may hold commas, doubled quotes and line breaks
     nonisolated static func parseCSV(_ text: String) -> [[String]] {
-        let source = text.unicodeScalars.first == "\u{FEFF}" ? String(text.unicodeScalars.dropFirst()) : text
         var rows: [[String]] = []
         var row: [String] = []
         var field = ""
         var quoted = false
         var pendingQuote = false
-        for c in source {
+        for c in text.hasPrefix("\u{FEFF}") ? text.dropFirst() : text[...] {
             if quoted {
                 if pendingQuote {
                     pendingQuote = false

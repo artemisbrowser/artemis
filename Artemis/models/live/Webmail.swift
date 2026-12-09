@@ -77,7 +77,7 @@ nonisolated enum Webmail: String, Codable, Sendable, CaseIterable {
                 subtitle: from?["name"] as? String ?? from?["email"] as? String ?? "", link: link(message),
                 date: date.map { Date(timeIntervalSince1970: $0 > 1e12 ? $0 / 1000 : $0) })
         }
-        return .rows(rows, total: inboxes.isEmpty ? nil : inboxes.reduce(0) { $0 + (($1["unread"] as? NSNumber)?.intValue ?? 0) })
+        return .rows(rows, total: inboxes.isEmpty ? nil : inboxes.reduce(0) { $0 + min(max(($1["unread"] as? NSNumber)?.intValue ?? 0, 0), 1_000_000) })
     }
 
     // MARK: Proton

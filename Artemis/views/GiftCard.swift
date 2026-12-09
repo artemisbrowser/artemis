@@ -9,7 +9,6 @@ import SwiftUI
 struct GiftCard: View {
     let manager: TabManager
     @State private var copied = false
-    @State private var linkHovering = false
     @State private var arrived = false
     /// spans the More button out to the card's edge; the share menu hangs from it
     @State private var moreSide = NSView()
@@ -66,23 +65,19 @@ struct GiftCard: View {
         } label: {
             HStack(spacing: 7) {
                 Image(systemName: copied ? "checkmark" : "link")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.callout.weight(.semibold))
                     .contentTransition(.symbolEffect(.replace.offUp))
                 Text(copied ? "Copied" : (Gift.link.host() ?? "") + Gift.link.path())
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.body.weight(.medium))
                     .contentTransition(.numericText())
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 36)
-            .background(Capsule().fill(.primary.opacity(linkHovering ? 0.34 : 0.14)))
-            .contentShape(Capsule())
-            .scaleEffect(linkHovering ? 1.01 : 1)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .controlSize(.extraLarge)
         .accessibilityLabel("Copy Link")
-        .onHover { linkHovering = $0 }
         .animation(Motion.panel, value: copied)
-        .animation(Motion.hover, value: linkHovering)
     }
 }
 
@@ -139,12 +134,12 @@ private struct GiftSend: View {
         Button(action: action) {
             VStack(spacing: 6) {
                 Image(systemName: symbol)
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.title2.weight(.medium))
                     .frame(width: Self.face, height: Self.face)
                     .background(Circle().fill(.primary.opacity(hovering ? 0.3 : 0.1)))
                     .scaleEffect(hovering ? 1.04 : 1)
                 Text(label)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity)
@@ -160,7 +155,7 @@ private struct GiftSend: View {
 /// it leans toward the pointer with its layers in parallax, catches the light there, and drags out as the link
 struct GiftTicket: View {
     static let size = CGSize(width: 320, height: 156)
-    static let radius: CGFloat = 16
+    static let radius = Radius.window
     private static let stub: CGFloat = 104
     private static let notch: CGFloat = 7
 
@@ -261,7 +256,7 @@ struct GiftTicket: View {
             Text("Artemis")
                 .font(.system(size: 30, weight: .bold, design: .serif))
             Text("An invite just for you.")
-                .font(.system(size: 10.5, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .fixedSize()
                 .opacity(0.85)
         }
@@ -278,7 +273,7 @@ struct GiftTicket: View {
                 // two points a module, so each lands on whole pixels
                 .frame(width: CGFloat(code.width) * 2, height: CGFloat(code.height) * 2)
                 .padding(8)
-                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.white))
+                .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(.white))
         }
     }
 }

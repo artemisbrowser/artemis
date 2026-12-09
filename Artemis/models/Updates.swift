@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+import Security
 import Sparkle
 import SwiftUI
 
@@ -14,6 +15,8 @@ enum UpdateFlow: Equatable {
     case ready(String)
     case installing
     case failed(String)
+    /// Gatekeeper runs this copy from a read-only place no update can replace
+    case misplaced
 
     /// the press this state waits for, and the sidebar pill's words for it
     var offer: (symbol: String, title: String, pill: String)? {
@@ -36,6 +39,7 @@ enum UpdateFlow: Equatable {
         case .ready(let version): "Artemis \(version) ready"
         case .installing: "Installing"
         case .failed: "Update failed"
+        case .misplaced: "Move to Applications to update"
         }
     }
 
@@ -57,7 +61,7 @@ enum UpdateFlow: Equatable {
     var phase: UpdateFlow? { progress == nil ? self : nil }
 
     /// worth the sidebar's pill: a press it waits for, or an update on its way
-    var showsPill: Bool { offer != nil || isBusy && self != .checking }
+    var showsPill: Bool { offer != nil || isBusy && self != .checking || self == .misplaced }
 }
 
 /// Sparkle behind Artemis's own update UI, for builds that carry a feed; a build
@@ -173,13 +177,42 @@ final class Updates: NSObject {
             return
         }
         guard isEnabled else { return }
-        let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
-        do {
-            try updater.start()
-            self.updater = updater
-        } catch {
-            debugLog("updater did not start: \(error)")
+        Task {
+            guard await Self.ready(Bundle.main.bundleURL) else { return flow = .misplaced }
+            let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
+            do {
+                try updater.start()
+                self.updater = updater
+            } catch {
+                debugLog("updater did not start: \(error)")
+            }
         }
+    }
+
+    /// false for a translocated copy. Otherwise clears the quarantine a disk image leaves on every
+    /// file, which keeps launchd from running Sparkle's installer, once `app`'s whole seal checks out
+    /// against this running app's designated requirement; a bundle that fails keeps its quarantine
+    @concurrent nonisolated static func ready(_ app: URL) async -> Bool {
+        guard !app.path.contains("/AppTranslocation/") else { return false }
+        let quarantine = "com.apple.quarantine"
+        let files = [app] + (FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+        let held = files.filter { getxattr($0.path, quarantine, nil, 0, 0, XATTR_NOFOLLOW) >= 0 }
+        guard !held.isEmpty else { return true }
+        var running: SecCode?, me: SecStaticCode?, own: SecRequirement?, code: SecStaticCode?
+        let flags = SecCSFlags(
+            rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSRestrictSymlinks)
+        guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+            SecCodeCopyStaticCode(running, [], &me) == errSecSuccess, let me,
+            SecCodeCopyDesignatedRequirement(me, [], &own) == errSecSuccess,
+            SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+            SecStaticCodeCheckValidity(code, flags, own) == errSecSuccess
+        else {
+            debugLog("update: \(app.path) fails its seal, quarantine kept on \(held.count) files")
+            return true
+        }
+        let cleared = held.filter { removexattr($0.path, quarantine, XATTR_NOFOLLOW) == 0 }.count
+        debugLog("update: quarantine cleared from \(cleared) of \(held.count) files")
+        return true
     }
 
     private func play() {
@@ -197,6 +230,7 @@ final class Updates: NSObject {
 
     /// the press an offer waits for: download it, or relaunch into it; with no offer, a check
     func act() {
+        if flow == .misplaced { return SettingsView.open(.about) }
         if let install { return install() }
         if let reply {
             self.reply = nil
@@ -411,7 +445,7 @@ struct UpdateStatus: View {
                                 .frame(width: Self.bar.height, height: Self.bar.height)
                         case .upToDate: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                         case .available, .ready: Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
-                        case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        case .failed, .misplaced: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                         default: EmptyView()
                         }
                     }
@@ -420,7 +454,7 @@ struct UpdateStatus: View {
                     .padding(.leading, -1)
                     Text(flow.title ?? "Artemis \(Updates.running)")
                 }
-                .font(.system(size: 12, weight: .medium))
+                .font(.callout.weight(.medium))
                 .lineLimit(1)
                 .fixedSize()
                 .padding(.horizontal, Self.gap)
@@ -443,7 +477,7 @@ struct UpdateRestart: View {
                     .padding(.leading, -1)
                 Text(failed ? "Try Again" : "Update & restart")
             }
-            .font(.system(size: 12, weight: .medium))
+            .font(.callout.weight(.medium))
             .foregroundStyle(.tint)
             .lineLimit(1)
             .fixedSize()

@@ -43,6 +43,8 @@ struct FolderRow: View {
     @State private var isEditing = false
     @State private var draftName = ""
     @FocusState private var nameFocused: Bool
+    /// the problem icon has the keyboard; the row's key handler refreshes for it
+    @FocusState private var refreshFocused: Bool
     @AppStorage(FolderTabCount.storageKey) private var countStyleRaw = FolderTabCount.count.rawValue
 
     private var showsHover: Bool { isHovering && !dragInProgress }
@@ -171,9 +173,13 @@ struct FolderRow: View {
                     .font(.system(size: metrics.fontSize - 2, weight: .medium))
                     .foregroundStyle(ink.opacity(0.55))
                     .contentShape(Rectangle())
+                    .focusable(interactions: .activate)
+                    .focused($refreshFocused)
                     .onTapGesture { refresh() }
                     .tooltip(problem)
                     .accessibilityLabel(problem)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction(named: "Refresh") { refresh() }
             }
             if unread > 0 {
                 UnreadBadge(badge: .count(unread))
@@ -189,16 +195,16 @@ struct FolderRow: View {
         .padding(.trailing, metrics.rowTrailingPadding)
         .frame(height: metrics.rowHeight)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(ink.opacity(isDropTarget ? 0.18 : (showsHover ? 0.09 : 0))))
         .overlay {
             if isDropTarget {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(accent.opacity(0.85), lineWidth: 1.5)
                     .allowsHitTesting(false)
             }
         }
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(folder.name)
         .accessibilityValue(
@@ -212,7 +218,7 @@ struct FolderRow: View {
         .accessibilityActions { MenuEntryActions(entries: menuEntries) }
         .focusable(interactions: .activate)
         .onKeyPress(keys: [.return, .space]) { _ in
-            toggle()
+            if refreshFocused { refresh() } else { toggle() }
             return .handled
         }
         .onHover {
@@ -251,7 +257,7 @@ struct FolderDragGhost: View {
         .padding(.horizontal, metrics.rowLeadingPadding)
         .frame(width: rowSize.width, height: rowSize.height)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .fill(ink.opacity(0.14)))
     }
 }

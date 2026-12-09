@@ -4,6 +4,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import WebKit
 
 /// url-bar and toolbar button opening the Payment Card Vault popover
 struct CardVaultButton: View {
@@ -16,7 +17,7 @@ struct CardVaultButton: View {
 
     private var profileID: UUID { tab?.loginProfile ?? tabManager.currentProfile.id }
     private var hasCards: Bool { !AutofillStore.shared.cards(in: profileID).isEmpty }
-    private var isCheckoutPage: Bool { tab?.hasCardFields == true }
+    private var isCheckoutPage: Bool { tab?.hasCardForm == true }
     private var isVisible: Bool { hasCards || isCheckoutPage || tabManager.isCardVaultOpen }
 
     var body: some View {
@@ -166,7 +167,7 @@ struct CardVaultPopover: View {
                             VaultCardTile(
                                 card: card,
                                 canFill: tab != nil,
-                                isCheckoutPage: tab?.hasCardFields == true,
+                                isCheckoutPage: tab?.hasCardForm == true,
                                 revealedNumber: revealedNumbers[card.id],
                                 revealedCVC: revealedCVCs[card.id],
                                 feedback: feedback?.cardID == card.id ? feedback : nil,
@@ -362,19 +363,25 @@ struct CardVaultPopover: View {
 
     private func fill(_ card: SavedCard) {
         guard let tab else { return }
+        let page = tab.webView.url
         Task {
-            let result = await Autofill.shared.fillCard(card, in: tab)
-            switch result {
-            case .filled:
+            guard let target = await Autofill.shared.cardTarget(in: tab) else {
+                let insecure = page.flatMap { SitePermissionStore.originString($0) }
+                    .map { !PasswordStore.isSecure($0) } ?? true
+                showFeedback(
+                    for: card.id,
+                    insecure ? "HTTPS required to fill cards" : "No card fields found on this page",
+                    icon: insecure ? "lock.slash" : "exclamationmark.circle", tone: .warning)
+                return
+            }
+            let filled = await Autofill.shared.fill(.card(card), into: target, in: tab, by: .popover) {
+                tab.webView.url == page
+            }
+            if filled {
                 showFeedback(for: card.id, "Filled on this page", icon: "checkmark.circle.fill", tone: .success)
-            case .insecurePage:
-                showFeedback(for: card.id, "HTTPS required to fill cards", icon: "lock.slash", tone: .warning)
-            case .noCardFields:
-                showFeedback(for: card.id, "No card fields found on this page", icon: "exclamationmark.circle", tone: .warning)
-            case .cancelled:
-                break
-            case .unavailable:
-                showFeedback(for: card.id, "Could not read card from Keychain", icon: "exclamationmark.triangle", tone: .warning)
+            } else {
+                showFeedback(
+                    for: card.id, "Could not fill this card here", icon: "exclamationmark.triangle", tone: .warning)
             }
         }
     }
@@ -1103,15 +1110,213 @@ private struct VaultCardForm: View {
             updated: Date(),
             lastUsed: draft.lastUsed,
             profileID: PasswordStore.stored(draft.profileID))
-        let saved = AutofillStore.shared.saveCard(
+        let saved = AutofillStore.shared.save(
             card,
             number: numberDigits.isEmpty ? nil : numberDigits,
-            nickname: card.nickname,
-            securityCode: cvcDigits.isEmpty ? nil : cvcDigits)
+            code: cvcDigits.isEmpty ? nil : cvcDigits)
         if saved {
             onSaved()
         } else {
             refused = true
+        }
+    }
+}
+
+/// the profile's cards: fill one into this page, or open one, after a cards check, to see, copy or change it
+struct CardVaultPanel: View {
+    /// how long a revealed number stays on screen; the self-test shortens it
+    static var revealFor = Duration.seconds(15)
+
+    let tab: BrowserTab
+    @Environment(\.controlActiveState) private var activeState
+    @State private var query = ""
+    @State private var opened: Opened?
+    @State private var editing: SavedCard?
+    @State private var isRevealed = false
+    @State private var note: String?
+
+    /// a card the owner unlocked, with its secrets, while its row is open
+    private struct Opened: Equatable {
+        let card: SavedCard
+        let number: String
+        let code: String?
+    }
+
+    private var cards: [SavedCard] {
+        let all = AutofillStore.shared.cards(in: tab.loginProfile)
+        guard !query.isEmpty else { return all }
+        return all.filter { "\($0.label) \($0.holder)".localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        Group {
+            if let editing {
+                CardEditor(card: editing) { self.editing = nil }
+            } else {
+                list
+            }
+        }
+        .frame(width: 340)
+        .animation(Motion.panel, value: opened)
+        .animation(Motion.panel, value: editing)
+        .onChange(of: activeState) { _, state in if state != .key { isRevealed = false } }
+        .onChange(of: opened) { isRevealed = false }
+        .task(id: isRevealed) {
+            guard isRevealed else { return }
+            try? await Task.sleep(for: Self.revealFor)
+            if !Task.isCancelled { isRevealed = false }
+        }
+        .task(id: note) {
+            try? await Task.sleep(for: .seconds(2.5))
+            if !Task.isCancelled { note = nil }
+        }
+        .onDisappear { opened = nil }
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text("Payment Cards").font(.body.weight(.semibold))
+                InfoButton("Fill puts a card in the card form you last clicked, else the page's own. Only this fills a saved security code.")
+                Spacer()
+                Button { add() } label: { Image(systemName: "plus") }
+                    .buttonStyle(.borderless)
+                    .tooltip("Add Card")
+                    .accessibilityLabel("Add Card")
+                Button {
+                    SettingsSpotlight.shared.reveal(.cards)
+                } label: { Image(systemName: "gearshape") }
+                    .buttonStyle(.borderless)
+                    .tooltip("Card Settings")
+                    .accessibilityLabel("Card Settings")
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            if AutofillStore.shared.cards(in: tab.loginProfile).count >= 3 {
+                TextField("Search cards", text: $query)
+                    .textFieldStyle(.roundedBorder)
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 4)
+            }
+            if cards.isEmpty {
+                Text(query.isEmpty ? "No saved cards" : "No matches")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 16)
+            }
+            ForEach(cards) { card in
+                HStack(spacing: 4) {
+                    SuggestionRow(
+                        icon: "creditcard.fill", title: card.label,
+                        detail: card.isExpired ? "Expired \(card.expiry)" : "Expires \(card.expiry)"
+                    ) { toggle(card) }
+                    Button("Fill") { fill(card) }
+                        .controlSize(.small)
+                        .padding(.trailing, 4)
+                }
+                if let opened, opened.card.id == card.id { details(opened) }
+            }
+            if let note {
+                Text(note)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.top, 4)
+                    .transition(.opacity)
+            }
+        }
+        .padding(6)
+        .animation(Motion.fade, value: note)
+    }
+
+    private func details(_ opened: Opened) -> some View {
+        let card = opened.card
+        return VStack(alignment: .leading, spacing: 6) {
+            Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
+                row("Number", isRevealed ? CardBrand.grouped(opened.number) : "•••• \(card.last4)", secret: opened.number,
+                    hidden: "Card number")
+                if let code = opened.code {
+                    row("Security code", isRevealed ? code : "•••", secret: code, hidden: "Security code")
+                }
+                row("Expiry", card.expiry, plain: card.expiry)
+                if !card.holder.isEmpty { row("Name", card.holder, plain: card.holder) }
+            }
+            .font(.callout)
+            HStack {
+                Button(isRevealed ? "Hide" : "Reveal") { isRevealed.toggle() }
+                Button("Edit…") {
+                    self.opened = nil
+                    editing = card
+                }
+                Spacer()
+                Button("Delete", role: .destructive) {
+                    if confirmDelete("Delete \(card.label)?", "Its number and security code are removed from your keychain.") {
+                        self.opened = nil
+                        AutofillStore.shared.delete(card)
+                    }
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 32)
+        .padding(.vertical, 6)
+        .background(CaptureShield())
+    }
+
+    /// a secret row's value is never read out: assistive apps hear `hidden`, and "revealed" while it shows
+    @ViewBuilder
+    private func row(_ title: String, _ shown: String, secret: String? = nil, plain: String? = nil, hidden: String = "")
+        -> some View
+    {
+        GridRow {
+            Text(title).foregroundStyle(.secondary)
+            Text(shown)
+                .monospacedDigit()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(secret == nil ? shown : hidden + (isRevealed ? ", revealed" : ", hidden"))
+            Button {
+                if let secret { NSPasteboard.general.copySecret(secret) } else if let plain {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(plain, forType: .string)
+                }
+                note = "\(title) copied"
+            } label: { Image(systemName: "doc.on.doc") }
+                .buttonStyle(.borderless)
+                .tooltip("Copy \(title)")
+                .accessibilityLabel("Copy \(title)")
+        }
+    }
+
+    private func toggle(_ card: SavedCard) {
+        guard opened?.card.id != card.id else { return opened = nil }
+        Task {
+            guard await OwnerUnlock.authenticate(.cards, "see your \(card.label)"),
+                let number = AutofillStore.shared.number(for: card)
+            else { return }
+            opened = Opened(card: card, number: number, code: AutofillStore.shared.securityCode(for: card))
+        }
+    }
+
+    private func add() {
+        opened = nil
+        editing = SavedCard(
+            expiryMonth: 1, expiryYear: Calendar.current.component(.year, from: Date()), brand: .other, last4: "",
+            profileID: PasswordStore.stored(tab.loginProfile))
+    }
+
+    private func fill(_ card: SavedCard) {
+        let page = tab.webView.url
+        Task {
+            guard let target = await Autofill.shared.cardTarget(in: tab) else {
+                note = !PasswordStore.isSecure(SitePermissionStore.originString(page) ?? "")
+                    ? "Cards fill only on secure pages."
+                    : tab.hasCardForm ? "Click the card field to fill, then try again." : "No card form on this page."
+                return
+            }
+            let place = URL(string: target.origin)?.host() ?? target.origin
+            let filled = await Autofill.shared.fill(.card(card), into: target, in: tab, by: .popover) { tab.webView.url == page }
+            note = filled ? "Filled on \(place)" : "Not filled"
         }
     }
 }

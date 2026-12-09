@@ -20,6 +20,12 @@ nonisolated struct BrowsingSession: Codable {
     /// false in a file from a build that missed where pinned pages land: a pinned row with
     /// no landing there is at home, wherever it is
     var landingsKnown = true
+    /// spaces in the file that failed to decode; never written
+    var droppedSpaces = 0
+
+    private enum CodingKeys: String, CodingKey {
+        case version, profiles, spaces, essentialURLs, selectedSpaceID, namesOnTabs, landingsKnown
+    }
 
     init(
         profiles: [ProfileData] = [], spaces: [SpaceData] = [], essentialURLs: [String] = [],
@@ -35,7 +41,9 @@ nonisolated struct BrowsingSession: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         profiles = try c.decodeIfPresent([ProfileData].self, forKey: .profiles) ?? []
-        spaces = try c.decodeIfPresent([Lossy<SpaceData>].self, forKey: .spaces)?.compactMap(\.value) ?? []
+        let stored = try c.decodeIfPresent([Lossy<SpaceData>].self, forKey: .spaces) ?? []
+        spaces = stored.compactMap(\.value)
+        droppedSpaces = stored.count - spaces.count
         essentialURLs = try c.decodeIfPresent([String].self, forKey: .essentialURLs) ?? []
         selectedSpaceID = try c.decodeIfPresent(UUID.self, forKey: .selectedSpaceID)
         namesOnTabs = try c.decodeIfPresent(Bool.self, forKey: .namesOnTabs) ?? false
@@ -731,6 +739,8 @@ nonisolated struct Boost: Codable, Identifiable {
     var inPrivate: Bool?
     /// CSS selectors of the elements Zap hid
     var zaps: [String]?
+    /// what the Zap pane lists a zap by, keyed by its selector; older zaps have none
+    var zapNames: [String: String]?
     /// the script runs in the page's own world, where it can call the site's code
     var pageAccess: Bool?
     var style: BoostStyle?
@@ -745,13 +755,41 @@ extension Boost {
     func reaches(_ profile: UUID) -> Bool { (self.profile ?? profile) == profile }
 
     /// the quick controls and zaps as CSS. a zap that could reach past its own rule is left out
-    var quickCSS: String {
-        let hidden = (zaps ?? []).filter(Self.isContained).map { "\($0) { display: none !important; }" }
-        return ([style?.css ?? ""] + hidden).filter { !$0.isEmpty }.joined(separator: "\n")
+    var quickCSS: String { [style?.css ?? "", zapCSS].filter { !$0.isEmpty }.joined(separator: "\n") }
+
+    /// `data-artemis-peek` shows a zap while its row is hovered; a pseudo-element can't sit inside `:is()`
+    var zapCSS: String {
+        (zaps ?? []).filter(Self.isContained).map {
+            "\($0.contains("::") ? $0 : ":is(\($0)):not([data-artemis-peek])") { display: none !important; }"
+        }.joined(separator: "\n")
     }
 
-    /// a selector that ends where it starts: no braces, at-rules, comments or line breaks, and every
-    /// bracket, parenthesis and quote closed, so the rule after it still parses
+    func zapTitle(_ selector: String) -> String { zapNames?[selector] ?? Self.zapName(selector) }
+
+    /// a name read off the selector itself, for a zap picked before names were kept
+    static func zapName(_ selector: String) -> String {
+        let last = selector.split(whereSeparator: " >+~".contains).last.map(String.init) ?? selector
+        if let quoted = last.firstMatch(of: /\[(?:aria-label|title|alt)="([^"]+)"\]/) { return "“\(quoted.1)”" }
+        let tag = last.prefix { $0.isLetter || $0.isNumber }.lowercased()
+        let words = [
+            "header": "Header", "nav": "Menu", "footer": "Footer", "aside": "Sidebar", "video": "Video", "img": "Image",
+            "picture": "Image", "iframe": "Embed", "button": "Button", "form": "Form", "dialog": "Pop-up", "section": "Section",
+            "article": "Article", "p": "Paragraph", "a": "Link", "ul": "List", "ol": "List", "figure": "Figure", "table": "Table",
+        ]
+        guard let token = last.firstMatch(of: /[#.]([A-Za-z_][\w-]*)|\[data-testid="([^"]+)"\]/).map({ String($0.1 ?? $0.2 ?? "") }),
+            !token.isEmpty
+        else { return words[tag] ?? "Element" }
+        let spaced = token.replacing(/([a-z])([A-Z])/) { "\($0.1) \($0.2)" }.replacing(/[-_]+/, with: " ").lowercased()
+        return spaced.prefix(1).uppercased() + spaced.dropFirst()
+    }
+
+    /// the every-site Boost covers every site; a site's Boost covers its subdomains
+    func covers(_ other: Boost) -> Bool {
+        host == Self.everySite || other.host == host || other.host.hasSuffix("." + host)
+    }
+
+    /// a selector that ends where it starts: no braces, at-rules, comments or line breaks, every bracket,
+    /// parenthesis and quote closed, and no `url(`, whose token ends at the first `)` whatever it holds
     static func isContained(_ selector: String) -> Bool {
         guard !selector.isEmpty, selector.utf8.count <= 2048, !selector.contains("/*"),
             !selector.unicodeScalars.contains(where: "{}@;\n\r\u{0C}".unicodeScalars.contains)
@@ -759,21 +797,28 @@ extension Boost {
         var open: [Character] = []
         var quote: Character?
         var escaped = false
+        var word = ""
         for c in selector {
             if escaped {
                 escaped = false
+                word.append(c)
+                continue
             } else if c == "\\" {
                 escaped = true
+                word.append(c)
+                continue
             } else if let q = quote {
                 if c == q { quote = nil }
             } else if c == "\"" || c == "'" {
                 quote = c
             } else if c == "(" || c == "[" {
+                if c == "(", word.lowercased() == "url" || word.contains("\\") { return false }
                 open.append(c)
             } else if c == ")" || c == "]" {
                 let opener: Character = c == ")" ? "(" : "["
                 guard open.popLast() == opener else { return false }
             }
+            word = quote == nil && (c.isLetter || c.isNumber || c == "-" || c == "_") ? word + String(c) : ""
         }
         return open.isEmpty && quote == nil && !escaped
     }
@@ -783,6 +828,7 @@ extension Boost {
         guard css.utf8.count <= 64 << 10, js.utf8.count <= 64 << 10, (zaps?.count ?? 0) <= 500 else { return nil }
         var boost = self
         boost.name = name.map { String($0.prefix(100)) }
+        boost.zapNames = zapNames?.filter { zaps?.contains($0.key) == true }.mapValues { String($0.prefix(100)) }
         return boost
     }
 }
@@ -790,7 +836,9 @@ extension Boost {
 /// the quick controls, each nil until touched. `css` writes only clamped numbers, fixed keywords and a
 /// filtered font name, so a style from a backup or sync carries no CSS of its own
 nonisolated struct BoostStyle: Codable, Equatable {
-    /// the hue the whole page is tinted towards, degrees
+    /// the colour the page is tinted towards, "#rrggbb"
+    var tintColour: String?
+    /// that colour's hue in degrees, for builds that read only a hue
     var tint: Double?
     /// 0...1, nil a half
     var tintAmount: Double?
@@ -817,31 +865,111 @@ nonisolated struct BoostStyle: Codable, Equatable {
     /// text, not icon fonts or code
     private static let text =
         #"*:not(i, code, pre, kbd, samp, code *, pre *, svg, svg *, [class*="icon" i], [class*="glyph" i], [class*="fa-"], [class*="material-symbols"])"#
-    private static let media = #"img, picture, video, canvas, iframe, embed, object, svg image, [style*="background-image"]"#
+    /// elements with no laid-out children: a filter makes its element the containing block of positioned descendants
+    private static let media = #"img, video, canvas, iframe, embed, object, svg image, [style*="background-image"]:not(:has(*))"#
+
+    /// this style with what it leaves unset taken from `base`
+    func over(_ base: BoostStyle) -> BoostStyle {
+        var merged = self
+        func fill<Value>(_ path: WritableKeyPath<BoostStyle, Value?>) {
+            if merged[keyPath: path] == nil { merged[keyPath: path] = base[keyPath: path] }
+        }
+        if colour == nil { (merged.tintColour, merged.tint) = (base.tintColour, base.tint) }
+        fill(\.tintAmount); fill(\.dark); fill(\.font); fill(\.contrast); fill(\.brightness); fill(\.saturation)
+        fill(\.grey); fill(\.sepia); fill(\.lineSpacing); fill(\.letterSpacing); fill(\.width); fill(\.textCase)
+        return merged
+    }
+
+    /// the tint as `tintColour`, or as the quick pick of an older Boost's hue
+    var colour: String? {
+        get { tintColour.flatMap { Self.rgb($0) == nil ? nil : $0 } ?? tint.map { Self.preset(hue: $0) } }
+        set {
+            tintColour = newValue
+            tint = newValue.flatMap(Self.rgb).map { Self.hue(of: $0) }
+        }
+    }
+
+    /// a quick pick: `hue` at half saturation, nine tenths bright
+    static func preset(hue: Double) -> String {
+        let h = (hue.isFinite ? hue : 0).truncatingRemainder(dividingBy: 360) / 60
+        let x = 1 - abs(h.truncatingRemainder(dividingBy: 2) - 1)
+        let (c, low) = (0.45, 0.45)
+        let rgb: [Double] = switch Int((h + 6).truncatingRemainder(dividingBy: 6)) {
+        case 0: [c, c * x, 0]
+        case 1: [c * x, c, 0]
+        case 2: [0, c, c * x]
+        case 3: [0, c * x, c]
+        case 4: [c * x, 0, c]
+        default: [c, 0, c * x]
+        }
+        return hex(r: rgb[0] + low, g: rgb[1] + low, b: rgb[2] + low)
+    }
+
+    static func hex(r: Double, g: Double, b: Double) -> String {
+        func byte(_ v: Double) -> Int { Int((min(max(v.isFinite ? v : 0, 0), 1) * 255).rounded()) }
+        return String(format: "#%02x%02x%02x", byte(r), byte(g), byte(b))
+    }
+
+    /// each channel 0...1; nil unless `hex` is "#" and six hex digits
+    static func rgb(_ hex: String) -> (r: Double, g: Double, b: Double)? {
+        guard hex.utf8.count == 7, hex.first == "#", let v = Int(hex.dropFirst(), radix: 16) else { return nil }
+        return (Double(v >> 16 & 0xFF) / 255, Double(v >> 8 & 0xFF) / 255, Double(v & 0xFF) / 255)
+    }
+
+    /// `1 - hue-rotate(180deg)(scale × c)`: what Dark's invert-and-turn draws as `scale × c`
+    private static func turnedByDark(_ c: (r: Double, g: Double, b: Double), scale: Double) -> (r: Double, g: Double, b: Double) {
+        let (r, g, b) = (c.r * scale, c.g * scale, c.b * scale)
+        func flip(_ v: Double) -> Double { 1 - min(max(v, 0), 1) }
+        return (flip(-0.574 * r + 1.430 * g + 0.144 * b), flip(0.426 * r + 0.430 * g + 0.144 * b), flip(0.426 * r + 1.430 * g - 0.856 * b))
+    }
+
+    static func hue(of c: (r: Double, g: Double, b: Double)) -> Double {
+        let top = max(c.r, c.g, c.b), spread = top - min(c.r, c.g, c.b)
+        guard spread > 0 else { return 0 }
+        let sixth = top == c.r ? (c.g - c.b) / spread : top == c.g ? 2 + (c.b - c.r) / spread : 4 + (c.r - c.g) / spread
+        return (sixth * 60 + 360).truncatingRemainder(dividingBy: 360)
+    }
 
     var css: String {
         func number(_ value: Double, _ range: ClosedRange<Double>) -> String {
             String(format: "%.2f", value.isFinite ? min(max(value, range.lowerBound), range.upperBound) : range.lowerBound)
         }
         var rules: [String] = []
-        var filters = dark == true ? ["invert(1)", "hue-rotate(180deg)"] : []
-        var media = filters
-        if let tint {
-            // sepia's own hue is 38 degrees
-            let turn = (tint.isFinite ? tint : 0).truncatingRemainder(dividingBy: 360) - 38
-            filters += ["sepia(\(number(tintAmount ?? 0.5, 0...1)))", "hue-rotate(\(number(turn, -398...322))deg)"]
-            media.insert("hue-rotate(\(number(-turn, -322...398))deg)", at: 0)
+        // Dark leaves a page the Mac's judge marks artemis-dark=off as it is, and turns over what it marks artemis-dark-flip
+        let darkens = dark == true
+        let (on, off) = (darkens ? ":root:not([artemis-dark=off])" : "html", ":root[artemis-dark=off]")
+        let flip = "invert(1) hue-rotate(180deg)"
+        func tinted(_ root: String, _ c: (r: Double, g: Double, b: Double)) -> String {
+            #"\#(root)::after { content: "" !important; position: fixed !important; inset: 0 !important; "#
+                + "z-index: 2147483647 !important; pointer-events: none !important; mix-blend-mode: multiply !important; "
+                + "background: rgb(\(number(c.r * 255, 0...255)) \(number(c.g * 255, 0...255)) \(number(c.b * 255, 0...255))) !important; "
+                + "opacity: \(number(tintAmount ?? 0.5, 0...1)) !important; }"
         }
+        if let tone = colour.flatMap(Self.rgb) {
+            // multiplied over the page, white becomes the colour at full strength; under Dark's filter it is
+            // drawn as the colour that Dark turns into half the colour, so the dark page takes the tint
+            rules.append(tinted(on, darkens ? Self.turnedByDark(tone, scale: 0.5) : tone))
+            if darkens { rules.append(tinted(off, tone)) }
+        }
+        var filters: [String] = []
         if let brightness { filters.append("brightness(\(number(brightness, 0.5...1.5)))") }
         if let contrast { filters.append("contrast(\(number(contrast, 0.5...1.5)))") }
         if let saturation { filters.append("saturate(\(number(saturation, 0...2)))") }
         if let grey { filters.append("grayscale(\(number(grey, 0...1)))") }
         if let sepia { filters.append("sepia(\(number(sepia, 0...1)))") }
-        if !filters.isEmpty { rules.append("html { filter: \(filters.joined(separator: " ")) !important; }") }
-        if dark == true { rules.append("html { background-color: #fff; }") }
-        if !media.isEmpty {
-            rules.append("\(Self.media) { filter: \(media.joined(separator: " ")) !important; }")
-            rules.append(":is(\(Self.media)) :is(\(Self.media)) { filter: none !important; }")
+        // the top layer is drawn outside html's filter
+        let top = { (root: String) in "\(root), \(root) :modal, \(root) :popover-open" }
+        if darkens || !filters.isEmpty {
+            rules.append("\(top(on)) { filter: \(((darkens ? [flip] : []) + filters).joined(separator: " ")) !important; }")
+        }
+        if darkens {
+            if !filters.isEmpty { rules.append("\(top(off)) { filter: \(filters.joined(separator: " ")) !important; }") }
+            rules.append(":where(\(on)) { background-color: #fff; }")
+            let region = "[artemis-dark-flip]"
+            rules.append("\(on) :is(\(Self.media)), \(region), \(off) \(region) :is(\(Self.media)) { filter: \(flip) !important; }")
+            rules.append(
+                "\(on) :is(\(Self.media)) :is(\(Self.media)), \(on) \(region) :is(\(Self.media)), \(off) \(region) :is(\(Self.media)) :is(\(Self.media)) "
+                    + "{ filter: none !important; }")
         }
         var type: [String] = []
         let family = String((font ?? "").filter { $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" }.prefix(64))
@@ -874,6 +1002,8 @@ nonisolated struct BackupArchive: Codable {
     var zoomLevels: [String: Double]
     /// the subset of defaults worth carrying — anything the user deliberately set
     var preferences: [String: BackupValue]
+    /// custom search engines; nil in a backup made before they were carried
+    var bangs: [Bang]?
 
     /// a preference value, narrowed to the types a setting can be so the file
     /// stays readable by hand

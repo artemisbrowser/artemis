@@ -175,12 +175,12 @@ private struct PeekRow: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 Text(file.name.replacingOccurrences(of: " ", with: "\u{00A0}"))
-                    .font(.system(size: 13))
+                    .font(.body)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .foregroundStyle(ink)
                 Text(relativeTime)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(ink.opacity(0.55))
             }
 

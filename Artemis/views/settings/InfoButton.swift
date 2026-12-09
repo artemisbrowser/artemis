@@ -21,7 +21,7 @@ struct InfoLabel: View {
     }
 }
 
-/// an ⓘ whose explanation appears in a glass popover while the pointer rests on it
+/// an ⓘ whose explanation appears in a glass popover while the pointer rests on it, or when it is pressed
 struct InfoButton: View {
     let text: String
     @State private var isShown = false
@@ -32,25 +32,27 @@ struct InfoButton: View {
     }
 
     var body: some View {
-        Image(systemName: "info.circle")
-            .foregroundStyle(isShown ? .primary : .secondary)
-            .contentShape(Circle())
-            .onHover { hovering in
-                dwell?.cancel()
-                guard hovering else { return isShown = false }
-                // a short dwell, so sweeping the pointer down a list doesn't flash every one
-                dwell = Task {
-                    try? await Task.sleep(for: .milliseconds(150))
-                    if !Task.isCancelled { isShown = true }
-                }
+        Button { isShown = true } label: {
+            Image(systemName: "info.circle").contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isShown ? .primary : .secondary)
+        .onHover { hovering in
+            dwell?.cancel()
+            guard hovering else { return isShown = false }
+            // a short dwell, so sweeping the pointer down a list doesn't flash every one
+            dwell = Task {
+                try? await Task.sleep(for: .milliseconds(150))
+                if !Task.isCancelled { isShown = true }
             }
-            .popover(isPresented: $isShown, arrowEdge: .bottom) {
-                Text(text)
-                    .font(.callout)
-                    .frame(width: 280, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(14)
-            }
-            .accessibilityLabel(text)
+        }
+        .popover(isPresented: $isShown, arrowEdge: .bottom) {
+            Text(text)
+                .font(.callout)
+                .frame(width: 280, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(14)
+        }
+        .accessibilityLabel(text)
     }
 }

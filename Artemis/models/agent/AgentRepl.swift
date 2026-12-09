@@ -1,1450 +1,527 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
-import AppKit
 import Foundation
 import JavaScriptCore
-import UniformTypeIdentifiers
-import WebKit
+import Network
+import os
 
-/// result of one `repl` execution: formatted text plus any images passed to `display()`
-nonisolated struct AgentReplOutput: Sendable {
-    let text: String
-    let images: [(data: String, mimeType: String)]
-    let isError: Bool
-}
-
-/// unified case-insensitive path allow/block rules shared by REPL `fs`, uploads, downloads, screenshots and PDFs
-nonisolated enum AgentPathPolicy {
-    private static let sensitiveSegments = [
-        "/.ssh", "/.aws", "/.gnupg", "/.kube", "/library/keychains", "/library/cookies",
-        "/library/mail", "/library/messages",
+/// places no agent file access reaches, compared lowercased after every link is followed
+nonisolated enum CredentialPaths {
+    private static let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path.lowercased()
+    private static let stores = [
+        ".ssh", ".gnupg", ".aws", ".netrc", ".config/gh", ".git-credentials", ".docker", ".kube", ".npmrc", ".pypirc",
+        ".config/gcloud", ".zsh_history", ".bash_history", ".zsh_sessions", ".bash_sessions", ".history", ".local/share/fish",
+        ".python_history", ".node_repl_history", ".psql_history", ".mysql_history", ".sqlite_history", ".lesshst", ".viminfo",
+        "library/keychains", "library/cookies", "library/safari", "library/containers/com.apple.safari",
+        "library/application support/firefox", "library/application support/google", "library/application support/chromium",
+        "library/application support/bravesoftware", "library/application support/microsoft edge", "library/application support/vivaldi",
+        "library/application support/arc", "library/application support/com.operasoftware.opera", "library/application support/orion",
+        "library/application support/zen", "library/application support/librewolf", "library/application support/artemis",
+        "library/application support/1password", "library/group containers/2bua8c4s2c.com.1password",
+        "library/containers/com.1password.1password", "library/application support/bitwarden", "library/containers/com.bitwarden.desktop",
+        "library/application support/keepassxc", "library/application support/dashlane", "library/application support/enpass",
+        "library/containers/in.sinew.enpass-desktop",
+    ].map { home + "/" + $0 } + [AppStorageLocation.directory.resolvingSymlinksInPath().path.lowercased()]
+    private static let names: Set = [
+        "login data", "login data for account", "logins.json", "key3.db", "key4.db", "cookies", "cookies.sqlite",
+        "cookies.binarycookies", "web data", "id_rsa", "id_ecdsa", "id_ed25519", ".netrc", ".git-credentials",
     ]
 
-    static func resolve(_ raw: String, relativeTo base: URL? = nil) -> URL {
-        let expanded = NSString(string: raw).expandingTildeInPath
-        if expanded.hasPrefix("/") {
-            return URL(fileURLWithPath: expanded).standardizedFileURL
+    /// `url` with its links followed as far as it exists, lowercased
+    private static func real(_ url: URL) -> String {
+        var probe = url.standardizedFileURL, tail: [String] = []
+        while !FileManager.default.fileExists(atPath: probe.path), probe.path != "/" {
+            tail.insert(probe.lastPathComponent, at: 0)
+            probe.deleteLastPathComponent()
         }
-        if let base {
-            return base.appendingPathComponent(expanded).standardizedFileURL
-        }
-        return URL(fileURLWithPath: expanded).standardizedFileURL
+        return tail.reduce(probe.resolvingSymlinksInPath()) { $0.appendingPathComponent($1) }.standardizedFileURL.path.lowercased()
     }
 
-    private static func normalizedRealPath(of url: URL) -> String {
-        // resolve symlinks on the deepest existing ancestor so non-existent leaf writes can't escape
-        var probe = url.standardizedFileURL
-        var tail: [String] = []
-        let fm = FileManager.default
-        while !fm.fileExists(atPath: probe.path) {
-            let parent = probe.deletingLastPathComponent()
-            if parent.path == probe.path { break }
-            tail.append(probe.lastPathComponent)
-            probe = parent
-        }
-        var resolved = probe.resolvingSymlinksInPath()
-        for component in tail.reversed() {
-            resolved.appendPathComponent(component)
-        }
-        var path = resolved.standardizedFileURL.path.lowercased()
-        while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-        return path
-    }
-
-    static func isSensitivePath(_ url: URL) -> Bool {
-        let real = normalizedRealPath(of: url)
-        let appDir = normalizedRealPath(of: AppStorageLocation.directory)
-        if real == appDir || real.hasPrefix(appDir + "/") { return true }
-        for seg in sensitiveSegments {
-            if real == seg || real.hasSuffix(seg) || real.contains(seg + "/") {
-                return true
-            }
-        }
-        return false
-    }
-
-    static func safeReadURL(_ raw: String, relativeTo base: URL? = nil) -> URL? {
-        let url = resolve(raw, relativeTo: base)
-        guard !isSensitivePath(url) else { return nil }
-        return url
-    }
-
-    static func safeWriteURL(_ raw: String, extraRoots: [URL] = [], relativeTo base: URL? = nil) -> URL? {
-        let url = resolve(raw, relativeTo: base)
-        guard !isSensitivePath(url) else { return nil }
-        let real = normalizedRealPath(of: url)
-        var roots = extraRoots.map(normalizedRealPath(of:))
-        roots.append(normalizedRealPath(of: FileManager.default.temporaryDirectory))
-        roots.append("/tmp")
-        roots.append("/private/tmp")
-        if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
-            roots.append(normalizedRealPath(of: downloads))
-        }
-        guard roots.contains(where: { real == $0 || real.hasPrefix($0 + "/") }) else { return nil }
-        return url
+    static func refuses(_ url: URL) -> Bool {
+        let path = real(url)
+        return stores.contains { path == $0 || path.hasPrefix($0 + "/") }
+            || path.split(separator: "/").contains { names.contains(String($0)) || $0.hasSuffix(".keychain-db") }
     }
 }
 
-/// persistent in-process JavaScriptCore session backing the `repl` MCP tool and `Artemis repl` CLI
-final class AgentReplSession {
-    let id: String
-    private(set) weak var activeSession: AgentSession?
-    private var isRunning = false
-    private let runtime: ReplRuntime
+/// one outside agent's JavaScript session: its globals last between runs, and nothing of it runs between them
+nonisolated final class AgentRepl: @unchecked Sendable {
+    /// a run's tool call, by name and JSON arguments, through the same gates as the agent's own
+    typealias Call = @Sendable (String, String) async throws -> String
+    /// the Cookie header for a fetch of a URL, with the `tab` it names, and the httpOnly values in it; throws where its sign-ins are off limits
+    typealias Cookies = @Sendable (URL, String?) async throws -> (header: String, hidden: [String])?
+    /// the proxy a fetch naming `tab`, or none, goes through: its profile's extension proxy, if one is on
+    typealias Proxy = @Sendable (String?) async -> [ProxyConfiguration]
 
-    init(
-        id: String = UUID().uuidString,
-        bridge: @escaping @Sendable (String, String) async throws -> String,
-        cookieFetcher: @escaping @Sendable (URL, String?) async -> [String: String]
-    ) {
-        self.id = id
-        self.runtime = ReplRuntime(sessionID: id, bridge: bridge, cookieFetcher: cookieFetcher)
-    }
-
-    func execute(
-        title: String, code: String, for session: AgentSession, timeoutSeconds: Double = 120
-    ) async -> AgentReplOutput {
-        guard !isRunning else {
-            return AgentReplOutput(
-                text: "Another repl call is still running in this session; wait for it to finish.",
-                images: [], isError: true)
-        }
-        isRunning = true
-        activeSession = session
-        defer {
-            activeSession = nil
-            isRunning = false
-        }
-        return await runtime.execute(title: title, code: code, timeoutSeconds: timeoutSeconds)
-    }
-
-    func dispose() {
-        runtime.dispose()
-    }
-}
-
-/// off-main-actor JavaScriptCore worker; bridges async Swift calls as native JS Promises
-private nonisolated final class ReplRuntime: @unchecked Sendable {
-    private let queue: DispatchQueue
-    private let workDir: URL
-    private let bridge: @Sendable (String, String) async throws -> String
-    private let cookieFetcher: @Sendable (URL, String?) async -> [String: String]
-
-    private var vm: JSVirtualMachine?
+    private let scratch: URL
+    private let queue = DispatchQueue(label: "Artemis.Agent.repl")
+    private let call: Call
+    private let cookies: Cookies
+    private let proxy: Proxy
     private var context: JSContext?
-    private var timers: [Int: (work: DispatchWorkItem, callback: JSValue)] = [:]
-    private var pendingCallbacks: [Int: (resolve: JSValue, reject: JSValue)] = [:]
-    private var nextTimerID = 0
-    private var nextCallbackID = 0
+    /// bumped as each run ends, so a late timer or reply of an earlier run does nothing
+    private var run = 0
+    private var running = false
+    private var files: [URL] = []
     private var logs: [String] = []
-    private var images: [(data: String, mimeType: String)] = []
-    private var isDisposed = false
-    private var isBusy = false
-    private var activeCancel: (() -> Void)?
+    private var images: [(data: String, mime: String)] = []
+    private var timers: [Int: DispatchWorkItem] = [:]
+    private var lastTimer = 0
+    private var tasks: [Task<Void, Never>] = []
+    /// calls and fetches not yet settled, and characters logged, this run
+    private var pending = 0, logged = 0
+    private var finish: ((Bool, String) -> Void)?
+    private let limits = Limits()
 
-    init(
-        sessionID: String,
-        bridge: @escaping @Sendable (String, String) async throws -> String,
-        cookieFetcher: @escaping @Sendable (URL, String?) async -> [String: String]
-    ) {
-        self.queue = DispatchQueue(label: "Artemis.Agent.repl.\(sessionID.prefix(8))", qos: .userInitiated)
-        let safeID = sessionID.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-        self.workDir = FileManager.default.temporaryDirectory
-            .appending(path: "artemis-repl-\(safeID)", directoryHint: .isDirectory)
-        self.bridge = bridge
-        self.cookieFetcher = cookieFetcher
-        try? FileManager.default.createDirectory(
-            at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    }
+    private static let cap = 16 << 20
 
-    func dispose() {
-        queue.async { [self] in
-            isDisposed = true
-            let cancel = activeCancel
-            activeCancel = nil
-            for entry in timers.values { entry.work.cancel() }
-            timers.removeAll()
-            pendingCallbacks.removeAll()
-            context = nil
-            vm = nil
-            cancel?()
+    /// a run's deadline and memory ceiling, checked on the JavaScript thread while it runs
+    fileprivate nonisolated final class Limits {
+        var deadline = Date.distantFuture, ceiling: UInt64 = .max, timeout = 0.0
+        var over: String?
+        let closed = OSAllocatedUnfairLock(initialState: false)
+
+        func exceeded() -> Bool {
+            if over == nil, closed.withLock({ $0 }) {
+                over = "The session closed."
+            } else if over == nil, Date() > deadline {
+                over = "The run took over \(Int(timeout)) s, so it stopped and the session's globals were cleared."
+            } else if over == nil, AgentRepl.footprint() > ceiling {
+                over = "The run used over 512 MB of memory, so it stopped and the session's globals were cleared."
+            }
+            return over != nil
         }
     }
 
-    func execute(title: String, code: String, timeoutSeconds: Double) async -> AgentReplOutput {
+    private static func footprint() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return result == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    init(call: @escaping Call, cookies: @escaping Cookies, proxy: @escaping Proxy) {
+        scratch = FileManager.default.temporaryDirectory.appending(path: "artemis-repl-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        self.call = call
+        self.cookies = cookies
+        self.proxy = proxy
+    }
+
+    /// ends a running run within 50 ms of its script and removes scratch now, from any thread
+    func close() {
+        limits.closed.withLock { $0 = true }
+        try? FileManager.default.removeItem(at: scratch)
+        queue.async { [self] in
+            end(false, "The session closed.")
+            context = nil
+            try? FileManager.default.removeItem(at: scratch)
+        }
+    }
+
+    /// `files` are the folders beside scratch its file functions reach
+    func run(_ code: String, files: [URL], timeout: Double) async -> (text: String, images: [(data: String, mime: String)], failed: Bool) {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
-                guard !isDisposed else {
-                    continuation.resume(returning: AgentReplOutput(text: "REPL session has been closed.", images: [], isError: true))
-                    return
-                }
-                guard !isBusy else {
-                    continuation.resume(returning: AgentReplOutput(
-                        text: "Another repl call is still running in this session; wait for it to finish.",
-                        images: [], isError: true))
-                    return
-                }
-                isBusy = true
+                guard !running else { return continuation.resume(returning: ("Another repl call is still running.", [], true)) }
+                running = true
+                self.files = files
                 logs = []
+                logged = 0
                 images = []
-                ensureContext()
-                guard let ctx = context else {
-                    isBusy = false
-                    continuation.resume(returning: AgentReplOutput(text: "Failed to initialize JavaScriptCore context.", images: [], isError: true))
-                    return
+                let context = self.context ?? makeContext()
+                self.context = context
+                limits.deadline = Date(timeIntervalSinceNow: timeout)
+                limits.ceiling = Self.footprint() + (512 << 20)
+                limits.timeout = timeout
+                limits.over = nil
+                setExecutionTimeLimit(JSContextGetGroup(context.jsGlobalContextRef), 0.05, watch, Unmanaged.passUnretained(limits).toOpaque())
+                finish = { [self] ok, text in
+                    let output = (logs + (text.isEmpty ? [] : [text])).joined(separator: "\n")
+                    continuation.resume(returning: (String(output.prefix(200_000)), images, !ok))
                 }
-
-                let finishLock = NSLock()
-                var finished = false
-                let timeoutItem = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    finishLock.lock()
-                    let already = finished
-                    finished = true
-                    finishLock.unlock()
-                    guard !already else { return }
-                    self.activeCancel = nil
-                    self.resetContextLocked()
-                    self.isBusy = false
-                    continuation.resume(returning: AgentReplOutput(
-                        text: "REPL timed out after \(Int(timeoutSeconds))s (\(title)). Session was reset.",
-                        images: self.images, isError: true))
+                let ending = run
+                queue.asyncAfter(deadline: .now() + timeout) { [self] in
+                    guard run == ending, running else { return }
+                    _ = overrun()
                 }
-                self.activeCancel = { [weak self] in
-                    finishLock.lock()
-                    let already = finished
-                    finished = true
-                    finishLock.unlock()
-                    guard !already else { return }
-                    timeoutItem.cancel()
-                    self?.isBusy = false
-                    continuation.resume(returning: AgentReplOutput(
-                        text: "REPL session has been closed.", images: [], isError: true))
+                let done: @convention(block) (Bool, String) -> Void = { [weak self] ok, text in
+                    guard let self, self.run == ending else { return }
+                    self.end(ok, text)
                 }
-                queue.asyncAfter(deadline: .now() + max(1, min(timeoutSeconds, 300)), execute: timeoutItem)
-
-                let doneBlock: @convention(block) (Bool, String, String) -> Void = { [weak self] ok, valueText, errorText in
-                    guard let self else { return }
-                    finishLock.lock()
-                    let already = finished
-                    finished = true
-                    finishLock.unlock()
-                    guard !already else { return }
-                    timeoutItem.cancel()
-                    self.activeCancel = nil
-                    let capturedLogs = self.logs
-                    let capturedImages = self.images
-                    self.isBusy = false
-                    var parts = capturedLogs
-                    if !ok {
-                        parts.append(errorText.isEmpty ? "JavaScript error" : errorText)
-                        continuation.resume(returning: AgentReplOutput(
-                            text: parts.joined(separator: "\n"), images: capturedImages, isError: true))
-                    } else {
-                        if !valueText.isEmpty { parts.append(valueText) }
-                        let finalText = parts.isEmpty && capturedImages.isEmpty ? "undefined" : parts.joined(separator: "\n")
-                        continuation.resume(returning: AgentReplOutput(
-                            text: finalText, images: capturedImages, isError: false))
-                    }
+                context.setObject(done, forKeyedSubscript: "__done" as NSString)
+                if code.contains(/\bawait\b/) {
+                    context.setObject(code, forKeyedSubscript: "__code" as NSString)
+                    context.evaluateScript("__run(__code, __done)")
+                } else {
+                    let value = context.evaluateScript(code)
+                    if context.exception == nil, !overrun() { context.objectForKeyedSubscript("__settle").call(withArguments: [value as Any, done]) }
                 }
-
-                ctx.setObject(doneBlock, forKeyedSubscript: "__artemisReplDone" as NSString)
-                ctx.setObject(code, forKeyedSubscript: "__artemisReplCode" as NSString)
-                _ = ctx.evaluateScript("__artemisRunRepl(__artemisReplCode, __artemisReplDone);")
-                if let exception = ctx.exception {
-                    ctx.exception = nil
-                    doneBlock(false, "", exception.toString() ?? "JavaScript evaluation error")
+                if !overrun(), let exception = context.exception {
+                    context.exception = nil
+                    end(false, exception.toString() ?? "JavaScript error")
                 }
             }
         }
     }
 
-    private func resetContextLocked() {
-        for entry in timers.values { entry.work.cancel() }
-        timers.removeAll()
-        pendingCallbacks.removeAll()
+    /// on `queue`: whether the run is past its deadline or memory ceiling, ending it and clearing the globals if so
+    private func overrun() -> Bool {
+        guard running, limits.exceeded() else { return false }
         context = nil
-        vm = nil
+        end(false, limits.over ?? "")
+        return true
     }
 
-    private func ensureContext() {
-        if context != nil { return }
-        guard let virtualMachine = JSVirtualMachine(),
-            let ctx = JSContext(virtualMachine: virtualMachine)
-        else { return }
-        ctx.exceptionHandler = { _, exception in
-            if let text = exception?.toString() {
-                debugLog("agent repl exception: \(text)")
-            }
-        }
+    /// on `queue`: the run ends, its timers and outstanding calls with it
+    private func end(_ ok: Bool, _ text: String) {
+        guard running else { return }
+        running = false
+        pending = 0
+        run += 1
+        for timer in timers.values { timer.cancel() }
+        timers = [:]
+        for task in tasks { task.cancel() }
+        tasks = []
+        finish?(ok, text)
+        finish = nil
+    }
 
-        // console output sink
-        let logFn: @convention(block) (String, String) -> Void = { [weak self] level, line in
-            guard let self else { return }
-            let prefix = level == "log" || level == "info" ? "" : "[\(level)] "
-            self.logs.append(prefix + line)
+    private func makeContext() -> JSContext {
+        let context = JSContext()!
+        let log: @convention(block) (String, String) -> Void = { [weak self] level, line in
+            guard let self, logged < 100_000 else { return }
+            logged += line.count
+            logs.append((level == "log" || level == "info" ? "" : "[\(level)] ") + line + (logged < 100_000 ? "" : "\n[later logs dropped]"))
         }
-        ctx.setObject(logFn, forKeyedSubscript: "__artemisLog" as NSString)
-
-        // image display sink
-        let displayFn: @convention(block) (String, String) -> String = { [weak self] data, mimeType in
-            guard let self else { return "Session disposed." }
-            let resolved = self.resolveDisplayPayload(data, mimeType: mimeType)
-            guard let resolved else { return "Could not decode image passed to display()." }
-            self.images.append(resolved)
-            return ""
-        }
-        ctx.setObject(displayFn, forKeyedSubscript: "__artemisDisplay" as NSString)
-
-        // timers
-        let setTimerFn: @convention(block) (JSValue, Double) -> Int = { [weak self] callback, delayMs in
-            guard let self, !self.isDisposed else { return 0 }
-            self.nextTimerID += 1
-            let id = self.nextTimerID
+        let timer: @convention(block) (JSValue, Double) -> Int = { [weak self] callback, ms in
+            guard let self, timers.count < 1000 else { return 0 }
+            lastTimer += 1
+            let id = lastTimer, current = run
             let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isDisposed, let entry = self.timers.removeValue(forKey: id) else { return }
-                entry.callback.call(withArguments: [])
+                guard let self, self.run == current, self.timers.removeValue(forKey: id) != nil, !self.overrun() else { return }
+                callback.call(withArguments: [])
+                _ = self.overrun()
             }
-            self.timers[id] = (work, callback)
-            self.queue.asyncAfter(deadline: .now() + max(0, delayMs) / 1000.0, execute: work)
+            timers[id] = work
+            queue.asyncAfter(deadline: .now() + max(0, ms) / 1000, execute: work)
             return id
         }
-        let clearTimerFn: @convention(block) (Int) -> Void = { [weak self] id in
-            self?.timers.removeValue(forKey: id)?.work.cancel()
-        }
-        ctx.setObject(setTimerFn, forKeyedSubscript: "__artemisSetTimeout" as NSString)
-        ctx.setObject(clearTimerFn, forKeyedSubscript: "__artemisClearTimeout" as NSString)
-
-        // async bridge into AgentBridge on MainActor
-        let bridgeFn: @convention(block) (String, String, JSValue, JSValue) -> Void = { [weak self] op, argsJSON, resolve, reject in
+        let clear: @convention(block) (Int) -> Void = { [weak self] id in self?.timers.removeValue(forKey: id)?.cancel() }
+        let tool: @convention(block) (String, String, JSValue, JSValue) -> Void = { [weak self] name, json, resolve, reject in
             guard let self else { return }
-            self.nextCallbackID += 1
-            let cbID = self.nextCallbackID
-            self.pendingCallbacks[cbID] = (resolve, reject)
-            let bridge = self.bridge
-            Task {
-                do {
-                    let payload = try await bridge(op, argsJSON)
-                    self.queue.async {
-                        guard !self.isDisposed, let cb = self.pendingCallbacks.removeValue(forKey: cbID) else { return }
-                        cb.resolve.call(withArguments: [payload])
-                    }
-                } catch let failure as AgentFailure {
-                    let msg = failure.message
-                    self.queue.async {
-                        guard !self.isDisposed, let cb = self.pendingCallbacks.removeValue(forKey: cbID) else { return }
-                        cb.reject.call(withArguments: [msg])
-                    }
-                } catch {
-                    let msg = error.localizedDescription
-                    self.queue.async {
-                        guard !self.isDisposed, let cb = self.pendingCallbacks.removeValue(forKey: cbID) else { return }
-                        cb.reject.call(withArguments: [msg])
-                    }
-                }
-            }
+            answer(resolve, reject) { [call] in try await call(name, json) }
         }
-        ctx.setObject(bridgeFn, forKeyedSubscript: "__artemisBridge" as NSString)
-
-        // cookie-backed fetch
-        let fetchFn: @convention(block) (String, String, JSValue, JSValue) -> Void = { [weak self] urlString, initJSON, resolve, reject in
+        let fetch: @convention(block) (String, String, JSValue, JSValue) -> Void = { [weak self] url, json, resolve, reject in
             guard let self else { return }
-            self.nextCallbackID += 1
-            let cbID = self.nextCallbackID
-            self.pendingCallbacks[cbID] = (resolve, reject)
-            let fetcher = self.cookieFetcher
-            Task {
-                do {
-                    let payload = try await Self.performFetch(urlString: urlString, initJSON: initJSON, cookieFetcher: fetcher)
-                    self.queue.async {
-                        guard !self.isDisposed, let cb = self.pendingCallbacks.removeValue(forKey: cbID) else { return }
-                        cb.resolve.call(withArguments: [payload])
-                    }
-                } catch {
-                    let msg = error.localizedDescription
-                    self.queue.async {
-                        guard !self.isDisposed, let cb = self.pendingCallbacks.removeValue(forKey: cbID) else { return }
-                        cb.reject.call(withArguments: [msg])
-                    }
-                }
-            }
+            answer(resolve, reject) { [cookies, proxy] in try await Self.fetch(url, json, cookies, proxy) }
         }
-        ctx.setObject(fetchFn, forKeyedSubscript: "__artemisFetch" as NSString)
-
-        // sandboxed filesystem
-        let fsFn: @convention(block) (String, String) -> String = { [weak self] op, argsJSON in
-            guard let self else { return #"{"error":"Session closed"}"# }
-            return self.performFS(op: op, argsJSON: argsJSON)
+        let fs: @convention(block) (String, String) -> String = { [weak self] op, json in
+            let arguments = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+            do { return try self?.file(op, arguments) ?? "{}" } catch { return Self.json(["error": "\(error)"]) }
         }
-        ctx.setObject(fsFn, forKeyedSubscript: "__artemisFS" as NSString)
-        ctx.setObject(workDir.path, forKeyedSubscript: "pwd" as NSString)
-
-        ctx.evaluateScript(Self.bootstrapJS)
-        self.vm = virtualMachine
-        self.context = ctx
+        let display: @convention(block) (String, String) -> String = { [weak self] image, mime in
+            guard let self, images.count < 5 else { return "display shows at most 5 images a run." }
+            do {
+                let looksLikePath = image.hasPrefix("/") || image.hasPrefix("~") || image.hasPrefix(".")
+                let data = looksLikePath ? try read(image) : Data(base64Encoded: image.split(separator: ",").last.map(String.init) ?? "")
+                guard let data, data.count <= 10 << 20 else { return "display takes base64 image data or a file path, up to 10 MB." }
+                let type = looksLikePath ? (image.lowercased().hasSuffix(".jpg") || image.lowercased().hasSuffix(".jpeg") ? "image/jpeg" : "image/png") : mime
+                images.append((data.base64EncodedString(), type))
+                return ""
+            } catch { return "\(error)" }
+        }
+        for (name, value) in [
+            ("__log", log as Any), ("__timer", timer), ("__clear", clear), ("__tool", tool), ("__fetch", fetch), ("__fs", fs),
+            ("__display", display), ("scratch", scratch.path),
+        ] {
+            context.setObject(value, forKeyedSubscript: name as NSString)
+        }
+        context.evaluateScript(Self.prelude)
+        return context
     }
 
-    // MARK: - Display Helper
-
-    private func resolveDisplayPayload(_ raw: String, mimeType: String) -> (data: String, mimeType: String)? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("data:") {
-            guard let comma = trimmed.firstIndex(of: ",") else { return nil }
-            let header = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 5)..<comma])
-            let body = String(trimmed[trimmed.index(after: comma)...])
-            let detectedMime = header.split(separator: ";").first.map(String.init) ?? "image/png"
-            return (body, detectedMime)
+    /// runs `work` off the queue and settles the promise with its result, unless the run has ended meanwhile
+    private func answer(_ resolve: JSValue, _ reject: JSValue, _ work: @escaping @Sendable () async throws -> String) {
+        guard pending < 8 else {
+            reject.call(withArguments: ["A run has at most 8 calls and fetches waiting at once."])
+            return
         }
-        // treat existing file path as an image file on disk
-        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
-            let expanded = NSString(string: trimmed).expandingTildeInPath
-            if let resolved = safeReadURL(expanded), let data = try? Data(contentsOf: resolved) {
-                let ext = resolved.pathExtension.lowercased()
-                let mime = ext == "jpg" || ext == "jpeg" ? "image/jpeg"
-                    : ext == "webp" ? "image/webp"
-                    : ext == "gif" ? "image/gif" : "image/png"
-                return (data.base64EncodedString(), mime)
+        pending += 1
+        let current = run
+        tasks.append(Task { [weak self] in
+            let result: Result<String, Error>
+            do { result = .success(try await work()) } catch { result = .failure(error) }
+            self?.queue.async {
+                guard let self, self.run == current, !self.overrun() else { return }
+                self.pending -= 1
+                switch result {
+                case .success(let value): resolve.call(withArguments: [value])
+                case .failure(let error): reject.call(withArguments: [(error as? AgentFailure)?.message ?? "\(error)"])
+                }
             }
-        }
-        guard !trimmed.isEmpty else { return nil }
-        return (trimmed, mimeType.isEmpty ? "image/png" : mimeType)
+        })
     }
 
-    // MARK: - Cookie-Backed Fetch
+    // MARK: - fetch
 
-    private static func performFetch(
-        urlString: String, initJSON: String,
-        cookieFetcher: @escaping @Sendable (URL, String?) async -> [String: String]
-    ) async throws -> String {
-        guard let url = URL(string: urlString),
-            let scheme = url.scheme?.lowercased(),
-            scheme == "http" || scheme == "https"
-        else {
-            throw AgentFailure("fetch only supports http and https URLs.")
+    private static func fetch(_ raw: String, _ json: String, _ cookies: @escaping Cookies, _ proxy: Proxy) async throws -> String {
+        let url = try webURL(raw)
+        let options = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        let tab = options["tab"] as? String, signedIn = options["credentials"] as? String != "omit"
+        var request = URLRequest(url: url, timeoutInterval: 30)
+        let method = (options["method"] as? String ?? "GET").uppercased()
+        guard ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].contains(method) else {
+            throw AgentFailure("fetch sends GET, HEAD, POST, PUT, PATCH or DELETE.")
         }
-        let opts = (try? JSONSerialization.jsonObject(with: Data(initJSON.utf8))) as? [String: Any] ?? [:]
-        var request = URLRequest(url: url)
-        request.httpMethod = (opts["method"] as? String ?? "GET").uppercased()
-        if let timeout = opts["timeoutMs"] as? Double, timeout > 0 {
-            request.timeoutInterval = min(timeout / 1000.0, 120)
-        } else {
-            request.timeoutInterval = 30
+        request.httpMethod = method
+        for (key, value) in options["headers"] as? [String: String] ?? [:] { request.setValue(value, forHTTPHeaderField: key) }
+        let hops = Hops(signedIn ? tab : nil, signedIn, cookies)
+        if signedIn, let signed = try await cookies(url, tab) {
+            request.setValue(signed.header, forHTTPHeaderField: "Cookie")
+            hops.hidden.withLock { $0 += signed.hidden }
         }
-        let credentials = (opts["credentials"] as? String ?? "include").lowercased()
-        let tabID = opts["tabId"] as? String
-        if credentials != "omit" {
-            let cookieHeaders = await cookieFetcher(url, tabID)
-            for (k, v) in cookieHeaders { request.setValue(v, forHTTPHeaderField: k) }
-        }
-        if let headers = opts["headers"] as? [String: String] {
-            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-        }
-        if let bodyBase64 = opts["bodyBase64"] as? String, let data = Data(base64Encoded: bodyBase64) {
-            request.httpBody = data
-        } else if let bodyText = opts["body"] as? String {
-            request.httpBody = Data(bodyText.utf8)
-        }
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        let redirectDelegate = FetchRedirectDelegate(
-            credentials: credentials, tabID: tabID, cookieFetcher: cookieFetcher)
-        let session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+        if let body = options["body"] as? String { request.httpBody = Data(body.utf8) }
+        if let body = options["bodyBase64"] as? String { request.httpBody = Data(base64Encoded: body) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.proxyConfigurations = await proxy(tab)
+        let session = URLSession(configuration: configuration, delegate: hops, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
+        var data = Data()
+        for try await byte in bytes {
+            data.append(byte)
+            guard data.count <= cap else { throw AgentFailure("The response is over 16 MB.") }
+        }
         let http = response as? HTTPURLResponse
-        var outHeaders: [String: String] = [:]
-        if let all = http?.allHeaderFields {
-            for (k, v) in all { outHeaders[String(describing: k).lowercased()] = String(describing: v) }
+        // an httpOnly value sent is never handed back, wherever the reply echoes it
+        let hidden = hops.hidden.withLock { $0 }.filter { $0.count >= 4 }
+        for value in hidden { data = data.replacing(Data(value.utf8), with: Data("[httpOnly]".utf8)) }
+        var headers: [String: String] = [:]
+        for (key, value) in http?.allHeaderFields ?? [:] where !["set-cookie", "set-cookie2", "cookie"].contains("\(key)".lowercased()) {
+            headers["\(key)".lowercased()] = hidden.reduce("\(value)") { $0.replacingOccurrences(of: $1, with: "[httpOnly]") }
         }
-        let status = http?.statusCode ?? 200
-        let payload: [String: Any] = [
-            "ok": status >= 200 && status < 300,
-            "status": status,
-            "statusText": HTTPURLResponse.localizedString(forStatusCode: status),
-            "url": response.url?.absoluteString ?? urlString,
-            "headers": outHeaders,
-            "bodyBase64": data.base64EncodedString(),
-        ]
-        return encodeJSON(payload)
+        var reply: [String: Any] = ["status": http?.statusCode ?? 0, "url": response.url?.absoluteString ?? raw, "headers": headers]
+        if options["binary"] as? Bool == true { reply["base64"] = data.base64EncodedString() } else {
+            reply["text"] = String(decoding: data, as: UTF8.self)
+        }
+        return Self.json(reply)
     }
 
-    // MARK: - Sandboxed Filesystem
-
-    private func safeReadURL(_ raw: String) -> URL? {
-        AgentPathPolicy.safeReadURL(raw, relativeTo: workDir)
+    private static func webURL(_ raw: String?) throws -> URL {
+        guard let raw, let url = URL(string: raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host() != nil
+        else { throw AgentFailure("fetch only reaches http and https addresses.") }
+        return url
     }
 
-    private func safeWriteURL(_ raw: String) -> URL? {
-        AgentPathPolicy.safeWriteURL(raw, extraRoots: [workDir], relativeTo: workDir)
-    }
+    /// each redirect: a web address again, the Cookie header worked out anew, Authorization dropped on leaving the origin
+    private nonisolated final class Hops: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let tab: String?, signedIn: Bool, cookies: Cookies
+        /// the httpOnly cookie values sent on any hop
+        let hidden = OSAllocatedUnfairLock(initialState: [String]())
+        init(_ tab: String?, _ signedIn: Bool, _ cookies: @escaping Cookies) {
+            self.tab = tab
+            self.signedIn = signedIn
+            self.cookies = cookies
+        }
 
-    private func performFS(op: String, argsJSON: String) -> String {
-        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any] ?? [:]
-        let fm = FileManager.default
-        do {
-            switch op {
-            case "readFile":
-                guard let raw = args["path"] as? String, let url = safeReadURL(raw) else {
-                    return Self.encodeJSON(["error": "Path is not readable in REPL sandbox."])
-                }
-                let data = try Data(contentsOf: url)
-                return Self.encodeJSON(["base64": data.base64EncodedString()])
-            case "writeFile":
-                guard let raw = args["path"] as? String, let url = safeWriteURL(raw) else {
-                    return Self.encodeJSON(["error": "Writes are limited to pwd, /tmp, temporary directory, or ~/Downloads."])
-                }
-                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let data: Data
-                if let b64 = args["base64"] as? String, let decoded = Data(base64Encoded: b64) {
-                    data = decoded
-                } else {
-                    data = Data((args["text"] as? String ?? "").utf8)
-                }
-                try data.write(to: url, options: .atomic)
-                return Self.encodeJSON(["path": url.path, "bytes": data.count])
-            case "mkdir":
-                guard let raw = args["path"] as? String, let url = safeWriteURL(raw) else {
-                    return Self.encodeJSON(["error": "Directory creation is limited to pwd, /tmp, or ~/Downloads."])
-                }
-                let recursive = args["recursive"] as? Bool ?? true
-                try fm.createDirectory(at: url, withIntermediateDirectories: recursive)
-                return Self.encodeJSON(["path": url.path])
-            case "stat":
-                guard let raw = args["path"] as? String, let url = safeReadURL(raw) else {
-                    return Self.encodeJSON(["error": "Path is not accessible in REPL sandbox."])
-                }
-                let attrs = try fm.attributesOfItem(atPath: url.path)
-                let fileType = attrs[.type] as? FileAttributeType
-                return Self.encodeJSON([
-                    "size": (attrs[.size] as? NSNumber)?.int64Value ?? 0,
-                    "isDirectory": fileType == .typeDirectory,
-                    "isFile": fileType == .typeRegular,
-                    "mtimeMs": Int(((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0) * 1000),
-                ])
-            case "readdir":
-                guard let raw = args["path"] as? String, let url = safeReadURL(raw) else {
-                    return Self.encodeJSON(["error": "Path is not accessible in REPL sandbox."])
-                }
-                let entries = try fm.contentsOfDirectory(atPath: url.path)
-                return Self.encodeJSON(["entries": entries.sorted()])
-            case "unlink":
-                guard let raw = args["path"] as? String, let url = safeWriteURL(raw) else {
-                    return Self.encodeJSON(["error": "Delete is limited to pwd, /tmp, or ~/Downloads."])
-                }
-                try fm.removeItem(at: url)
-                return Self.encodeJSON(["ok": true])
-            case "exists":
-                guard let raw = args["path"] as? String, let url = safeReadURL(raw) else {
-                    return Self.encodeJSON(["exists": false])
-                }
-                return Self.encodeJSON(["exists": fm.fileExists(atPath: url.path)])
-            default:
-                return Self.encodeJSON(["error": "Unknown fs operation: \(op)"])
+        func urlSession(
+            _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let next = try? AgentRepl.webURL(request.url?.absoluteString) else { return completionHandler(nil) }
+            var hop = request
+            hop.setValue(nil, forHTTPHeaderField: "Cookie")
+            let origin = { (url: URL?) in [url?.scheme, url?.host(), url?.port.map(String.init)].map { $0 ?? "" } }
+            if origin(response.url) != origin(next) {
+                hop.setValue(nil, forHTTPHeaderField: "Authorization")
+                hop.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
             }
-        } catch {
-            return Self.encodeJSON(["error": error.localizedDescription])
+            guard signedIn else { return completionHandler(hop) }
+            Task { [cookies, tab, hop, hidden] in
+                var signed = hop
+                guard let cookie = try? await cookies(next, tab) else { return completionHandler(signed) }
+                signed.setValue(cookie.header, forHTTPHeaderField: "Cookie")
+                hidden.withLock { $0 += cookie.hidden }
+                completionHandler(signed)
+            }
         }
     }
 
-    private static func encodeJSON(_ value: Any) -> String {
-        let obj: Any = JSONSerialization.isValidJSONObject(value) ? value : ["value": value]
-        guard let data = try? JSONSerialization.data(withJSONObject: obj, options: [.fragmentsAllowed]) else {
-            return "null"
+    // MARK: - files
+
+    /// `raw` as a folder's real path and plain names below it: relative paths are in scratch, and no name is empty or starts with "."
+    private func place(_ raw: String, in roots: [URL]? = nil) throws -> (root: String, parts: [String]) {
+        let expanded = NSString(string: raw).expandingTildeInPath
+        for root in roots ?? [scratch] + files {
+            guard let real = realpath(root.path, nil) else { continue }
+            let base = String(cString: real)
+            free(real)
+            let rest = expanded.hasPrefix("/") ? [root.path, base].first { expanded == $0 || expanded.hasPrefix($0 + "/") }.map { expanded.dropFirst($0.count) } : Substring(expanded)
+            guard let rest else { continue }
+            let parts = rest.split(separator: "/").map(String.init)
+            guard !parts.contains(where: { $0.hasPrefix(".") }), !CredentialPaths.refuses(Self.url(base, parts))
+            else { break }
+            return (base, parts)
         }
-        return String(decoding: data, as: UTF8.self)
+        throw AgentFailure("Files are only reachable by plain names in scratch (\(scratch.path)) and the folders the user gave agents, never a name starting with “.”, and never a store of passwords, keys or sign-ins.")
     }
 
-    // MARK: - JS Runtime Bootstrap (Playwright-style Page/Locator + Aside Globals)
+    /// `parts` below `root`, opened with no link followed anywhere below the root; -1 and errno on failure
+    private static func open(_ root: String, _ parts: some Collection<String>, _ flags: Int32, _ mode: mode_t = 0) -> Int32 {
+        let top = Darwin.open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard top >= 0, !parts.isEmpty else { return top }
+        defer { Darwin.close(top) }
+        return openat(top, parts.joined(separator: "/"), flags | O_NOFOLLOW_ANY | O_CLOEXEC, mode)
+    }
 
-    private static let bootstrapJS = #"""
-        (function() {
-          // --- Base64 & UTF-8 helpers ---
-          const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-          const B64_LUT = new Uint8Array(256);
-          B64_LUT.fill(255);
-          for (let i = 0; i < B64_CHARS.length; i++) B64_LUT[B64_CHARS.charCodeAt(i)] = i;
+    private static func url(_ root: String, _ parts: [String]) -> URL {
+        parts.reduce(URL(fileURLWithPath: root)) { $0.appending(component: $1) }
+    }
 
-          function bytesToBase64(bytes) {
-            let out = '';
-            const len = bytes.length;
-            for (let i = 0; i < len; i += 3) {
-              const a = bytes[i], b = i + 1 < len ? bytes[i + 1] : 0, c = i + 2 < len ? bytes[i + 2] : 0;
-              out += B64_CHARS[a >> 2] + B64_CHARS[((a & 3) << 4) | (b >> 4)]
-                + (i + 1 < len ? B64_CHARS[((b & 15) << 2) | (c >> 6)] : '=')
-                + (i + 2 < len ? B64_CHARS[c & 63] : '=');
-            }
-            return out;
-          }
+    private static func failure(_ raw: String) -> AgentFailure {
+        AgentFailure("Can't reach \(raw): \(String(cString: strerror(errno))).")
+    }
 
-          function base64ToBytes(str) {
-            const clean = String(str).replace(/[^A-Za-z0-9+/=]/g, '');
-            let pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-            const out = new Uint8Array((clean.length * 3 / 4) - pad);
-            let p = 0;
-            for (let i = 0; i < clean.length; i += 4) {
-              const a = B64_LUT[clean.charCodeAt(i)], b = B64_LUT[clean.charCodeAt(i + 1)];
-              const c = B64_LUT[clean.charCodeAt(i + 2)], d = B64_LUT[clean.charCodeAt(i + 3)];
-              out[p++] = (a << 2) | (b >> 4);
-              if (c !== 255 && p < out.length) out[p++] = ((b & 15) << 4) | (c >> 2);
-              if (d !== 255 && p < out.length) out[p++] = ((c & 3) << 6) | d;
-            }
-            return out;
-          }
+    private func read(_ raw: String) throws -> Data {
+        let (root, parts) = try place(raw)
+        let fd = Self.open(root, parts, O_RDONLY | O_NONBLOCK)
+        guard fd >= 0 else { throw Self.failure(raw) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+            throw AgentFailure("\(raw) isn't a plain file with a single name.")
+        }
+        guard let data = try handle.read(upToCount: Self.cap + 1), data.count <= Self.cap else {
+            throw AgentFailure("\(raw) is empty or over 16 MB.")
+        }
+        return data
+    }
 
-          function utf8Encode(str) {
-            const out = [];
-            for (let i = 0; i < str.length; i++) {
-              let cp = str.charCodeAt(i);
-              if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < str.length) {
-                const lo = str.charCodeAt(++i);
-                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-              }
-              if (cp < 0x80) out.push(cp);
-              else if (cp < 0x800) out.push(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F));
-              else if (cp < 0x10000) out.push(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
-              else out.push(0xF0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3F), 0x80 | ((cp >> 6) & 0x3F), 0x80 | (cp & 0x3F));
+    private func file(_ op: String, _ arguments: [String: Any]) throws -> String {
+        let raw = arguments["path"] as? String ?? ""
+        switch op {
+        case "read":
+            let data = try read(raw)
+            return Self.json(["data": arguments["encoding"] as? String == "base64" ? data.base64EncodedString() : String(decoding: data, as: UTF8.self)])
+        case "write":
+            let (root, parts) = try place(raw), text = arguments["data"] as? String ?? ""
+            guard let data = arguments["encoding"] as? String == "base64" ? Data(base64Encoded: text) : Data(text.utf8), data.count <= Self.cap
+            else { throw AgentFailure("writeFile takes up to 16 MB of text, or of base64 with encoding 'base64'.") }
+            let fd = parts.isEmpty ? -1 : Self.open(root, parts, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            guard fd >= 0 else {
+                throw errno == EEXIST ? AgentFailure("\(raw) exists already; agents never replace a file.") : Self.failure(raw)
             }
-            return new Uint8Array(out);
-          }
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: true).write(contentsOf: data)
+            let url = Self.url(root, parts)
+            DownloadItem.quarantine(url, from: nil)
+            return Self.json(["path": url.path])
+        case "list":
+            let (root, parts) = try place(raw)
+            let fd = Self.open(root, parts, O_RDONLY | O_DIRECTORY)
+            guard fd >= 0, let dir = fdopendir(fd) else {
+                if fd >= 0 { Darwin.close(fd) }
+                throw Self.failure(raw)
+            }
+            defer { closedir(dir) }
+            let url = Self.url(root, parts)
+            var names: [String] = []
+            while let entry = readdir(dir) {
+                let name = withUnsafeBytes(of: entry.pointee.d_name) { String(decoding: $0.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self) }
+                if !name.hasPrefix("."), !CredentialPaths.refuses(url.appending(component: name)) { names.append(name) }
+            }
+            return Self.json(["entries": names.sorted()])
+        case "exists":
+            guard let (root, parts) = try? place(raw) else { return Self.json(["exists": false]) }
+            let fd = Self.open(root, parts, O_RDONLY | O_NONBLOCK)
+            if fd >= 0 { Darwin.close(fd) }
+            return Self.json(["exists": fd >= 0])
+        case "mkdir":
+            let (root, parts) = try place(raw)
+            var dir = Self.open(root, [String](), O_RDONLY)
+            for part in parts where dir >= 0 {
+                let made = mkdirat(dir, part, 0o755) == 0 || errno == EEXIST
+                let next = made ? openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1
+                Darwin.close(dir)
+                dir = next
+            }
+            guard dir >= 0 else { throw Self.failure(raw) }
+            Darwin.close(dir)
+            return Self.json(["path": Self.url(root, parts).path])
+        case "unlink":
+            guard let (root, parts) = try? place(raw, in: [scratch]), let name = parts.last else {
+                throw AgentFailure("Agents only delete files in scratch.")
+            }
+            let dir = Self.open(root, parts.dropLast(), O_RDONLY | O_DIRECTORY)
+            guard dir >= 0 else { throw Self.failure(raw) }
+            defer { Darwin.close(dir) }
+            var info = stat()
+            guard fstatat(dir, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                unlinkat(dir, name, info.st_mode & S_IFMT == S_IFDIR ? AT_REMOVEDIR : 0) == 0
+            else { throw Self.failure(raw) }
+            return "{}"
+        default:
+            throw AgentFailure("Unknown fs operation \(op).")
+        }
+    }
 
-          function utf8Decode(bytes) {
-            let out = '';
-            for (let i = 0; i < bytes.length;) {
-              const b0 = bytes[i++];
-              if (b0 < 0x80) out += String.fromCharCode(b0);
-              else if ((b0 & 0xE0) === 0xC0) out += String.fromCharCode(((b0 & 0x1F) << 6) | (bytes[i++] & 0x3F));
-              else if ((b0 & 0xF0) === 0xE0) out += String.fromCharCode(((b0 & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F));
-              else {
-                const cp = (((b0 & 0x07) << 18) | ((bytes[i++] & 0x3F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F)) - 0x10000;
-                out += String.fromCharCode(0xD800 + (cp >> 10), 0xDC00 + (cp & 0x3FF));
-              }
-            }
-            return out;
-          }
+    private static func json(_ value: Any) -> String {
+        (try? JSONSerialization.data(withJSONObject: value)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
 
-          class Buffer extends Uint8Array {
-            static from(input, encoding = 'utf8') {
-              if (input instanceof Uint8Array) return new Buffer(input);
-              if (input instanceof ArrayBuffer) return new Buffer(new Uint8Array(input));
-              if (Array.isArray(input)) return new Buffer(input);
-              const str = String(input);
-              if (encoding === 'base64') return new Buffer(base64ToBytes(str));
-              if (encoding === 'hex') {
-                const clean = str.replace(/[^0-9a-f]/gi, '');
-                const out = new Buffer(clean.length >> 1);
-                for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.substr(i * 2, 2), 16);
-                return out;
-              }
-              return new Buffer(utf8Encode(str));
-            }
-            static alloc(size, fill = 0) {
-              const b = new Buffer(size);
-              if (fill) b.fill(fill);
-              return b;
-            }
-            static concat(list) {
-              const total = list.reduce((a, b) => a + b.length, 0);
-              const out = new Buffer(total);
-              let off = 0;
-              for (const b of list) { out.set(b, off); off += b.length; }
-              return out;
-            }
-            static isBuffer(x) { return x instanceof Buffer || x instanceof Uint8Array; }
-            toString(encoding = 'utf8') {
-              if (encoding === 'base64') return bytesToBase64(this);
-              if (encoding === 'hex') return Array.from(this, b => b.toString(16).padStart(2, '0')).join('');
-              return utf8Decode(this);
-            }
-          }
-          globalThis.Buffer = Buffer;
-
-          // --- Console & Timers ---
-          function formatValue(v) {
-            if (typeof v === 'string') return v;
-            if (v === undefined) return 'undefined';
-            if (v === null) return 'null';
-            if (v instanceof Error) return v.stack || v.message || String(v);
-            if (v && typeof v === 'object' && typeof v.toString === 'function' && v.toString !== Object.prototype.toString) {
-              const s = v.toString();
-              if (s !== '[object Object]') return s;
-            }
-            try { return JSON.stringify(v, null, 2); } catch { return String(v); }
-          }
-
-          globalThis.console = {
-            log: (...a) => __artemisLog('log', a.map(formatValue).join(' ')),
-            info: (...a) => __artemisLog('info', a.map(formatValue).join(' ')),
-            warn: (...a) => __artemisLog('warn', a.map(formatValue).join(' ')),
-            error: (...a) => __artemisLog('error', a.map(formatValue).join(' ')),
-            dir: (v) => __artemisLog('log', formatValue(v)),
+    private static let prelude = #"""
+        (() => {
+          const show = v => { try { return typeof v === 'string' ? v : JSON.stringify(v, null, 2) ?? String(v); } catch { return String(v); } };
+          const failure = e => String(e?.stack ? `${e}\n${e.stack}` : e);
+          const ask = (fn, ...a) => new Promise((resolve, reject) => fn(...a, resolve, e => reject(new Error(e))));
+          const fsCall = (op, args) => { const r = JSON.parse(__fs(op, JSON.stringify(args))); if (r.error) throw new Error(r.error); return r; };
+          globalThis.console = Object.fromEntries(['log', 'info', 'warn', 'error', 'debug'].map(l => [l, (...a) => __log(l, a.map(show).join(' '))]));
+          globalThis.setTimeout = (fn, ms = 0, ...a) => {
+            const id = __timer(() => fn(...a), ms);
+            if (!id) throw new Error('A run keeps at most 1000 timers.');
+            return id;
           };
-          globalThis.setTimeout = (fn, ms = 0, ...args) => __artemisSetTimeout(() => fn(...args), ms);
-          globalThis.clearTimeout = (id) => __artemisClearTimeout(id);
-          globalThis.sleep = (ms) => new Promise(r => setTimeout(r, ms));
-
-          // --- Bridge Promise helper ---
-          function callBridge(op, args = {}) {
-            return new Promise((resolve, reject) => {
-              __artemisBridge(op, JSON.stringify(args), (raw) => {
-                try { resolve(JSON.parse(raw)); } catch { resolve(raw); }
-              }, (err) => reject(new Error(String(err))));
-            });
-          }
-
-          // --- Display ---
-          globalThis.display = (input, mimeType = 'image/png') => {
-            let payload = '';
-            let mime = mimeType;
-            if (typeof input === 'string') {
-              payload = input;
-            } else if (input instanceof Uint8Array) {
-              payload = bytesToBase64(input);
-            } else if (input instanceof ArrayBuffer) {
-              payload = bytesToBase64(new Uint8Array(input));
-            } else if (input && typeof input === 'object') {
-              if (typeof input.dataUrl === 'string') payload = input.dataUrl;
-              else if (typeof input.base64 === 'string') { payload = input.base64; mime = input.mimeType || mime; }
-              else if (typeof input.data === 'string') { payload = input.data; mime = input.mimeType || mime; }
-              else if (input.bytes instanceof Uint8Array) { payload = bytesToBase64(input.bytes); mime = input.mimeType || mime; }
-            }
-            const err = __artemisDisplay(payload, mime);
-            if (err) throw new Error(err);
+          globalThis.clearTimeout = id => __clear(id);
+          globalThis.sleep = ms => new Promise(r => setTimeout(r, ms));
+          globalThis.call = async (tool, args = {}) => ask(__tool, String(tool), JSON.stringify(args));
+          globalThis.fetch = async (url, init = {}) => {
+            const r = JSON.parse(await ask(__fetch, String(url), JSON.stringify(init)));
+            const { text, ...rest } = r;
+            return { ...rest, ok: r.status >= 200 && r.status < 300, json: async () => JSON.parse(text), text: async () => text };
           };
-
-          // --- Path ---
-          const path = {
-            isAbsolute: (p) => String(p).startsWith('/'),
-            normalize: (p) => {
-              const abs = String(p).startsWith('/');
-              const parts = String(p).split('/').filter(Boolean);
-              const out = [];
-              for (const part of parts) {
-                if (part === '.') continue;
-                if (part === '..') { if (out.length && out[out.length - 1] !== '..') out.pop(); else if (!abs) out.push('..'); }
-                else out.push(part);
-              }
-              return (abs ? '/' : '') + out.join('/') || (abs ? '/' : '.');
-            },
-            join: (...parts) => path.normalize(parts.filter(Boolean).join('/')),
-            resolve: (...parts) => {
-              let acc = globalThis.pwd;
-              for (const p of parts) {
-                if (!p) continue;
-                acc = String(p).startsWith('/') ? String(p) : acc + '/' + String(p);
-              }
-              return path.normalize(acc);
-            },
-            dirname: (p) => {
-              const n = path.normalize(p);
-              const idx = n.lastIndexOf('/');
-              return idx <= 0 ? (n.startsWith('/') ? '/' : '.') : n.slice(0, idx);
-            },
-            basename: (p, ext) => {
-              const n = path.normalize(p).replace(/\/+$/, '');
-              const base = n.slice(n.lastIndexOf('/') + 1);
-              return ext && base.endsWith(ext) ? base.slice(0, -ext.length) : base;
-            },
-            extname: (p) => {
-              const b = path.basename(p);
-              const idx = b.lastIndexOf('.');
-              return idx > 0 ? b.slice(idx) : '';
-            },
+          globalThis.fs = {
+            readFile: (path, encoding = 'utf8') => fsCall('read', { path, encoding }).data,
+            writeFile: (path, data, encoding = 'utf8') => fsCall('write', { path, data: String(data), encoding }).path,
+            readdir: path => fsCall('list', { path }).entries,
+            exists: path => fsCall('exists', { path }).exists,
+            mkdir: path => fsCall('mkdir', { path }).path,
+            unlink: path => { fsCall('unlink', { path }); },
           };
-          globalThis.path = path;
-
-          // --- Sandboxed fs ---
-          function fsCall(op, args) {
-            const res = JSON.parse(__artemisFS(op, JSON.stringify(args)));
-            if (res.error) throw new Error(res.error);
-            return res;
-          }
-          const fs = {
-            readFileSync: (p, enc) => {
-              const buf = Buffer.from(fsCall('readFile', { path: p }).base64, 'base64');
-              return enc ? buf.toString(typeof enc === 'string' ? enc : enc.encoding || 'utf8') : buf;
-            },
-            readFile: async (p, enc) => fs.readFileSync(p, enc),
-            writeFileSync: (p, data) => {
-              if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
-                const buf = data instanceof Uint8Array ? data : new Uint8Array(data);
-                return fsCall('writeFile', { path: p, base64: bytesToBase64(buf) });
-              }
-              return fsCall('writeFile', { path: p, text: String(data) });
-            },
-            writeFile: async (p, data) => fs.writeFileSync(p, data),
-            mkdirSync: (p, opts) => fsCall('mkdir', { path: p, recursive: opts?.recursive ?? true }),
-            mkdir: async (p, opts) => fs.mkdirSync(p, opts),
-            statSync: (p) => fsCall('stat', { path: p }),
-            stat: async (p) => fs.statSync(p),
-            readdirSync: (p) => fsCall('readdir', { path: p }).entries,
-            readdir: async (p) => fs.readdirSync(p),
-            unlinkSync: (p) => fsCall('unlink', { path: p }),
-            unlink: async (p) => fs.unlinkSync(p),
-            existsSync: (p) => !!fsCall('exists', { path: p }).exists,
-          };
-          globalThis.fs = fs;
-
-          // --- Cookie-backed fetch ---
-          globalThis.fetch = (url, init = {}) => {
-            const opts = {
-              method: init.method || 'GET',
-              headers: init.headers || {},
-              credentials: init.credentials || 'include',
-              timeoutMs: init.timeoutMs || 30000,
-              tabId: globalThis.page?.id || null,
-            };
-            if (init.body !== undefined && init.body !== null) {
-              if (init.body instanceof Uint8Array) opts.bodyBase64 = bytesToBase64(init.body);
-              else if (init.body instanceof ArrayBuffer) opts.bodyBase64 = bytesToBase64(new Uint8Array(init.body));
-              else opts.body = String(init.body);
-            }
-            return new Promise((resolve, reject) => {
-              __artemisFetch(String(url), JSON.stringify(opts), (raw) => {
-                const res = JSON.parse(raw);
-                const bytes = Buffer.from(res.bodyBase64 || '', 'base64');
-                const hdrs = res.headers || {};
-                resolve({
-                  ok: !!res.ok,
-                  status: res.status,
-                  statusText: res.statusText || '',
-                  url: res.url || String(url),
-                  headers: {
-                    get: (k) => hdrs[String(k).toLowerCase()] ?? null,
-                    has: (k) => String(k).toLowerCase() in hdrs,
-                    entries: () => Object.entries(hdrs),
-                    toObject: () => ({ ...hdrs }),
-                  },
-                  text: async () => bytes.toString('utf8'),
-                  json: async () => JSON.parse(bytes.toString('utf8')),
-                  arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
-                  bytes: async () => bytes,
-                });
-              }, (err) => reject(new Error(String(err))));
-            });
-          };
-
-          // --- Playwright-style Locator & Page ---
-          class Locator {
-            constructor(page, steps) {
-              this._page = page;
-              this._steps = steps;
-            }
-            locator(selector) { return new Locator(this._page, [...this._steps, { kind: 'css', value: selector }]); }
-            first() { return new Locator(this._page, [...this._steps, { kind: 'first' }]); }
-            last() { return new Locator(this._page, [...this._steps, { kind: 'last' }]); }
-            nth(index) { return new Locator(this._page, [...this._steps, { kind: 'nth', index }]); }
-
-            async _uid() {
-              const res = await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'uid' });
-              return res.value;
-            }
-            async click(opts = {}) {
-              const uid = await this._uid();
-              return callBridge('click', { tab: this._page.id, uid, button: opts.button, clickCount: opts.clickCount, modifiers: opts.modifiers, mode: opts.mode });
-            }
-            async dblclick(opts = {}) {
-              return this.click({ ...opts, clickCount: 2 });
-            }
-            async hover(opts = {}) {
-              const uid = await this._uid();
-              return callBridge('hover', { tab: this._page.id, uid, mode: opts.mode });
-            }
-            async fill(value, opts = {}) {
-              const uid = await this._uid();
-              return callBridge('fill', { tab: this._page.id, uid, value: String(value), mode: opts.mode });
-            }
-            async clear() {
-              return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'clear' });
-            }
-            async type(text, opts = {}) {
-              await this.focus();
-              return callBridge('type_text', { tab: this._page.id, text: String(text), mode: opts.mode });
-            }
-            async pressSequentially(text, opts = {}) { return this.type(text, opts); }
-            async press(key, opts = {}) {
-              await this.focus();
-              return callBridge('press_key', { tab: this._page.id, key: String(key), modifiers: opts.modifiers || [], mode: opts.mode });
-            }
-            async selectOption(value) {
-              const v = Array.isArray(value) ? value[0] : (typeof value === 'object' && value ? (value.value ?? value.label ?? '') : value);
-              return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'selectOption', arg: String(v ?? '') });
-            }
-            async check() { return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'check' }); }
-            async uncheck() { return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'uncheck' }); }
-            async setChecked(checked) { return checked ? this.check() : this.uncheck(); }
-            async focus() { return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'focus' }); }
-            async blur() { return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'blur' }); }
-            async scrollIntoViewIfNeeded() { return callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'scrollIntoView' }); }
-            async setInputFiles(files) {
-              const paths = (Array.isArray(files) ? files : [files]).map(p => path.resolve(String(p)));
-              const uid = await this._uid();
-              return callBridge('upload_files', { tab: this._page.id, uid, paths });
-            }
-            async innerText() { return (await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'innerText' })).value; }
-            async textContent() { return (await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'textContent' })).value; }
-            async inputValue() { return (await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'inputValue' })).value; }
-            async getAttribute(name) { return (await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'getAttribute', arg: String(name) })).value; }
-            async boundingBox() { return (await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'boundingBox' })).value; }
-            async screenshot(opts = {}) {
-              const uid = await this._uid();
-              return this._page.screenshot({ ...opts, uid });
-            }
-            async count() { return Number((await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'count' })).value); }
-            async isVisible() { return !!(await callBridge('locator', { tab: this._page.id, steps: this._steps, op: 'isVisible' })).value; }
-            async waitFor(opts = {}) {
-              const timeoutMs = opts.timeout ?? 10000;
-              const deadline = Date.now() + timeoutMs;
-              while (Date.now() < deadline) {
-                if (await this.isVisible()) return;
-                await sleep(150);
-              }
-              throw new Error('Timed out waiting for locator.');
-            }
-          }
-
-          class Page {
-            constructor(id, owned = false) {
-              this.id = id;
-              this.owned = owned;
-              this.keyboard = {
-                type: (text, opts = {}) => callBridge('type_text', { tab: this.id, text: String(text), mode: opts.mode }),
-                insertText: (text) => callBridge('type_text', { tab: this.id, text: String(text), mode: 'native' }),
-                press: (key, opts = {}) => callBridge('press_key', { tab: this.id, key: String(key), modifiers: opts.modifiers || [], mode: opts.mode }),
-                down: (key) => callBridge('keyboard_action', { tab: this.id, action: 'down', key: String(key) }),
-                up: (key) => callBridge('keyboard_action', { tab: this.id, action: 'up', key: String(key) }),
-              };
-              this.mouse = {
-                move: (x, y) => callBridge('mouse_action', { tab: this.id, action: 'move', x, y }),
-                click: (x, y, opts = {}) => callBridge('mouse_action', { tab: this.id, action: 'click', x, y, button: opts.button, clickCount: opts.clickCount }),
-                dblclick: (x, y, opts = {}) => callBridge('mouse_action', { tab: this.id, action: 'click', x, y, button: opts.button, clickCount: 2 }),
-                down: (opts = {}) => callBridge('mouse_action', { tab: this.id, action: 'down', x: opts.x, y: opts.y, button: opts.button }),
-                up: (opts = {}) => callBridge('mouse_action', { tab: this.id, action: 'up', x: opts.x, y: opts.y, button: opts.button }),
-                wheel: (dx, dy) => callBridge('mouse_action', { tab: this.id, action: 'wheel', dx, dy }),
-              };
-            }
-            async goto(url, opts = {}) { return callBridge('navigate', { tab: this.id, url: String(url) }); }
-            async reload() { return callBridge('navigate', { tab: this.id, action: 'reload' }); }
-            async goBack() { return callBridge('navigate', { tab: this.id, action: 'back' }); }
-            async goForward() { return callBridge('navigate', { tab: this.id, action: 'forward' }); }
-            async title() { return (await callBridge('tab_info', { tab: this.id })).title; }
-            async url() { return (await callBridge('tab_info', { tab: this.id })).url; }
-            async content() { return (await callBridge('page_content', { tab: this.id })).html; }
-            async bringToFront() { return callBridge('show_tab', { tab: this.id }); }
-            locator(selector) { return new Locator(this, [{ kind: 'css', value: String(selector) }]); }
-            getByText(text, opts = {}) { return new Locator(this, [{ kind: 'text', value: String(text), exact: !!opts.exact }]); }
-            getByRole(role, opts = {}) { return new Locator(this, [{ kind: 'role', value: String(role), name: opts.name, exact: !!opts.exact }]); }
-            getByLabel(text) { return new Locator(this, [{ kind: 'label', value: String(text) }]); }
-            getByPlaceholder(text) { return new Locator(this, [{ kind: 'placeholder', value: String(text) }]); }
-            getByTestId(id) { return new Locator(this, [{ kind: 'testid', value: String(id) }]); }
-            async evaluate(fn, arg) {
-              const src = typeof fn === 'function'
-                ? (arg === undefined ? `(${fn.toString()})` : `() => (${fn.toString()})(${JSON.stringify(arg)})`)
-                : `() => (${String(fn)})`;
-              const res = await callBridge('evaluate_script', { tab: this.id, function: src });
-              try { return JSON.parse(res.text); } catch { return res.text; }
-            }
-            async screenshot(opts = {}) {
-              const res = await callBridge('screenshot', {
-                tab: this.id,
-                fullPage: !!opts.fullPage,
-                uid: opts.uid,
-                selector: opts.selector,
-                format: opts.type || opts.format || 'png',
-                quality: opts.quality,
-                maxWidth: opts.maxWidth,
-                path: opts.path ? path.resolve(opts.path) : undefined,
-              });
-              if (res.data) {
-                const buf = Buffer.from(res.data, 'base64');
-                buf.base64 = res.data;
-                buf.mimeType = res.mimeType || 'image/png';
-                buf.dataUrl = `data:${buf.mimeType};base64,${res.data}`;
-                return buf;
-              }
-              return res;
-            }
-            async pdf(opts = {}) {
-              const res = await callBridge('pdf', {
-                tab: this.id,
-                path: opts.path ? path.resolve(opts.path) : undefined,
-                transparent: !!opts.transparent,
-              });
-              if (res.data) return Buffer.from(res.data, 'base64');
-              return res;
-            }
-            async setViewportSize(size) {
-              return callBridge('set_viewport', { tab: this.id, width: size.width, height: size.height });
-            }
-            async waitForLoadState(state = 'load', opts = {}) {
-              return callBridge('wait_for', { tab: this.id, loadState: state, timeout_ms: opts.timeout ?? 15000 });
-            }
-            async waitForURL(pattern, opts = {}) {
-              const timeoutMs = opts.timeout ?? 15000;
-              const deadline = Date.now() + timeoutMs;
-              while (Date.now() < deadline) {
-                const cur = await this.url();
-                const ok = pattern instanceof RegExp ? pattern.test(cur) : (typeof pattern === 'function' ? !!pattern(cur) : String(cur).includes(String(pattern)));
-                if (ok) return cur;
-                await sleep(150);
-              }
-              throw new Error(`Timed out waiting for URL matching ${pattern}`);
-            }
-            async waitForSelector(selector, opts = {}) {
-              return callBridge('wait_for', { tab: this.id, selector: String(selector), timeout_ms: opts.timeout ?? 10000 });
-            }
-            async waitForText(text, opts = {}) {
-              return callBridge('wait_for', { tab: this.id, text: String(text), timeout_ms: opts.timeout ?? 10000 });
-            }
-            async waitForEvent(event, opts = {}) {
-              if (event === 'download') {
-                return callBridge('wait_for_download', {
-                  tab: this.id,
-                  path: opts.path ? path.resolve(opts.path) : undefined,
-                  timeout_ms: opts.timeout ?? 30000,
-                });
-              }
-              if (event === 'dialog') {
-                const deadline = Date.now() + (opts.timeout ?? 10000);
-                while (Date.now() < deadline) {
-                  const st = await callBridge('handle_dialog', { tab: this.id, action: 'status' });
-                  if (st.pending) return st.pending;
-                  await sleep(100);
-                }
-                throw new Error('Timed out waiting for dialog event.');
-              }
-              throw new Error(`Unsupported page event: ${event}`);
-            }
-          }
-
-          // --- Session tab registry & Aside-compatible globals ---
-          globalThis.tabs = [];
-          globalThis.page = null;
-
-          function registerPage(id, owned) {
-            let existing = globalThis.tabs.find(t => t.id === id);
-            if (!existing) {
-              existing = new Page(id, owned);
-              globalThis.tabs.push(existing);
-            }
-            globalThis.page = existing;
-            return existing;
-          }
-
-          globalThis.listSpaces = () => callBridge('list_spaces', {});
-          globalThis.listBrowserTabs = (space) => callBridge('list_tabs', space ? { space } : {});
-          globalThis.attachBrowserTab = async (id) => {
-            const info = await callBridge('tab_info', { tab: String(id) });
-            return registerPage(info.id, false);
-          };
-          globalThis.attachActiveBrowserTab = async () => {
-            const list = await callBridge('list_tabs', {});
-            const active = list.find(t => t.selected) || list[0];
-            if (!active) throw new Error('No tabs are available in shared spaces.');
-            return registerPage(active.id, false);
-          };
-          globalThis.getTabByTargetId = async (id) => {
-            const existing = globalThis.tabs.find(t => t.id === id);
-            return existing || globalThis.attachBrowserTab(id);
-          };
-          globalThis.openTab = async (url, opts = {}) => {
-            const res = await callBridge('open_tab', {
-              url: String(url),
-              space: opts.space,
-              show: !!opts.show,
-            });
-            return registerPage(res.id, true);
-          };
-          globalThis.closeTab = async (target) => {
-            const id = typeof target === 'string' ? target : target?.id;
-            if (!id) throw new Error('closeTab requires a Page or tab id.');
-            const idx = globalThis.tabs.findIndex(t => t.id === id);
-            const entry = idx >= 0 ? globalThis.tabs[idx] : null;
-            if (idx >= 0) globalThis.tabs.splice(idx, 1);
-            if (globalThis.page?.id === id) globalThis.page = globalThis.tabs[globalThis.tabs.length - 1] || null;
-            if (entry && !entry.owned) {
-              return { detached: true, closed: false, id };
-            }
-            await callBridge('close_tab', { tab: id });
-            return { detached: true, closed: true, id };
-          };
-          globalThis.snapshot = async (p = globalThis.page, opts = {}) => {
-            if (!p) throw new Error('No active page; call openTab() or attachActiveBrowserTab() first.');
-            const res = await callBridge('snapshot_pair', {
-              tab: p.id,
-              interactive: opts.interactive,
-              showHidden: opts.showHidden,
-              ref: opts.ref,
-              selector: opts.selector,
-              maxBytes: opts.maxBytes ?? 16384,
-            });
-            return {
-              tree: res.tree,
-              diff: res.diff,
-              toString() { return this.diff; },
-            };
-          };
-          globalThis.annotatedScreenshot = async (p = globalThis.page, opts = {}) => {
-            if (!p) throw new Error('No active page; call openTab() or attachActiveBrowserTab() first.');
-            const res = await callBridge('annotated_screenshot', {
-              tab: p.id,
-              fullPage: !!opts.fullPage,
-              format: opts.type || opts.format || 'png',
-              quality: opts.quality,
-              maxWidth: opts.maxWidth,
-              path: opts.path ? path.resolve(opts.path) : undefined,
-            });
-            if (res.data) {
-              const buf = Buffer.from(res.data, 'base64');
-              buf.base64 = res.data;
-              buf.mimeType = res.mimeType || 'image/png';
-              buf.dataUrl = `data:${buf.mimeType};base64,${res.data}`;
-              return buf;
-            }
-            return res;
-          };
-
-          // --- Top-level binding persistence & last-expression return ---
-          const RESERVED = new Set([
-            'var', 'let', 'const', 'function', 'async', 'class', 'if', 'for', 'while', 'do',
-            'switch', 'try', 'throw', 'return', 'break', 'continue', 'debugger', 'import', 'export'
-          ]);
-
-          function scanTopLevel(code) {
-            const decls = new Set();
-            const statements = [];
-            let i = 0, n = code.length, depth = 0, stmtStart = 0;
-            const isIdStart = c => /[A-Za-z_$]/.test(c);
-            const isIdPart = c => /[A-Za-z0-9_$]/.test(c);
-
-            function skipWSAndComments() {
-              while (i < n) {
-                const c = code[i];
-                if (/\s/.test(c)) { i++; continue; }
-                if (c === '/' && code[i + 1] === '/') { while (i < n && code[i] !== '\n') i++; continue; }
-                if (c === '/' && code[i + 1] === '*') { i += 2; while (i + 1 < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i += 2; continue; }
-                break;
-              }
-            }
-
-            function readWord() {
-              const start = i;
-              if (i < n && isIdStart(code[i])) {
-                i++;
-                while (i < n && isIdPart(code[i])) i++;
-              }
-              return code.slice(start, i);
-            }
-
-            function skipString(q) {
-              i++;
-              while (i < n) {
-                if (code[i] === '\\') { i += 2; continue; }
-                if (code[i] === q) { i++; return; }
-                i++;
-              }
-            }
-
-            function skipTemplate() {
-              i++;
-              while (i < n) {
-                if (code[i] === '\\') { i += 2; continue; }
-                if (code[i] === '`') { i++; return; }
-                if (code[i] === '$' && code[i + 1] === '{') {
-                  i += 2;
-                  let td = 1;
-                  while (i < n && td > 0) {
-                    const ch = code[i];
-                    if (ch === "'" || ch === '"') { skipString(ch); continue; }
-                    if (ch === '`') { skipTemplate(); continue; }
-                    if (ch === '{') td++;
-                    else if (ch === '}') td--;
-                    i++;
-                  }
-                  continue;
-                }
-                i++;
-              }
-            }
-
-            function collectPatternNames(src) {
-              const names = [];
-              let p = 0;
-              const len = src.length;
-              const skipW = () => { while (p < len && /\s/.test(src[p])) p++; };
-              const readW = () => {
-                skipW();
-                const s = p;
-                if (p < len && isIdStart(src[p])) { p++; while (p < len && isIdPart(src[p])) p++; }
-                return src.slice(s, p);
-              };
-              function parsePat() {
-                skipW();
-                if (p >= len) return;
-                const ch = src[p];
-                if (ch === '{') {
-                  p++;
-                  while (p < len) {
-                    skipW();
-                    if (src[p] === '}') { p++; break; }
-                    if (src[p] === '.' && src.slice(p, p + 3) === '...') { p += 3; const w = readW(); if (w) names.push(w); }
-                    else {
-                      const key = readW();
-                      skipW();
-                      if (src[p] === ':') { p++; parsePat(); }
-                      else if (key) names.push(key);
-                    }
-                    skipW();
-                    if (src[p] === '=') {
-                      p++;
-                      let d = 0;
-                      while (p < len && !(d === 0 && (src[p] === ',' || src[p] === '}'))) {
-                        if ('([{'.includes(src[p])) d++;
-                        else if (')]}'.includes(src[p])) d--;
-                        p++;
-                      }
-                    }
-                    skipW();
-                    if (src[p] === ',') p++;
-                  }
-                } else if (ch === '[') {
-                  p++;
-                  while (p < len) {
-                    skipW();
-                    if (src[p] === ']') { p++; break; }
-                    if (src[p] === ',') { p++; continue; }
-                    if (src[p] === '.' && src.slice(p, p + 3) === '...') { p += 3; }
-                    parsePat();
-                    skipW();
-                    if (src[p] === '=') {
-                      p++;
-                      let d = 0;
-                      while (p < len && !(d === 0 && (src[p] === ',' || src[p] === ']'))) {
-                        if ('([{'.includes(src[p])) d++;
-                        else if (')]}'.includes(src[p])) d--;
-                        p++;
-                      }
-                    }
-                    skipW();
-                    if (src[p] === ',') p++;
-                  }
-                } else {
-                  const w = readW();
-                  if (w) names.push(w);
-                }
-              }
-              parsePat();
-              return names;
-            }
-
-            let transformed = '';
-            let lastCopy = 0;
-
-            while (i < n) {
-              const ch = code[i];
-              if (ch === "'" || ch === '"') { skipString(ch); continue; }
-              if (ch === '`') { skipTemplate(); continue; }
-              if (ch === '/' && code[i + 1] === '/') { while (i < n && code[i] !== '\n') i++; continue; }
-              if (ch === '/' && code[i + 1] === '*') { i += 2; while (i + 1 < n && !(code[i] === '*' && code[i + 1] === '/')) i++; i += 2; continue; }
-
-              if (depth === 0 && (ch === ';' || ch === '\n')) {
-                const slice = code.slice(stmtStart, i).trim();
-                if (slice) statements.push({ start: stmtStart, end: i, text: slice });
-                i++;
-                stmtStart = i;
-                continue;
-              }
-              if (ch === '{' || ch === '(' || ch === '[') { depth++; i++; continue; }
-              if (ch === '}' || ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); i++; continue; }
-
-              if (depth === 0 && isIdStart(ch)) {
-                const prevNonWS = code.slice(stmtStart, i).trim();
-                const wordStart = i;
-                const word = readWord();
-                if (!prevNonWS && (word === 'const' || word === 'let' || word === 'var')) {
-                  // preserve exact character length so statement offsets remain valid
-                  const replacement = word === 'const' ? 'var  ' : 'var';
-                  transformed += code.slice(lastCopy, wordStart) + replacement;
-                  lastCopy = i;
-                  const saved = i;
-                  // collect all declarator names in `let a = 1, b = 2`
-                  while (i < n) {
-                    skipWSAndComments();
-                    const patStart = i;
-                    let pd = 0;
-                    while (i < n) {
-                      const c2 = code[i];
-                      if (pd === 0 && (c2 === '=' || c2 === ',' || c2 === ';' || c2 === '\n')) break;
-                      if ('([{'.includes(c2)) pd++;
-                      else if (')]}'.includes(c2)) pd = Math.max(0, pd - 1);
-                      i++;
-                    }
-                    const pat = code.slice(patStart, i).trim();
-                    for (const nm of collectPatternNames(pat)) decls.add(nm);
-                    if (i < n && code[i] === '=') {
-                      i++;
-                      let vd = 0;
-                      while (i < n) {
-                        const c3 = code[i];
-                        if (c3 === "'" || c3 === '"') { skipString(c3); continue; }
-                        if (c3 === '`') { skipTemplate(); continue; }
-                        if (vd === 0 && (c3 === ',' || c3 === ';' || c3 === '\n')) break;
-                        if ('([{'.includes(c3)) vd++;
-                        else if (')]}'.includes(c3)) vd = Math.max(0, vd - 1);
-                        i++;
-                      }
-                    }
-                    if (i < n && code[i] === ',') { i++; continue; }
-                    break;
-                  }
-                  i = saved;
-                  continue;
-                }
-                if (!prevNonWS && word === 'class') {
-                  const saved = i;
-                  skipWSAndComments();
-                  const nm = readWord();
-                  if (nm) {
-                    decls.add(nm);
-                    // turn top-level class declaration into function-scoped var binding
-                    transformed += code.slice(lastCopy, wordStart) + `var ${nm} = class`;
-                    lastCopy = wordStart + 5;
-                  }
-                  i = saved;
-                  continue;
-                }
-                if (!prevNonWS && word === 'function') {
-                  const saved = i;
-                  skipWSAndComments();
-                  if (code[i] === '*') { i++; skipWSAndComments(); }
-                  const nm = readWord();
-                  if (nm) decls.add(nm);
-                  i = saved;
-                  continue;
-                }
-                if (!prevNonWS && word === 'async') {
-                  const saved = i;
-                  skipWSAndComments();
-                  const next = readWord();
-                  if (next === 'function') {
-                    skipWSAndComments();
-                    const nm = readWord();
-                    if (nm) decls.add(nm);
-                  }
-                  i = saved;
-                  continue;
-                }
-                continue;
-              }
-              i++;
-            }
-            const tail = code.slice(stmtStart).trim();
-            if (tail) statements.push({ start: stmtStart, end: n, text: tail });
-            transformed += code.slice(lastCopy);
-            return { transformed, decls: [...decls], statements };
-          }
-
-          const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
-
-          globalThis.__artemisRunRepl = function(code, done) {
-            const { transformed, decls } = scanTopLevel(code);
-            // rescan transformed statements so offsets match even after class rewriting
-            const { statements } = scanTopLevel(transformed);
-            const exportsCode = decls.map(nm => `try { if (typeof ${nm} !== 'undefined') globalThis[${JSON.stringify(nm)}] = ${nm}; } catch {}`).join('\n');
-            let body = transformed;
-            const last = statements[statements.length - 1];
-            if (last) {
-              const firstWord = (last.text.match(/^([A-Za-z_$][A-Za-z0-9_$]*)/) || [])[1] || '';
-              const looksLikeExpr = !RESERVED.has(firstWord) && !last.text.startsWith('{');
-              if (looksLikeExpr) {
-                const candidate = transformed.slice(0, last.start) + '\nreturn (' + transformed.slice(last.start, last.end) + ');\n' + transformed.slice(last.end);
-                try {
-                  new AsyncFunction(`try {\n${candidate}\n} finally {\n${exportsCode}\n}`);
-                  body = candidate;
-                } catch {}
-              }
-            }
+          globalThis.display = (image, mimeType = 'image/png') => { const e = __display(String(image), mimeType); if (e) throw new Error(e); };
+          globalThis.__settle = (value, done) => Promise.resolve(value).then(v => done(true, v === undefined ? '' : show(v)), e => done(false, failure(e)));
+          const AsyncFunction = (async () => {}).constructor;
+          globalThis.__run = (code, done) => {
             let fn;
-            try {
-              fn = new AsyncFunction(`try {\n${body}\n} finally {\n${exportsCode}\n}`);
-            } catch {
-              try {
-                fn = new AsyncFunction(code);
-              } catch (syntaxErr) {
-                done(false, '', String(syntaxErr.stack || syntaxErr.message || syntaxErr));
-                return;
-              }
-            }
-            Promise.resolve().then(() => fn()).then(
-              (val) => {
-                const text = val === undefined ? '' : formatValue(val);
-                done(true, text, '');
-              },
-              (err) => {
-                done(false, '', String(err?.stack || err?.message || err));
-              }
-            );
+            try { fn = new AsyncFunction(code); } catch (e) { return done(false, failure(e)); }
+            __settle(fn(), done);
           };
         })();
         """#
 }
 
-/// strips Cookie/Authorization headers across HTTP redirects and re-fetches cookies for the target URL
-private nonisolated final class FetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    private let credentials: String
-    private let tabID: String?
-    private let cookieFetcher: @Sendable (URL, String?) async -> [String: String]
-
-    init(
-        credentials: String,
-        tabID: String?,
-        cookieFetcher: @escaping @Sendable (URL, String?) async -> [String: String]
-    ) {
-        self.credentials = credentials
-        self.tabID = tabID
-        self.cookieFetcher = cookieFetcher
-    }
-
-    nonisolated func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        guard let nextURL = request.url,
-            let scheme = nextURL.scheme?.lowercased(),
-            scheme == "http" || scheme == "https"
-        else {
-            completionHandler(nil)
-            return
-        }
-        var updated = request
-        updated.setValue(nil, forHTTPHeaderField: "Cookie")
-        if Self.origin(of: response.url) != Self.origin(of: nextURL) {
-            updated.setValue(nil, forHTTPHeaderField: "Authorization")
-            updated.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
-        }
-        guard credentials != "omit" else {
-            completionHandler(updated)
-            return
-        }
-        let fetcher = cookieFetcher
-        let tabID = self.tabID
-        let baseRequest = updated
-        Task {
-            var redirected = baseRequest
-            let cookieHeaders = await fetcher(nextURL, tabID)
-            for (k, v) in cookieHeaders { redirected.setValue(v, forHTTPHeaderField: k) }
-            completionHandler(redirected)
-        }
-    }
-
-    private static func origin(of url: URL?) -> String {
-        guard let url else { return "" }
-        let scheme = (url.scheme ?? "").lowercased()
-        let host = (url.host() ?? "").lowercased()
-        let port = url.port ?? (scheme == "https" ? 443 : 80)
-        return "\(scheme)://\(host):\(port)"
-    }
+/// after each 0.05 s of running script: true stops it, false checks again 0.05 s on
+private nonisolated func watch(_ context: JSContextRef?, _ info: UnsafeMutableRawPointer?) -> Bool {
+    guard let context, let info, !Unmanaged<AgentRepl.Limits>.fromOpaque(info).takeUnretainedValue().exceeded() else { return true }
+    setExecutionTimeLimit(JSContextGetGroup(context), 0.05, watch, info)
+    return false
 }
+
+@_silgen_name("JSContextGroupSetExecutionTimeLimit")
+private nonisolated func setExecutionTimeLimit(
+    _ group: JSContextGroupRef, _ limit: Double, _ callback: (@convention(c) (JSContextRef?, UnsafeMutableRawPointer?) -> Bool)?,
+    _ info: UnsafeMutableRawPointer?)

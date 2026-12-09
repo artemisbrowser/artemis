@@ -193,33 +193,28 @@ struct FeedbackSheet: View {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
                     Text(note)
                 }
-                .font(.system(size: 13, weight: .medium))
+                .font(.body.weight(.medium))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 6)
                 if let issue {
                     Text("You can follow it, and anyone can add to it, on GitHub.")
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .foregroundStyle(.primary.opacity(0.6))
                         .frame(maxWidth: .infinity)
                     HStack {
                         Button("Close") { tabManager.feedback = nil }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 13))
-                            .foregroundStyle(.primary.opacity(0.6))
+                            .buttonStyle(.glass)
+                            .buttonBorderShape(.capsule)
+                            .controlSize(.large)
                             .keyboardShortcut(.cancelAction)
                         Spacer()
-                        Button {
+                        Button("View on GitHub") {
                             NSWorkspace.shared.open(issue)
                             tabManager.feedback = nil
-                        } label: {
-                            Text("View on GitHub")
-                                .font(.system(size: 13, weight: .semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 7)
-                                .background(Capsule().fill(Color.accentColor.opacity(0.9)))
-                                .foregroundStyle(.white)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
                         .keyboardShortcut(.defaultAction)
                     }
                 }
@@ -229,7 +224,7 @@ struct FeedbackSheet: View {
         }
         .padding(18)
         .frame(width: 400)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
         .animation(Motion.pop, value: draft.phase)
         .onAppear { DispatchQueue.main.async { isWriting = true } }
@@ -238,26 +233,14 @@ struct FeedbackSheet: View {
     @ViewBuilder
     private var form: some View {
         Text("Send Feedback")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.title3.weight(.semibold))
 
-        HStack(spacing: 4) {
-            ForEach(FeedbackDraft.Category.allCases, id: \.self) { category in
-                Button { draft.category = category } label: {
-                    Text(category.rawValue.capitalized)
-                        .font(.system(size: 12, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(.primary.opacity(draft.category == category ? 0.14 : 0)))
-                        .contentShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(draft.category == category ? .isSelected : [])
-            }
-        }
-        .animation(Motion.hover, value: draft.category)
+        GlassSegments(
+            title: "Kind", selection: $draft.category,
+            options: FeedbackDraft.Category.allCases.map { ($0, $0.rawValue.capitalized) }, width: nil)
 
         TextEditor(text: $draft.message)
-            .font(.system(size: 13))
+            .font(.body)
             .scrollContentBackground(.hidden)
             .focused($isWriting)
             .accessibilityLabel(draft.category.prompt)
@@ -267,7 +250,7 @@ struct FeedbackSheet: View {
             .overlay(alignment: .topLeading) {
                 if draft.message.isEmpty {
                     Text(draft.category.prompt)
-                        .font(.system(size: 13))
+                        .font(.body)
                         .foregroundStyle(.primary.opacity(0.35))
                         .padding(.horizontal, 11)
                         .padding(.vertical, 6)
@@ -278,13 +261,13 @@ struct FeedbackSheet: View {
 
         TextField("Email for a reply (optional)", text: $email)
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.body)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(well)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(.red.opacity(emailIsValid ? 0 : 0.6)))
+                RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                    .strokeBorder(.error.opacity(emailIsValid ? 0 : 0.6)))
             .accessibilityHint(emailIsValid ? "" : "Not a valid email address")
 
         VStack(alignment: .leading, spacing: 6) {
@@ -297,7 +280,7 @@ struct FeedbackSheet: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(width: 80)
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
                             .opacity(draft.includesScreenshot ? 1 : 0.35)
                             .accessibilityHidden(true)
                     }
@@ -315,45 +298,39 @@ struct FeedbackSheet: View {
             Toggle("Keep this private", isOn: $draft.keepsPrivate)
         }
         .toggleStyle(.checkbox)
-        .font(.system(size: 12))
+        .font(.callout)
 
         Text(draft.keepsPrivate
             ? "Only the Artemis team will see this."
             : "Your message will be posted publicly on GitHub. Your email, screenshot and page address stay private.")
-            .font(.system(size: 11))
+            .font(.subheadline)
             .foregroundStyle(.primary.opacity(0.55))
             .fixedSize(horizontal: false, vertical: true)
 
         if draft.phase == .refused {
             Label("That couldn’t be sent. Try without the screenshot or diagnostics.", systemImage: "exclamationmark.triangle.fill")
                 .symbolRenderingMode(.multicolor)
-                .font(.system(size: 12))
+                .font(.callout)
         }
 
         HStack {
             Button("Cancel") { tabManager.feedback = nil }
-                .buttonStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary.opacity(0.6))
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
                 .keyboardShortcut(.cancelAction)
             Spacer()
-            Button { draft.send(email: email, from: tabManager) } label: {
-                Text(draft.phase == .sending ? "Sending…" : "Send")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(
-                        Capsule().fill(canSend ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.12)))
-                    .foregroundStyle(canSend ? .white : .primary.opacity(0.4))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.return, modifiers: .command)
+            Button(draft.phase == .sending ? "Sending…" : "Send") { draft.send(email: email, from: tabManager) }
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .keyboardShortcut(.return, modifiers: .command)
             .disabled(!canSend)
         }
         .padding(.top, 2)
     }
 
     private var well: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.primary.opacity(0.06))
+        RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(.primary.opacity(0.06))
     }
 }

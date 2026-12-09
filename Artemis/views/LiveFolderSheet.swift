@@ -114,23 +114,9 @@ struct LiveFolderSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("New Live Folder")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.title3.weight(.semibold))
 
-            HStack(spacing: 4) {
-                ForEach(LiveFolderDraft.Kind.allCases, id: \.self) { kind in
-                    Button { draft.kind = kind } label: {
-                        Text(kind == .github ? "GitHub" : "Feed")
-                            .font(.system(size: 12, weight: .medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(.primary.opacity(draft.kind == kind ? 0.14 : 0)))
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(draft.kind == kind ? .isSelected : [])
-                }
-            }
-            .animation(Motion.hover, value: draft.kind)
+            GlassSegments(title: "Source", selection: $draft.kind, options: [(.github, "GitHub"), (.feed, "Feed")], width: nil)
 
             switch draft.kind {
             case .github: github
@@ -139,30 +125,23 @@ struct LiveFolderSheet: View {
 
             HStack {
                 Button("Cancel") { tabManager.liveFolderDraft = nil }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 13))
-                    .foregroundStyle(.primary.opacity(0.6))
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
                     .keyboardShortcut(.cancelAction)
                 Spacer()
-                Button { draft.create(in: tabManager) } label: {
-                    Text("Create")
-                        .font(.system(size: 13, weight: .semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(
-                            Capsule().fill(
-                                draft.canCreate ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.12)))
-                        .foregroundStyle(draft.canCreate ? .white : .primary.opacity(0.4))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.return, modifiers: .command)
+                Button("Create") { draft.create(in: tabManager) }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+                    .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!draft.canCreate)
             }
             .padding(.top, 2)
         }
         .padding(18)
         .frame(width: 400)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
         .animation(Motion.pop, value: draft.kind)
     }
@@ -179,17 +158,17 @@ struct LiveFolderSheet: View {
             }
         }
         .toggleStyle(.checkbox)
-        .font(.system(size: 12))
+        .font(.callout)
 
         TextField("Only this repository, as owner/name (optional)", text: $draft.repo)
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.body)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(well)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(.red.opacity(draft.repoFilter == "" ? 0.6 : 0)))
+                RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                    .strokeBorder(.error.opacity(draft.repoFilter == "" ? 0.6 : 0)))
 
         note("Uses this space’s GitHub sign-in. Pull requests stay until they merge or close.")
     }
@@ -199,7 +178,7 @@ struct LiveFolderSheet: View {
         HStack(spacing: 6) {
             TextField("Feed or page address", text: $draft.address)
                 .textFieldStyle(.plain)
-                .font(.system(size: 13))
+                .font(.body)
                 .focused($addressFocused)
                 .onSubmit { find() }
                 .padding(.horizontal, 10)
@@ -225,10 +204,10 @@ struct LiveFolderSheet: View {
                                     .foregroundStyle(picked ? Color.accentColor : .primary.opacity(0.4))
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(feed.title.isEmpty ? (feed.url.host() ?? "") : feed.title)
-                                        .font(.system(size: 13))
+                                        .font(.body)
                                         .lineLimit(1)
                                     Text(feed.url.absoluteString)
-                                        .font(.system(size: 11))
+                                        .font(.subheadline)
                                         .foregroundStyle(.primary.opacity(0.5))
                                         .lineLimit(1)
                                         .truncationMode(.middle)
@@ -256,12 +235,12 @@ struct LiveFolderSheet: View {
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
+            .font(.subheadline)
             .foregroundStyle(.primary.opacity(0.55))
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private var well: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.primary.opacity(0.06))
+        RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(.primary.opacity(0.06))
     }
 }

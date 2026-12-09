@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import SwiftUI
+import WebKit
 
 /// main navigation controls: `back`, `forward` and `refresh`/`stop`
 ///
@@ -64,19 +65,40 @@ struct NavigationControls: View {
                 ])
             }
             .tooltip("More")
-        } else {
-            HoverIconButton(
-                tab?.isLoading == true ? "xmark" : "arrow.clockwise",
-                size: tab?.isLoading == true ? 12 : 14,
-                enabled: tab?.url != nil,
-                standalone: true
-            ) {
-                reloadOrStop(tab)
+        } else if let tab, tab.isDevPage {
+            HStack(spacing: 0) {
+                reloadButton(tab, standalone: false)
+                HoverIconButton("chevron.down", size: 9, weight: .heavy, boxSize: SidebarMetrics.glassSide) {
+                    NativeMenu.popUp([
+                        ("Reload", { tab.reload() }),
+                        ("Reload From Origin", { tab.reloadFromOrigin() }),
+                        ("Clear Site Data and Reload", {
+                            Task { await SiteSettingsPanel.clear(WKWebsiteDataStore.allWebsiteDataTypes(), of: tab) }
+                        }),
+                    ])
+                }
+                .frame(width: SidebarMetrics.glassSide / 2)
+                .tooltip("Reload Options")
+                .accessibilityLabel("Reload Options")
             }
-            // ⌘R reloads; stopping has no shortcut
-            .tooltip(
-                tab?.isLoading == true ? "Stop loading" : "Reload", keys: tab?.isLoading == true ? [] : ["⌘", "R"])
+            .padding(.trailing, 4)
+            .clipShape(.capsule)
+            .chromeGlass(in: .capsule, interactive: true)
+        } else {
+            reloadButton(tab, standalone: true)
         }
+    }
+
+    /// ⌘R reloads; stopping has no shortcut
+    private func reloadButton(_ tab: BrowserTab?, standalone: Bool) -> some View {
+        let loading = tab?.isLoading == true
+        return HoverIconButton(
+            loading ? "xmark" : "arrow.clockwise", size: loading ? 12 : 14,
+            boxSize: standalone ? 28 : SidebarMetrics.glassSide, enabled: tab?.url != nil, standalone: standalone
+        ) {
+            reloadOrStop(tab)
+        }
+        .tooltip(loading ? "Stop loading" : "Reload", keys: loading ? [] : ["⌘", "R"])
     }
 
     private func reloadOrStop(_ tab: BrowserTab?) {

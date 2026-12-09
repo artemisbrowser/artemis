@@ -6,6 +6,7 @@ import SwiftUI
 /// the intelligence pane: the engines that can run a feature, then one switch per
 /// feature, each off until it is turned on
 struct IntelligenceSettings: View {
+    @State private var removing: UUID?
     /// a copy the pane can observe: `Intelligence.readiness` is a plain cache
     @State private var readiness = Intelligence.readiness
     @State private var engines = IntelligenceEngine.all
@@ -33,7 +34,7 @@ struct IntelligenceSettings: View {
                         HStack {
                             Label(readiness.explanation, systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(.warning)
                             Spacer(minLength: 12)
                             Button("Open Apple Intelligence Settings") {
                                 if let url = URL(
@@ -53,8 +54,13 @@ struct IntelligenceSettings: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer(minLength: 12)
-                            Button("Remove", role: .destructive) { remove(engine) }
+                            Button("Remove", role: .destructive) { removing = engine.id }
                                 .controlSize(.small)
+                                .confirmationDialog(
+                                    "Remove \(engine.name)?", isPresented: Binding { removing == engine.id } set: { if !$0 { removing = nil } }
+                                ) {
+                                    Button("Remove", role: .destructive) { remove(engine) }
+                                }
                         }
                     }
                     Button("Add Engine…") { isAdding = true }
@@ -90,6 +96,11 @@ struct IntelligenceSettings: View {
                         info: "Drafts a link rule from a sentence you write. Nothing is saved until you confirm it.",
                         sends: "your sentence and space names", anchor: .rulesFromWords, engines: engines,
                         isAppleReady: isReady)
+                    if addons.installed.contains(.capture) { FeatureRow(
+                        Intelligence.captureSecretsKey, "Spot secrets in captures",
+                        info: "Scan in the capture editor asks about strings its patterns can't settle. It runs only on a model on this Mac.",
+                        sends: "unclear strings from a capture", anchor: .captureSecrets, engines: engines,
+                        isAppleReady: isReady) }
                 }
             }
 
@@ -203,7 +214,7 @@ private struct TaggedSwitchRow: View {
             InfoButton(info)
             if isOn {
                 Text(tag)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -265,7 +276,7 @@ private struct AddEngineSheet: View {
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.warning)
             } else if let draft {
                 Text(draft.isOnThisMac ? "Stays on this Mac." : "Features you point here send their text to \(draft.host).")
                     .font(.caption)

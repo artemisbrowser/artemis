@@ -19,6 +19,8 @@ struct UrlField: View {
     private var showsToolbar: Bool { showsToolbarSetting || tabsOnTop }
     @AppStorage(BrowserToolbar.fullURLKey) private var showsFullURL = false
     var inToolbar = false
+    /// the toolbar row a developer page brought: the address without the page's buttons
+    var alone = false
 
     var body: some View {
         #if ARTEMIS_LAB
@@ -27,9 +29,9 @@ struct UrlField: View {
         let locked = SpaceLock.shared.isLocked(tabManager.currentSpace)
         let tab = tabManager.unlockedContentTab
         HStack(spacing: 6) {
-            if inToolbar, let tab { CopyURLButton(tab: tab, standalone: true) }
+            if inToolbar, !alone, let tab { CopyURLButton(tab: tab, standalone: true) }
             pill(tab)
-            if inToolbar { PageActions(tab: tab) }
+            if inToolbar, !alone { PageActions(tab: tab) }
         }
         .disabled(tab == nil && locked)
     }
@@ -39,25 +41,26 @@ struct UrlField: View {
     private func pill(_ tab: BrowserTab?) -> some View {
         let pinned = extensions.enabledExtensions(in: tabManager).contains(where: \.isPinned)
         return HStack(spacing: 6) {
-            Text(Self.displayText(for: tab, full: inToolbar && showsFullURL))
-                .font(.system(size: 13))
-                .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
-                .lineLimit(1)
-                // a host cut short loses its start, never the registrable domain at its end
-                .truncationMode(inToolbar && showsFullURL ? .tail : .head)
-                .contentTransition(.opacity)
-                .frame(maxWidth: inToolbar ? nil : .infinity, alignment: .leading)
-                .accessibilityLabel("Address")
-                .accessibilityValue(tab?.url?.absoluteString ?? "")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { tabManager.editAddress() }
-            if !inToolbar {
-                if let tab {
-                    ReaderButton(tab: tab)
-                    PageTranslationButton(tab: tab)
-                    PasswordKeyButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
-                    AutofillOfferButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+            Group {
+                if tab?.isDevPage == true {
+                    DevAddress(tab: tab, showsScheme: inToolbar)
+                } else {
+                    Text(Self.displayText(for: tab, full: inToolbar && showsFullURL))
+                        .font(.body)
+                        .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
+                        .lineLimit(1)
+                        // a host cut short loses its start, never the registrable domain at its end
+                        .truncationMode(inToolbar && showsFullURL ? .tail : .head)
+                        .contentTransition(.opacity)
                 }
+            }
+                .frame(maxWidth: inToolbar ? nil : .infinity, alignment: .leading)
+                .accessibilityHidden(true)
+            if !inToolbar, let tab {
+                ReaderButton(tab: tab)
+                PageTranslationButton(tab: tab)
+                PasswordKeyButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
+                AutofillOfferButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
                 CardVaultButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
             }
             PinnedExtensionsBar()
@@ -67,9 +70,25 @@ struct UrlField: View {
             }
         }
         .modifier(PillChrome(hugs: inToolbar, endsInButton: !inToolbar || pinned))
+        .alignmentGuide(.address) { $0[HorizontalAlignment.center] }
         // the whole pill is tappable, not just the text
         .contentShape(Rectangle())
         .onTapGesture { tabManager.editAddress() }
+        // the address as one element behind the pill's buttons, so its focus ring is the pill's outline
+        .background {
+            Color.clear
+                .contentShape(.focusEffect, .capsule)
+                .focusable(interactions: .activate)
+                .onKeyPress(keys: [.return, .space]) { _ in
+                    tabManager.editAddress()
+                    return .handled
+                }
+                .accessibilityElement()
+                .accessibilityLabel("Address")
+                .accessibilityValue(tab?.url?.absoluteString ?? "")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { tabManager.editAddress() }
+        }
         .contextMenu {
             if !tabsOnTop {
                 Button(showsToolbarSetting ? "Hide Toolbar" : "Show Toolbar") { showsToolbarSetting.toggle() }
@@ -89,7 +108,7 @@ struct UrlField: View {
             }
         }
         // moving between sidebar and toolbar, the outgoing pill may leave after the new one lands
-        .onDisappear { if inToolbar == showsToolbar { tabManager.urlPillFrame = nil } }
+        .onDisappear { if alone || inToolbar == showsToolbar { tabManager.urlPillFrame = nil } }
         // the address bar draws this pill's stand-in while it grows and shrinks
         .opacity(tabManager.addressBarOrigin == nil ? 1 : 0)
         .animation(Motion.fade, value: tabManager.addressBarOrigin == nil)
@@ -160,21 +179,28 @@ struct PageActions: View {
     let tab: BrowserTab?
 
     var body: some View {
-        // 22pt buttons whose highlight is a bar-tall circle: spaced and inset
-        // so one button alone makes a circle matching the nav buttons
-        HStack(spacing: 14) {
+        ActionCapsule {
             if let tab {
                 ReaderButton(tab: tab)
                 PageTranslationButton(tab: tab)
                 PasswordKeyButton(tab: tab)
                 AutofillOfferButton(tab: tab)
+                CardVaultButton(tab: tab)
             }
-            CardVaultButton(tab: tab)
             SiteSettingsButton(tab: tab)
         }
-        .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
-        .frame(height: SidebarMetrics.glassSide)
-        .chromeGlass(in: .capsule, interactive: true)
+    }
+}
+
+/// the toolbar row's 22pt buttons in one glass capsule; a button alone makes a circle matching the nav buttons
+struct ActionCapsule<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        HStack(spacing: 14) { content }
+            .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
+            .frame(height: SidebarMetrics.glassSide)
+            .chromeGlass(in: .capsule, interactive: true)
     }
 }
 
@@ -250,7 +276,7 @@ private struct PageTranslationButton: View {
                 }
                 .frame(width: 22, height: 22)
                 .background(UrlBarHighlight(fill: ink.opacity(isHovering ? 0.13 : 0)))
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .animation(Motion.hover, value: isHovering)
             }
             .buttonStyle(.plain)
@@ -265,7 +291,7 @@ private struct PageTranslationButton: View {
     private var panel: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(status)
-                .font(.system(size: 13))
+                .font(.body)
                 .fixedSize(horizontal: false, vertical: true)
             if let languages = tab.pageTranslation.languages {
                 Picker("Translate to", selection: target(languages.to)) {
@@ -391,15 +417,15 @@ private struct AutofillOfferPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.system(size: 13, weight: .semibold))
+            Text(title).font(.body.weight(.semibold))
             if let address = offer.address {
                 Text([address.name, address.summary].filter { !$0.isEmpty }.joined(separator: "\n"))
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
             if let card = offer.card {
                 Text("\(card.label), expires \(card.expiry)")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
             HStack {
@@ -445,9 +471,9 @@ private struct PasswordPanel: View {
         if let offer = tab.loginOffer {
             VStack(alignment: .leading, spacing: 10) {
                 Text(offer.replacing == nil ? "Save password for \(offer.host)?" : "Update password for \(offer.host)?")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.body.weight(.semibold))
                 Text(offer.username.isEmpty ? "No username" : offer.username)
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("Never for This Site") {
@@ -455,7 +481,7 @@ private struct PasswordPanel: View {
                         close()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(isHoveringNever ? .primary : .secondary)
                     .onHover { isHoveringNever = $0 }
                     .animation(Motion.hover, value: isHoveringNever)
@@ -498,9 +524,9 @@ private struct PasswordPanel: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .frame(width: 24, height: 24)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                                         .fill(.primary.opacity(hoveringMore == login.id ? 0.1 : 0)))
-                                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("More")
@@ -681,119 +707,71 @@ struct TwoKnobs: Shape {
     }
 }
 
-/// the columns of the extensions grid, which the quick actions above it line up with
-private let siteTileColumns = 4
-private let siteTileSize: CGFloat = 44
-private let siteTileGap: CGFloat = 8
+/// the site-settings popover: extensions, connection security and data clearing,
+/// site permissions and the Chrome disguise
+/// every row's icon in one 18 pt column, so the titles share a leading edge
+private struct IconColumn: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 6) {
+            configuration.icon.frame(width: 18)
+            configuration.title
+        }
+    }
+}
 
-/// the site-settings popover: quick actions, extensions, tracking protection and the connection.
-/// this site's permissions and compatibility sit one page in
-private struct SiteSettingsPanel: View {
+struct SiteSettingsPanel: View {
     @Environment(\.dismiss) private var dismiss
-    @Environment(ExtensionManager.self) private var extensions
     let tab: BrowserTab?
-    @State private var page = Page.overview
     @State private var secureHover = false
     @State private var menuHover = false
     @State private var showActions = false
-
-    private enum Page { case overview, protection, site }
 
     private var isTrustedManually: Bool {
         guard let tab, let host = tab.url?.host() else { return false }
         return tab.certificateTrust?.hasException(for: host, ephemeral: tab.isPrivate) == true
     }
 
-    /// the page's host while it is a web page, the only kind these settings apply to
-    private var webHost: String? {
-        guard let url = tab?.url, url.scheme == "https" || url.scheme == "http" else { return nil }
-        return url.host()
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            switch page {
-            case .overview:
-                overview
-            case .protection:
-                if let tab, let host = webHost {
-                    subpage("Tracking Protection") { SiteBlockingRows(tab: tab, host: host) }
-                }
-            case .site:
-                if let tab, let host = webHost {
-                    subpage("Site Settings") { siteRows(tab, host) }
-                }
-            }
-        }
-        .padding(12)
-        .frame(width: siteTileSize * CGFloat(siteTileColumns) + siteTileGap * CGFloat(siteTileColumns - 1) + 24)
-        // a redirect can leave a web page while one of its pages is open
-        .onChange(of: webHost) { _, host in if host == nil { page = .overview } }
-    }
-
-    private var overview: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let tab { SiteQuickActions(tab: tab) { dismiss() } }
-
+        VStack(alignment: .leading, spacing: 12) {
             ExtensionsDropdownSection()
-
-            if let tab, let host = webHost {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Settings")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.9))
-                    SiteSettingsLink(
-                        title: "Tracking Protection", symbol: "shield.lefthalf.filled",
-                        detail: ContentBlocker.shared.blocks(.trackers, on: host, ephemeral: tab.isPrivate)
-                            ? "Enabled" : "Off"
-                    ) { page = .protection }
-                    SiteSettingsLink(
-                        title: "Site Settings", symbol: "slider.horizontal.3", detail: "Permissions and compatibility"
-                    ) { page = .site }
-                }
-            }
 
             Divider().overlay(.primary.opacity(0.08))
 
             connectionRow
-        }
-    }
 
-    private func subpage<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Button { page = .overview } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer(minLength: 0)
-                }
-                .foregroundStyle(.primary.opacity(0.9))
-                .contentShape(Rectangle())
+            if let tab, let origin = SitePermissionStore.originString(tab.url), let store = tab.sitePermissions {
+                SitePermissionRows(origin: origin, store: store, ephemeral: tab.isPrivate)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back from \(title)")
 
-            Divider().overlay(.primary.opacity(0.08))
+            if let tab, !tab.isPrivate, let host = tab.url?.host() {
+                TrustedAppRows(site: host, profile: ProfileStore.proxyProfile(of: tab.dataStore))
+            }
 
-            content()
+            if let tab, let url = tab.url, url.scheme == "https" || url.scheme == "http",
+                let host = url.host()
+            {
+                SiteBlockingRows(tab: tab, host: host)
+                ChromeDisguiseRow(tab: tab, host: host)
+                if DevMode.isEnabled, !tab.isPrivate {
+                    HStack {
+                        Label("Developer Mode", systemImage: "hammer").font(.system(size: 12))
+                        Spacer()
+                        Toggle("Developer Mode", isOn: Binding { DevMode.isOn(url) } set: { _ in DevMode.toggle(for: tab) })
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                    }
+                }
+                if BoostInjection.isAvailable, let manager = tab.manager, manager.kind != .scout,
+                    let site = BoostStore.site(of: url)
+                {
+                    BoostSiteRow(manager: manager, site: site) { dismiss() }
+                }
+            }
         }
-    }
-
-    @ViewBuilder private func siteRows(_ tab: BrowserTab, _ host: String) -> some View {
-        if let origin = SitePermissionStore.originString(tab.url), let store = tab.sitePermissions {
-            SitePermissionRows(origin: origin, store: store, ephemeral: tab.isPrivate)
-        }
-        if !tab.isPrivate {
-            TrustedAppRows(site: host, profile: ProfileStore.proxyProfile(of: tab.dataStore))
-        }
-        ChromeDisguiseRow(tab: tab, host: host)
-        if BoostInjection.isAvailable, let manager = tab.manager, manager.kind != .scout,
-            let site = BoostStore.site(of: tab.url)
-        {
-            BoostSiteRow(manager: manager, site: site) { dismiss() }
-        }
+        .labelStyle(IconColumn())
+        .padding(12)
+        .frame(width: 260)
     }
 
     private var connectionRow: some View {
@@ -818,10 +796,10 @@ private struct SiteSettingsPanel: View {
                 .padding(.horizontal, 12)
                 .frame(height: 30)
                 .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                         .fill(.primary.opacity(secureHover ? 0.14 : 0.08))
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
                 .animation(Motion.hover, value: secureHover)
             }
             .buttonStyle(.plain)
@@ -839,103 +817,51 @@ private struct SiteSettingsPanel: View {
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary.opacity(menuHover ? 0.9 : 0.6))
+                    .foregroundStyle(.primary.opacity(menuHover ? 0.9 : 0.55))
                     .frame(width: 30, height: 30)
-                    .background(Circle().fill(.primary.opacity(menuHover ? 0.18 : 0.08)))
-                    .contentShape(Circle())
+                    .background(
+                        RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                            .fill(.primary.opacity(menuHover ? 0.18 : 0))
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
                     .animation(Motion.hover, value: menuHover)
             }
             .buttonStyle(.plain)
             .onHover { menuHover = $0 }
             .tooltip("More actions")
-            .popover(isPresented: $showActions, arrowEdge: .bottom) { actionsMenu }
-        }
-    }
-
-    private var actionsMenu: some View {
-        let canInstall = tab.map { WebApps.canInstall($0) } == true
-        return VStack(alignment: .leading, spacing: 2) {
-            if let tab, let host = tab.url?.host(), isTrustedManually {
-                PopoverActionRow(title: "Stop Trusting This Certificate", icon: "xmark.shield") {
-                    showActions = false
-                    tab.certificateTrust?.forget(host)
-                    tab.reload()
+            .popover(isPresented: $showActions, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let tab, let host = tab.url?.host(), isTrustedManually {
+                        PopoverActionRow(title: "Stop Trusting This Certificate", icon: "xmark.shield") {
+                            showActions = false
+                            tab.certificateTrust?.forget(host)
+                            tab.reload()
+                        }
+                    }
+                    if let tab, WebApps.canInstall(tab) {
+                        PopoverActionRow(title: "Install as App…", icon: "plus.app") {
+                            showActions = false
+                            // after the popover closes, so the alert isn't under it
+                            DispatchQueue.main.async { WebApps.shared.askToInstall(tab) }
+                        }
+                    }
+                    PopoverActionRow(title: "Clear Cookies for This Site", icon: "trash") {
+                        showActions = false
+                        if let tab { Task { await SiteSettingsPanel.clear([WKWebsiteDataTypeCookies], of: tab) } }
+                    }
+                    PopoverActionRow(title: "Clear All Data for This Site", icon: "trash") {
+                        showActions = false
+                        if let tab {
+                            if let host = tab.url?.host(), !tab.isPrivate {
+                                ExternalSchemes.forget(site: host, in: ProfileStore.proxyProfile(of: tab.dataStore))
+                            }
+                            Task { await SiteSettingsPanel.clear(WKWebsiteDataStore.allWebsiteDataTypes(), of: tab) }
+                        }
+                    }
                 }
-            }
-            if let tab, canInstall {
-                PopoverActionRow(title: "Install as App…", icon: "plus.app") {
-                    showActions = false
-                    // after the popover closes, so the alert isn't under it
-                    DispatchQueue.main.async { WebApps.shared.askToInstall(tab) }
-                }
-            }
-            if isTrustedManually || canInstall { menuDivider }
-
-            PopoverActionRow(title: "Clear Cookies and Site Data…", icon: "trash") {
-                showActions = false
-                dismiss()
-                if let tab { DispatchQueue.main.async { SiteSettingsPanel.askToClear(tab) } }
+                .padding(6)
             }
             .disabled(tab?.url?.host() == nil)
-
-            menuDivider
-
-            PopoverActionRow(title: "Manage Extensions", icon: "puzzlepiece.extension") {
-                showActions = false
-                dismiss()
-                DispatchQueue.main.async { SettingsSpotlight.shared.reveal(.installedExtensions) }
-            }
-            PopoverActionRow(title: "Add Extensions", icon: "plus") {
-                showActions = false
-                dismiss()
-                extensions.openStorePage(ExtensionStores.chromeWebStoreHome)
-            }
-
-            menuDivider
-
-            PopoverActionRow(title: "All Site Settings", icon: "gearshape") {
-                showActions = false
-                dismiss()
-                DispatchQueue.main.async { SettingsSpotlight.shared.reveal(.sitePermissions) }
-            }
-        }
-        .padding(6)
-        .frame(width: 240)
-    }
-
-    private var menuDivider: some View {
-        Divider().overlay(.primary.opacity(0.08)).padding(.vertical, 2)
-    }
-
-    /// asks whether to clear every kind of data or only cookies for the tab's site. an `NSAlert`,
-    /// since a SwiftUI alert won't attach from inside a popover
-    @MainActor
-    static func askToClear(_ tab: BrowserTab) {
-        guard let host = tab.url?.host() else { return }
-        let alert = NSAlert()
-        alert.messageText = "Clear data for \(host)?"
-        alert.informativeText =
-            "Only this tab's profile is affected. The page reloads, and you may be signed out of the site."
-        alert.addButton(withTitle: "Clear Cookies and Site Data").hasDestructiveAction = true
-        alert.addButton(withTitle: "Clear Cookies Only")
-        alert.addButton(withTitle: "Cancel")
-        let answer: (NSApplication.ModalResponse) -> Void = { response in
-            switch response {
-            case .alertFirstButtonReturn:
-                if !tab.isPrivate {
-                    ExternalSchemes.forget(site: host, in: ProfileStore.proxyProfile(of: tab.dataStore))
-                }
-                Task { await SiteSettingsPanel.clear(WKWebsiteDataStore.allWebsiteDataTypes(), of: tab) }
-            case .alertSecondButtonReturn:
-                Task { await SiteSettingsPanel.clear([WKWebsiteDataTypeCookies], of: tab) }
-            default:
-                break
-            }
-        }
-        if let window = tab.webView.window {
-            alert.beginSheetModal(for: window, completionHandler: answer)
-        } else {
-            answer(alert.runModal())
         }
     }
 
@@ -950,178 +876,6 @@ private struct SiteSettingsPanel: View {
         }
         await store.removeData(ofTypes: types, for: records)
         tab.reload()
-    }
-}
-
-/// a row of the site-settings popover that opens a page of its own
-private struct SiteSettingsLink: View {
-    let title: String
-    let symbol: String
-    let detail: String
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: symbol)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: .windowBackgroundColor))
-                    .frame(width: 34, height: 34)
-                    .background(Circle().fill(.primary.opacity(0.85)))
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .medium))
-                    Text(detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.primary.opacity(0.5))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .foregroundStyle(.primary.opacity(0.9))
-            .padding(.vertical, 4)
-            .padding(.horizontal, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(.primary.opacity(isHovering ? 0.08 : 0))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .animation(Motion.hover, value: isHovering)
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-    }
-}
-
-/// the four actions across the top of the site-settings popover: pin, Boost, screenshot and share
-private struct SiteQuickActions: View {
-    @Environment(TabManager.self) private var tabManager
-    let tab: BrowserTab
-    /// closes the popover
-    let close: () -> Void
-
-    var body: some View {
-        let hasPage = tab.url != nil
-        HStack(spacing: siteTileGap) {
-            if tabManager.kind != .scout { pinTile }
-            boostTile
-            ScreenshotTile(tab: tab, close: close)
-            ShareTile(tab: tab)
-        }
-        .disabled(!hasPage)
-        .opacity(hasPage ? 1 : 0.4)
-    }
-
-    /// Artemis keeps a page by pinning its tab, as ⌘D does: a favourite goes back to the tabs instead
-    private var pinTile: some View {
-        let kept = tab.isPinned || tab.isEssential
-        return QuickTile(
-            symbol: kept ? "bookmark.fill" : "bookmark",
-            tip: tab.isEssential ? "Move to Tabs" : tab.isPinned ? "Unpin Tab" : "Pin Tab",
-            keys: tab.isEssential ? [] : ["⌘", "D"]
-        ) {
-            if tab.isEssential { tabManager.toggleEssential(tab) } else { tabManager.togglePin(tab) }
-        }
-    }
-
-    @ViewBuilder private var boostTile: some View {
-        if BoostInjection.isAvailable, let manager = tab.manager, manager.kind != .scout,
-            !SpaceLock.shared.isLocked(manager.currentSpace), let site = BoostStore.site(of: tab.url)
-        {
-            let boosted = BoostStore.shared.covering(site)?.isEnabled == true
-            QuickTile(
-                symbol: "wand.and.stars", tip: "Boost This Site", keys: ["⌥", "⌘", "B"],
-                tint: boosted ? Color.accentColor : nil
-            ) {
-                manager.isBoostPanelVisible = true
-                close()
-            }
-        }
-    }
-}
-
-/// the camera: a screenshot of what the page shows or of the whole page
-private struct ScreenshotTile: View {
-    let tab: BrowserTab
-    let close: () -> Void
-    @State private var showAreas = false
-
-    var body: some View {
-        QuickTile(symbol: "camera", tip: "Screenshot") { showAreas = true }
-            .popover(isPresented: $showAreas, arrowEdge: .bottom) {
-                VStack(alignment: .leading, spacing: 2) {
-                    PopoverActionRow(title: "Visible Area", icon: "rectangle.dashed") { take(.visible) }
-                    PopoverActionRow(title: "Full Page", icon: "camera.viewfinder") { take(.fullPage) }
-                }
-                .padding(6)
-                .frame(width: 180)
-            }
-    }
-
-    private func take(_ area: BrowserTab.ScreenshotArea) {
-        showAreas = false
-        close()
-        Task { await tab.screenshot(area) }
-    }
-}
-
-/// the system share menu for the page's address, without its tracking parameters
-private struct ShareTile: View {
-    let tab: BrowserTab
-    @State private var isHovering = false
-
-    var body: some View {
-        if let url = tab.url {
-            ShareLink(item: URLInput.withoutTrackingParameters(url), subject: Text(tab.displayTitle)) {
-                QuickTileFace(symbol: "square.and.arrow.up", isHovering: isHovering)
-            }
-            .buttonStyle(.plain)
-            .onHover { isHovering = $0 }
-            .tooltip("Share")
-            .accessibilityLabel("Share")
-        } else {
-            QuickTileFace(symbol: "square.and.arrow.up")
-        }
-    }
-}
-
-private struct QuickTile: View {
-    let symbol: String
-    let tip: String
-    var keys: [String] = []
-    var tint: Color?
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            QuickTileFace(symbol: symbol, tint: tint, isHovering: isHovering)
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .tooltip(tip, keys: keys)
-        .accessibilityLabel(tip)
-    }
-}
-
-private struct QuickTileFace: View {
-    let symbol: String
-    var tint: Color?
-    var isHovering = false
-
-    var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(tint ?? Color.primary.opacity(isHovering ? 0.95 : 0.75))
-            .frame(width: siteTileSize, height: 32)
-            .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(.primary.opacity(isHovering ? 0.18 : 0.08))
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .animation(Motion.hover, value: isHovering)
     }
 }
 
@@ -1212,7 +966,7 @@ private struct SiteBlockingRows: View {
                         .font(.system(size: 12))
                     if kind == BlockingKind.allCases.first {
                         InfoButton("For \(ContentBlocker.site(of: host)) only. Other sites follow Settings › Privacy & Security.")
-                            .font(.system(size: 11))
+                            .font(.subheadline)
                     }
                     Spacer()
                     Toggle(
@@ -1274,6 +1028,9 @@ private struct ChromeDisguiseRow: View {
             HStack {
                 Label("Pretend to be Chrome", systemImage: "theatermasks")
                     .font(.system(size: 12))
+                if isEligible {
+                    InfoButton("For sites that only work in Chrome. Never used on Google sign-in pages, which block browsers that do this.")
+                }
                 Spacer()
                 Toggle("Pretend to be Chrome", isOn: Binding {
                     isOn
@@ -1287,16 +1044,12 @@ private struct ChromeDisguiseRow: View {
                 .controlSize(.mini)
                 .disabled(!isEligible)
             }
-            Text(
-                isEligible
-                    ? "For sites that only work in Chrome. Never used on Google sign-in pages, "
-                        + "which block browsers that do this."
-                    : "Unavailable on Google sign-in pages: Google blocks browsers that "
-                        + "pretend to be Chrome there."
-            )
-            .font(.system(size: 10))
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            if !isEligible {
+                Text("Unavailable on Google sign-in pages: Google blocks browsers that pretend to be Chrome there.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         // the popover outlives a redirect to another host
         .onChange(of: host, initial: true) { isOn = ChromeDisguise.isOn(for: host, ephemeral: tab.isPrivate) }
@@ -1317,7 +1070,7 @@ struct PopoverActionRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .frame(width: 16)
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(.body)
                 Spacer(minLength: 0)
             }
             .foregroundStyle(.primary.opacity(isHovering ? 0.95 : 0.8))
@@ -1325,10 +1078,10 @@ struct PopoverActionRow: View {
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(.primary.opacity(isHovering ? 0.13 : 0))
             )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .animation(Motion.hover, value: isHovering)
         }
         .buttonStyle(.plain)

@@ -665,7 +665,7 @@ nonisolated enum GeckoSession {
                 Double(rgba >> 24 & 0xFF) / 255, Double(rgba >> 16 & 0xFF) / 255, Double(rgba >> 8 & 0xFF) / 255,
                 Double(rgba & 0xFF) / 255)
         }
-        guard css.hasPrefix("rgb"), let open = css.firstIndex(of: "("), let close = css.lastIndex(of: ")") else {
+        guard css.hasPrefix("rgb"), let open = css.firstIndex(of: "("), let close = css.lastIndex(of: ")"), open < close else {
             return nil
         }
         let parts = css[css.index(after: open)..<close].split { ",/ ".contains($0) }.compactMap { Double($0) }

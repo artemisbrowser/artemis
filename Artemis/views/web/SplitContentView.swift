@@ -48,7 +48,9 @@ struct SplitContentView: View {
                 }
 
                 if let ph = frames.first(where: { $0.tab == RearrangeDragState.placeholderTab }) {
-                    PlaceholderPane(tab: draggedTab, accent: accent)
+                    PlaceholderPane(
+                        tab: draggedTab, accent: tabManager.currentSpace.appearance.backdropMark,
+                        ink: tabManager.currentSpace.appearance.chromeInk)
                         .frame(width: ph.rect.width, height: ph.rect.height)
                         .position(x: ph.rect.midX, y: ph.rect.midY)
                 }
@@ -233,7 +235,16 @@ private struct SplitPane: View {
     /// the accent ring shows briefly when focus arrives, then gives way to the hairline
     @State private var flashing = false
 
-    private var ringWidth: CGFloat { flashing ? 2 : 1 }
+    /// the toolbar row's developer items act on the focused pane, so its ring stays
+    private var ringed: Bool { flashing || isFocused && tab.isDevPage }
+    private var ringWidth: CGFloat { ringed ? 2 : 1 }
+    /// the profile colour when this pane's tab overrides its space's profile
+    private var overrideColor: Color? {
+        guard !tab.isPrivate, let pid = tab.profileID,
+            pid != tabManager.currentSpace.profileID
+        else { return nil }
+        return tabManager.core.profile(pid)?.displayColor
+    }
     private var shape: UnevenRoundedRectangle { UnevenRoundedRectangle(cornerRadii: corners, style: .continuous) }
     private var isLinkSource: Bool { group.isLinked && group.linkSourceID == tab.id }
     private var isLinkTarget: Bool { group.isLinked && group.linkTargetID == tab.id }
@@ -260,13 +271,10 @@ private struct SplitPane: View {
         }
         .clipShape(shape)
         .overlay {
-            let spaceProfile = tabManager.currentSpace.profileID
-            let isOverride = !tab.isPrivate && tab.profileID != nil && tab.profileID != spaceProfile
-            let overrideColor = isOverride ? tabManager.core.profile(tab.profileID)?.displayColor : nil
             shape
                 .strokeBorder(
-                    overrideColor ?? (flashing ? accent.opacity(0.9) : .white.opacity(0.08)),
-                    lineWidth: overrideColor != nil ? 2.0 : ringWidth)
+                    overrideColor ?? (ringed ? accent.opacity(0.9) : tabManager.currentSpace.appearance.chromeInk.opacity(0.08)),
+                    lineWidth: overrideColor != nil ? 2 : ringWidth)
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {
@@ -304,7 +312,7 @@ private struct SplitPane: View {
     private var linkBadge: some View {
         if isLinkSource || isLinkTarget {
             Image(systemName: isLinkSource ? "arrow.right.circle.fill" : "arrow.down.right.circle")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(accent)
                 .padding(8)
                 .tooltip(isLinkSource ? "Links here open in the linked pane" : "Receives links from the linked pane")
@@ -329,10 +337,10 @@ struct RearrangeOverlay: View {
                     .transition(.opacity)
             }
             if let region = rearrange.regionRect {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .fill(.white.opacity(0.14))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                             .strokeBorder(
                                 accent.opacity(0.6),
                                 style: StrokeStyle(lineWidth: 2, dash: [7, 5])))
@@ -376,16 +384,16 @@ struct RearrangeOverlay: View {
         return VStack(spacing: 7) {
             favicon(tab)
             Text(tab.title)
-                .font(.system(size: 11, weight: .medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(.white.opacity(0.92))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
         .padding(.horizontal, 10)
         .frame(width: size.width, height: size.height)
-        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                 .strokeBorder(.white.opacity(0.18), lineWidth: 1))
         .shadow(color: .black.opacity(0.4), radius: 12, y: 4)
         .animation(Motion.pop, value: size)
@@ -397,7 +405,7 @@ struct RearrangeOverlay: View {
             Image(nsImage: icon)
                 .resizable().scaledToFit()
                 .frame(width: 22, height: 22)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: 18))
@@ -411,12 +419,13 @@ struct RearrangeOverlay: View {
 private struct PlaceholderPane: View {
     let tab: BrowserTab?
     let accent: Color
+    let ink: Color
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(.white.opacity(0.12))
+        RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+            .fill(ink.opacity(0.12))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(accent.opacity(0.7), style: StrokeStyle(lineWidth: 2, dash: [7, 5])))
             .overlay {
                 if let tab {
@@ -425,15 +434,15 @@ private struct PlaceholderPane: View {
                             Image(nsImage: icon)
                                 .resizable().scaledToFit()
                                 .frame(width: 24, height: 24)
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
                         } else {
                             Image(systemName: "globe")
                                 .font(.system(size: 20))
-                                .foregroundStyle(.white.opacity(0.7))
+                                .foregroundStyle(ink.opacity(0.7))
                         }
                         Text(tab.title)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.92))
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(ink.opacity(0.92))
                             .lineLimit(1)
                             .truncationMode(.tail)
                             .padding(.horizontal, 12)
@@ -473,29 +482,24 @@ struct SplitDivider: NSViewRepresentable {
         private var monitor: Any?
         private var claimed = false
 
-        deinit {
-            if let monitor { NSEvent.removeMonitor(monitor) }
-        }
+        deinit { monitor.map(NSEvent.removeMonitor) }
 
         /// the pages under a zero gap set their cursor after any view's, so moves over the divider never reach them
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             monitor.map(NSEvent.removeMonitor)
-            monitor = nil
-            guard window != nil else {
-                claimed = false
-                return
-            }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                guard let self, let window = self.window, event.window === window else { return event }
-                let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
-                defer { claimed = inside }
-                guard inside else {
-                    if claimed { NSCursor.arrow.set() }
-                    return event
+            monitor = window.map { window in
+                NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self, weak window] event in
+                    guard let self, let window, event.window === window else { return event }
+                    let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
+                    defer { claimed = inside }
+                    guard inside else {
+                        if claimed { NSCursor.arrow.set() }
+                        return event
+                    }
+                    (orientation == .columns ? NSCursor.resizeLeftRight : .resizeUpDown).set()
+                    return nil
                 }
-                (orientation == .columns ? NSCursor.resizeLeftRight : .resizeUpDown).set()
-                return nil
             }
         }
 

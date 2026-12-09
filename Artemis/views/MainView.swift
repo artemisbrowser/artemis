@@ -30,7 +30,10 @@ struct MainView: View {
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
-    private var showsToolbar: Bool { tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting }
+    /// a developer page brings the row with it
+    private var showsToolbar: Bool {
+        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
+    }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     /// ms the cursor dwells on the edge before the sidebar peeks
     @AppStorage("sidebarRevealDelay") private var sidebarRevealDelay = 100.0
@@ -105,7 +108,8 @@ struct MainView: View {
             cause: .init(
                 collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
                 panelOpen: isPanelVisible),
-            revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll)
+            revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll,
+            onMiddleClick: { [weak tabManager] in tabManager?.closeHoveredRow() })
         .onChange(of: tabsOnTop) { _, onTop in tabManager.tabsOnTop = onTop }
         .onChange(of: drag.isDragging) { _, dragging in
             if dragging { startContentDragMonitor() } else { stopContentDragMonitor() }
@@ -149,9 +153,8 @@ struct MainView: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            // the sidebar's download pill is off-screen with it, so downloads show over the page's corner
             CollapsedDownloadOverlay(
-                visible: isSidebarCollapsed && !isSidebarOverlayVisible, edgeInset: edgeInset)
+                collapsed: isSidebarCollapsed, peeking: isSidebarOverlayVisible, edgeInset: edgeInset)
         }
         .overlay(alignment: .leading) {
             // collapsed with the rig away: hover the window edge to peek it back
@@ -325,17 +328,11 @@ struct MainView: View {
             stopContentDragMonitor()
             stopRearrangeMonitor()
             edgeHoverTask?.cancel()
-            edgeHoverTask = nil
             overlayDismissTask?.cancel()
-            overlayDismissTask = nil
             collapseDismissTask?.cancel()
-            collapseDismissTask = nil
             overlayEnterTask?.cancel()
-            overlayEnterTask = nil
             overlayPanelMount?.cancel()
-            overlayPanelMount = nil
             pinSlide?.cancel()
-            pinSlide = nil
         }
         .task {
             // a window opening on an empty space or a blank page shows the ⌘T bar
@@ -367,6 +364,9 @@ struct MainView: View {
                 // dev hook: ARTEMIS_DIAG=capture checks a real getUserMedia grant
                 if SelfTest.isCaptureDiagRequested {
                     Task { await SelfTest.runCaptureDiag(manager: tabManager) }
+                }
+                if SelfTest.isLoadBarProbeRequested {
+                    Task { await SelfTest.runLoadBarProbe(manager: tabManager) }
                 }
                 // dev hook: ARTEMIS_DIAG=pw installs/inspects Bitwarden end to end
                 if SelfTest.isPasswordDiagRequested {
@@ -601,6 +601,7 @@ struct MainView: View {
     private var sidebarRig: some View {
         HStack(spacing: 0) {
             Sidebar(width: sidebarWidth, edgeWidth: isLibraryEdgeInLayer ? libraryEdgeWidth : nil)
+                .equatable()
                 .frame(width: shownSidebarWidth)
                 .frame(maxHeight: .infinity)
                 // empty sidebar areas over the page must not click through to it
@@ -933,8 +934,8 @@ struct MainView: View {
     }
 }
 
-/// on the edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass.
-/// isolated in its own view so `blendedInk` updates invalidate only the panel host
+/// on the window edge opposite the sidebar: docked on the backdrop, or floating with the overlay sidebar's glass;
+/// a view of its own so a tint change re-runs this rather than the window body
 private struct AgentPanelHost: View {
     @Environment(TabManager.self) private var tabManager
     let isFloating: Bool
@@ -960,16 +961,17 @@ private struct AgentPanelHost: View {
     }
 }
 
-/// the collapsed sidebar's download pill, in a leaf view so `blendedInk` and shelf changes
-/// invalidate only this corner rather than `MainView`
+/// the collapsed sidebar's download pill over the page's corner, as the pill is off-screen with the sidebar;
+/// a view of its own so tint and shelf changes re-run this rather than the window body
 private struct CollapsedDownloadOverlay: View {
     @Environment(TabManager.self) private var tabManager
-    let visible: Bool
+    let collapsed: Bool
+    let peeking: Bool
     let edgeInset: Double
 
     var body: some View {
         ZStack {
-            if visible {
+            if collapsed, !peeking {
                 DownloadPill(isLanding: true)
                     .frame(width: 240)
                     .padding(.leading, max(edgeInset, 0) + 12)
@@ -977,7 +979,7 @@ private struct CollapsedDownloadOverlay: View {
                     .environment(\.chromeInk, tabManager.blendedInk)
             }
         }
-        .animation(Motion.pop, value: visible && DownloadManager.shared.shelf.isEmpty)
+        .animation(Motion.pop, value: collapsed && DownloadManager.shared.shelf.isEmpty)
     }
 }
 
@@ -1418,7 +1420,7 @@ private struct CardStack: View {
 
             // a pane being rearranged, or a sidebar tab dragged into the content
             if rearrange.isDragging {
-                RearrangeOverlay(accent: accent)
+                RearrangeOverlay(accent: tabManager.currentSpace.appearance.backdropMark)
                     .environment(\.layoutDirection, .leftToRight)
             }
         }
@@ -1519,7 +1521,7 @@ private struct CardStack: View {
 
 /// the panel's page-side look, shared with the shell's mask and shadow that draw its edge mid-slide
 enum OverlayPanel {
-    static let corner: CGFloat = 14
+    static let corner = Radius.card
     static let shadowOpacity = 0.45
     static let shadowRadius: CGFloat = 18
     static let shadowX: CGFloat = 6
@@ -1594,7 +1596,7 @@ private struct MiniPlayerAway: View {
     var body: some View {
         VStack(spacing: 10) {
             Image(systemName: "pip").font(.system(size: 28)).foregroundStyle(ink.opacity(0.5))
-            Text("Playing in the mini-player").font(.system(size: 13, weight: .medium)).foregroundStyle(ink.opacity(0.7))
+            Text("Playing in the mini-player").font(.body.weight(.medium)).foregroundStyle(ink.opacity(0.7))
             Button("Bring It Back") { BrowserCore.shared.miniPlayer.returnToBrowser() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

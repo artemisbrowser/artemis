@@ -7,6 +7,7 @@ import SwiftUI
 /// other apps, the Peek and Scout previews, and installed apps. A rule is a glob over
 /// `host/path`, and the first one that matches wins, so the list is reorderable.
 struct LinksSettings: View {
+    @State private var removingApp: UUID?
     @Environment(TabManager.self) private var tabManager
     @AppStorage("externalLinkRouting") private var externalRaw = ExternalLinkRouting.scout.rawValue
     @AppStorage(PeekControlsCorner.storageKey) private var peekControlsCornerRaw = PeekControlsCorner.topTrailing.rawValue
@@ -26,10 +27,10 @@ struct LinksSettings: View {
         SettingsPage {
             SettingsCard(
                 title: "Rules",
-                info: "Patterns match the host and path, so *.github.com covers every subdomain. Logins differ only between spaces in different profiles. Drag a rule onto another to take its place."
+                info: "A rule sends a site to a space, and a space signs in as its profile, so the same site can be two different logins. Patterns match the host and path, so *.github.com covers every subdomain. Logins differ only between spaces in different profiles. Drag a rule onto another to take its place."
             ) {
                 if routing.rules.isEmpty {
-                    Text("No rules yet. A rule sends a site to a space, and a space signs in as its profile, so the same site can be two different logins.")
+                    Text("No rules yet.")
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -37,7 +38,7 @@ struct LinksSettings: View {
                     let slot = routing.rules.firstIndex(of: rule) ?? 0
                     ruleRow(rule)
                         .contentShape(.rect)
-                        .background(Color.accentColor.opacity(dropTarget == rule.id ? 0.18 : 0), in: .rect(cornerRadius: 6))
+                        .background(Color.accentColor.opacity(dropTarget == rule.id ? 0.18 : 0), in: .rect(cornerRadius: Radius.control, style: .continuous))
                         .draggable(rule.id.uuidString)
                         .dropDestination(for: String.self) { ids, _ in
                             guard let id = ids.first.flatMap(UUID.init(uuidString:)) else { return false }
@@ -76,7 +77,7 @@ struct LinksSettings: View {
                 if let declined {
                     Label(declined, systemImage: "exclamationmark.triangle")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(.warning)
                         .labelStyle(.titleAndIcon)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -95,10 +96,10 @@ struct LinksSettings: View {
             if addons.installed.contains(.webApps) {
                 SettingsCard(
                     title: "Apps",
-                    info: "An app signs in as the space it was installed from, and opens links to other sites here. Drag its launcher from Applications › Artemis Apps to the Dock to keep it there."
+                    info: "File › Install as App… gives the site you're on a window of its own. An app signs in as the space it was installed from, and opens links to other sites here. Drag its launcher from Applications › Artemis Apps to the Dock to keep it there."
                 ) {
                     if webApps.apps.isEmpty {
-                        Text("No apps yet. File › Install as App… gives the site you're on a window of its own.")
+                        Text("No apps yet.")
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .settingsAnchor(.webApps)
@@ -138,7 +139,7 @@ struct LinksSettings: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 Text(proposal.pattern)
-                    .font(.system(size: 13, design: .monospaced))
+                    .font(.system(.body, design: .monospaced))
                 Text("→ \(proposal.spaceName)")
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
@@ -152,7 +153,7 @@ struct LinksSettings: View {
             if let problem = proposal.problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.warning)
                     .labelStyle(.titleAndIcon)
             } else if !proposal.examples.isEmpty {
                 Text("Catches \(proposal.examples.joined(separator: ", "))")
@@ -204,7 +205,7 @@ struct LinksSettings: View {
         let destination = tabManager.spaces.first { $0.id == rule.spaceID }
         HStack(spacing: 10) {
             Text(rule.pattern)
-                .font(.system(size: 13, design: .monospaced))
+                .font(.system(.body, design: .monospaced))
                 .lineLimit(1)
             Spacer(minLength: 8)
             if let destination {
@@ -214,7 +215,7 @@ struct LinksSettings: View {
                     .foregroundStyle(.secondary)
             } else {
                 Label("Space deleted", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.warning)
                     .labelStyle(.titleAndIcon)
             }
             Button {
@@ -223,6 +224,7 @@ struct LinksSettings: View {
                 Image(systemName: "minus.circle")
             }
             .buttonStyle(.plain)
+            .tooltip("Remove rule")
             .accessibilityLabel("Remove rule")
             .foregroundStyle(.secondary)
         }
@@ -250,7 +252,7 @@ struct LinksSettings: View {
                     .foregroundStyle(.secondary)
             } else {
                 Label("Profile deleted", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(.warning)
                     .labelStyle(.titleAndIcon)
             }
             Button("Open") { webApps.open(app) }
@@ -263,14 +265,21 @@ struct LinksSettings: View {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .tooltip("Show launcher in Finder")
+            .accessibilityLabel("Show \(app.name)’s launcher in Finder")
             Button {
-                webApps.remove(app)
+                removingApp = app.id
             } label: {
                 Image(systemName: "minus.circle")
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .tooltip("Remove app")
+            .accessibilityLabel("Remove \(app.name)")
+            .confirmationDialog(
+                "Remove \(app.name) and its launcher?", isPresented: Binding { removingApp == app.id } set: { if !$0 { removingApp = nil } }
+            ) {
+                Button("Remove", role: .destructive) { webApps.remove(app) }
+            }
         }
     }
 
@@ -278,7 +287,7 @@ struct LinksSettings: View {
         HStack(spacing: 10) {
             TextField("*.example.com/path/*", text: $draftPattern)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 13, design: .monospaced))
+                .font(.system(.body, design: .monospaced))
                 .onSubmit(commit)
             Picker("Space", selection: $draftSpaceID) {
                 Text("Choose a space").tag(UUID?.none)

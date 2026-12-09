@@ -30,8 +30,17 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case acknowledgements
     case website
     case swipeNavigation
+    case developerBar
     case downloadsFolder
     case downloadsAsk
+    case capturesScreenshots
+    case capturesPreset
+    case capturesPresets
+    case capturesExport
+    case capturesWarn
+    case capturesAskToDelete
+    case capturesRulerZoom
+    case captureSecrets
     case tabSleep
     case autoPictureInPicture
     case miniPlayerCorners
@@ -40,6 +49,8 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case edgeThickness
     case tabLayout
     case nowPlaying
+    case shortcuts
+    case resetShortcuts
     case folderSecondLine
     case folderTabCount
     case appIcon
@@ -59,6 +70,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case unlockPasswords
     case neverSaved
     case importExportPasswords
+    case importApplePasswords
     case addresses
     case cards
     case fillAddresses
@@ -82,6 +94,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case hideCookies
     case hideAnnoyances
     case adultHistory
+    case faviconsFromDuckDuckGo
     case updateBlocklists
     case incognitoTouchID
     case fingerprintDefence
@@ -98,6 +111,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case hoverArea
     case revealSpeed
     case spaceSwitchSpeed
+    case spaceHeader
     case newTabPage
     case backgroundTabLoading
     case pinnedLinksPeek
@@ -121,6 +135,8 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case peekCorner
     case scoutFrame
     case bangs
+    case customSearchEngines
+    case instantAnswers
     case indexPageText
     case eraseIndex
     case extensionsEnabled
@@ -129,8 +145,10 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case webAppsAddon
     case intelligenceAddon
     case agentAddon
+    case captureAddon
     case boostsEnabled
     case boostIndicator
+    case boostDark
     case boosts
     case installedExtensions
     case extensionStore
@@ -149,6 +167,24 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case agentSetup
     case agentSpaces
     case agentScripts
+    case agentAdvanced
+    case agentPowersProfile
+    case agentPowerFrames
+    case agentPowerLogs
+    case agentPowerMarkup
+    case agentPowerCaptures
+    case agentPowerViewport
+    case agentPowerNative
+    case agentPowerDialogs
+    case agentPowerDownloads
+    case agentPowerRepl
+    case agentPowerFiles
+    case agentPowerCookies
+    case agentPowerSignedFetch
+    case agentPowerAnySite
+    case agentPowerHttpOnly
+    case agentFiles
+    case agentFolders
     case approvedAgents
     case connectedAgents
 }
@@ -251,6 +287,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .about, title: "Website", section: "Credits",
                 keywords: ["artemisbrowser.app", "homepage", "download"])
+        case .developerBar:
+            SettingsEntry(
+                pane: .general, title: "Developer Mode on local sites", section: "Navigation",
+                keywords: ["developer mode", "localhost", "dev server", "console", "errors", "responsive", "hard reload"])
         case .swipeNavigation:
             SettingsEntry(
                 pane: .general, title: "Swipe between pages", section: "Navigation",
@@ -263,6 +303,38 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .general, title: "Ask where to save each file", section: "Downloads",
                 keywords: ["save as", "download prompt", "choose location"])
+        case .capturesScreenshots:
+            SettingsEntry(
+                pane: .general, title: "Show macOS screenshots in Library", section: "Captures",
+                keywords: ["screenshot folder", "capture", "desktop", "screen shot"])
+        case .capturesPreset:
+            SettingsEntry(
+                pane: .general, title: "Apply to every capture", section: "Captures",
+                keywords: ["preset", "screenshot", "format", "jpeg", "padding", "background", "redact", "blur"])
+        case .capturesPresets:
+            SettingsEntry(
+                pane: .general, title: "Presets", section: "Captures",
+                keywords: ["capture preset", "screenshot", "edit", "delete", "new", "format", "quality", "padding", "background", "resize"])
+        case .capturesExport:
+            SettingsEntry(
+                pane: .general, title: "Export panel", section: "Captures",
+                keywords: ["capture export", "layout", "preview", "compact", "save", "share", "screenshot"])
+        case .capturesWarn:
+            SettingsEntry(
+                pane: .general, title: "Warn about sensitive text", section: "Captures",
+                keywords: ["redact", "blur", "email", "password", "card number", "api key", "private", "screenshot"])
+        case .capturesAskToDelete:
+            SettingsEntry(
+                pane: .general, title: "Ask before deleting a capture", section: "Captures",
+                keywords: ["confirm", "close", "discard", "delete screenshot", "don't show again", "warning", "esc"])
+        case .capturesRulerZoom:
+            SettingsEntry(
+                pane: .general, title: "Magnify a ruler's edge", section: "Captures",
+                keywords: ["measure", "lens", "loupe", "auto zoom", "focus", "pixel", "screenshot"])
+        case .captureSecrets:
+            SettingsEntry(
+                pane: .intelligence, title: "Spot secrets in captures", section: "Features",
+                keywords: ["ai", "redact", "password", "token", "screenshot", "sensitive"])
         case .tabSleep:
             SettingsEntry(
                 pane: .tabs, title: "Sleep tabs after", section: "Memory",
@@ -296,6 +368,12 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .media, title: "Now Playing", section: "Sidebar",
                 keywords: ["media controls", "music", "audio", "playback"])
+        case .shortcuts:
+            SettingsEntry(
+                pane: .shortcuts, title: "Keyboard shortcuts",
+                keywords: ["hotkeys", "key bindings", "keybindings", "rebind", "remap", "customise keys", "change shortcut"])
+        case .resetShortcuts:
+            SettingsEntry(pane: .shortcuts, title: "Reset All", keywords: ["default shortcuts", "restore keys", "undo changes"])
         case .folderSecondLine:
             SettingsEntry(
                 pane: .sidebar, title: "Second line", section: "Folders",
@@ -370,11 +448,12 @@ nonisolated extension SettingID {
                 keywords: ["blocked sites", "never save", "exceptions"])
         case .importExportPasswords:
             SettingsEntry(
+                pane: .profiles, page: .passwords, title: "Import CSV…", section: "Import & Export",
+                keywords: ["export passwords", "import passwords", "1password", "bitwarden", "backup"])
+        case .importApplePasswords:
+            SettingsEntry(
                 pane: .profiles, page: .passwords, title: "Import from Apple Passwords…", section: "Import & Export",
-                keywords: [
-                    "apple passwords", "icloud keychain", "cxf", "passkeys", "export passwords", "import passwords",
-                    "import csv", "1password", "bitwarden", "backup",
-                ])
+                keywords: ["apple passwords", "keychain", "icloud keychain", "passkeys", "credential exchange", "cxf"])
         case .addresses:
             SettingsEntry(
                 pane: .profiles, page: .autofill, title: "Add Details…", section: "Your Details",
@@ -467,6 +546,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .privacy, title: "Keep adult sites out of history", section: "Incognito and Your Data",
                 keywords: ["nsfw", "porn", "private history", "suggestions"])
+        case .faviconsFromDuckDuckGo:
+            SettingsEntry(
+                pane: .privacy, title: "Site icons from DuckDuckGo", section: "Incognito and Your Data",
+                keywords: ["favicon", "favicons", "duckduckgo", "ddg", "google", "globe", "icon service"])
         case .updateBlocklists:
             SettingsEntry(
                 pane: .privacy, title: "Update Blocklists", section: "Content Blocking",
@@ -531,6 +614,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .sidebar, title: "Switching speed", section: "Spaces",
                 keywords: ["space animation", "transition", "swipe spaces"])
+        case .spaceHeader:
+            SettingsEntry(
+                pane: .sidebar, title: "Space header", section: "Spaces",
+                keywords: ["space name", "space title", "space icon", "hide space name", "space line", "compact sidebar"])
         case .newTabPage:
             SettingsEntry(
                 pane: .tabs, title: "New tabs open a page", section: "New Tabs",
@@ -623,6 +710,14 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .search, title: "Bangs", section: "Shortcuts",
                 keywords: ["!bang", "duckduckgo bangs", "custom bangs", "search shortcuts", "keywords"])
+        case .instantAnswers:
+            SettingsEntry(
+                pane: .search, title: "Instant answers from the web", section: "Answers",
+                keywords: ["currency", "wikipedia", "weather", "command bar answers", "exchange rates"])
+        case .customSearchEngines:
+            SettingsEntry(
+                pane: .search, title: "Custom search engines", section: "Shortcuts",
+                keywords: ["searxng", "self-hosted", "local search engine", "add search engine", "custom bangs", "%s", "keyword"])
         case .indexPageText:
             SettingsEntry(
                 pane: .search, title: "Index pages I visit", section: "Page Contents",
@@ -651,6 +746,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .addons, title: "Intelligence",
                 keywords: ["add-ons", "addons", "install", "ai", "apple intelligence", "ask about this page", "llm"])
+        case .captureAddon:
+            SettingsEntry(
+                pane: .addons, title: "Capture",
+                keywords: ["add-ons", "addons", "install", "screenshot", "annotate", "redact", "blur", "snip"])
         case .agentAddon:
             SettingsEntry(
                 pane: .addons, title: "Agent",
@@ -663,6 +762,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .extensions, title: "Indicator", section: "Boosts",
                 keywords: ["boost indicator", "address bar", "dot", "bolt", "tint", "boosted site"])
+        case .boostDark:
+            SettingsEntry(
+                pane: .extensions, title: "Dark", section: "Boosts",
+                keywords: ["dark mode", "recolour", "recolor", "invert", "filter"])
         case .boosts:
             SettingsEntry(
                 pane: .extensions, title: "Add Boost", section: "Boosts",
@@ -735,6 +838,78 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .intelligence, title: "Let agents run scripts in pages", section: "Spaces Agents Can Reach",
                 keywords: ["javascript", "execute script", "mcp"])
+        case .agentAdvanced:
+            SettingsEntry(
+                pane: .intelligence, title: "Advanced Agent Tools", section: "Advanced Agent Tools",
+                keywords: ["mcp", "agent powers", "safest", "most capable", "slider", "agent permissions"])
+        case .agentPowersProfile:
+            SettingsEntry(
+                pane: .intelligence, title: "Profile", section: "Advanced Agent Tools",
+                keywords: ["agent powers", "advanced tools profile"])
+        case .agentPowerFrames:
+            SettingsEntry(
+                pane: .intelligence, title: "Other sites' frames and closed page parts", section: "Advanced Agent Tools",
+                keywords: ["iframes", "shadow dom", "cross-site frames", "agent powers"])
+        case .agentPowerLogs:
+            SettingsEntry(
+                pane: .intelligence, title: "Console and network lists", section: "Advanced Agent Tools",
+                keywords: ["console messages", "network requests", "devtools", "agent powers"])
+        case .agentPowerMarkup:
+            SettingsEntry(
+                pane: .intelligence, title: "Page HTML and search", section: "Advanced Agent Tools",
+                keywords: ["page source", "css selector", "search pages", "agent powers"])
+        case .agentPowerCaptures:
+            SettingsEntry(
+                pane: .intelligence, title: "PDFs and labelled screenshots", section: "Advanced Agent Tools",
+                keywords: ["pdf", "annotated screenshot", "agent powers"])
+        case .agentPowerViewport:
+            SettingsEntry(
+                pane: .intelligence, title: "Page size", section: "Advanced Agent Tools",
+                keywords: ["viewport", "resize page", "agent powers"])
+        case .agentPowerNative:
+            SettingsEntry(
+                pane: .intelligence, title: "Real clicks and keys", section: "Advanced Agent Tools",
+                keywords: ["native input", "trusted events", "mouse", "keyboard", "agent powers"])
+        case .agentPowerDialogs:
+            SettingsEntry(
+                pane: .intelligence, title: "Answer page dialogs", section: "Advanced Agent Tools",
+                keywords: ["alerts", "confirm", "prompt", "agent powers"])
+        case .agentPowerDownloads:
+            SettingsEntry(
+                pane: .intelligence, title: "Download and save files", section: "Advanced Agent Tools",
+                keywords: ["download url", "save screenshot", "agent powers"])
+        case .agentPowerRepl:
+            SettingsEntry(
+                pane: .intelligence, title: "JavaScript outside pages", section: "Advanced Agent Tools",
+                keywords: ["repl", "javascript session", "scratch", "agent powers"])
+        case .agentPowerFiles:
+            SettingsEntry(
+                pane: .intelligence, title: "Files in agent folders", section: "Advanced Agent Tools",
+                keywords: ["file access", "read files", "upload", "agent powers"])
+        case .agentPowerCookies:
+            SettingsEntry(
+                pane: .intelligence, title: "Cookies of open sites", section: "Advanced Agent Tools",
+                keywords: ["get cookies", "set cookies", "agent powers"])
+        case .agentPowerSignedFetch:
+            SettingsEntry(
+                pane: .intelligence, title: "Requests signed in as you", section: "Advanced Agent Tools",
+                keywords: ["fetch", "signed in", "credentials", "agent powers"])
+        case .agentPowerAnySite:
+            SettingsEntry(
+                pane: .intelligence, title: "Cookies of any site", section: "Advanced Agent Tools",
+                keywords: ["all cookies", "other sites", "agent powers"])
+        case .agentPowerHttpOnly:
+            SettingsEntry(
+                pane: .intelligence, title: "Sign-in cookies", section: "Advanced Agent Tools",
+                keywords: ["httponly", "session cookies", "agent powers"])
+        case .agentFolders:
+            SettingsEntry(
+                pane: .intelligence, title: "More folders for files", section: "Advanced Agent Tools",
+                keywords: ["mcp", "agent folders", "repl files"])
+        case .agentFiles:
+            SettingsEntry(
+                pane: .intelligence, title: "Folder for agent files", section: "Advanced Agent Tools",
+                keywords: ["mcp", "upload", "download", "file picker"])
         case .approvedAgents:
             SettingsEntry(
                 pane: .intelligence, title: "Approved Agents", section: "Approved Agents",
@@ -761,12 +936,17 @@ nonisolated extension SettingID {
         case .previewSites: TabPreviewCard.isEnabled
         case .splitGap: UserDefaults.standard.object(forKey: SplitGap.matchesEdgeKey) as? Bool == false
         case .boostsAddon: BoostInjection.offered
-        case .boostsEnabled, .boostIndicator, .boosts: BoostInjection.isAvailable
+        case .boostsEnabled, .boostIndicator, .boostDark, .boosts: BoostInjection.isAvailable
         case .webApps: Addons.shared.installed.contains(.webApps)
         case .builtInAgent, .agentFillsSaved, .agentsEnabled: Addons.shared.installed.contains(.agent)
-        case .agentSetup, .agentSpaces, .agentScripts, .approvedAgents, .connectedAgents:
+        case .agentSetup, .agentSpaces, .agentScripts, .agentAdvanced, .agentFiles, .agentFolders, .approvedAgents, .connectedAgents,
+            .agentPowerFrames, .agentPowerLogs, .agentPowerMarkup, .agentPowerCaptures, .agentPowerViewport, .agentPowerNative, .agentPowerDialogs, .agentPowerDownloads, .agentPowerRepl, .agentPowerFiles, .agentPowerCookies, .agentPowerSignedFetch, .agentPowerAnySite, .agentPowerHttpOnly:
             Addons.shared.installed.contains(.agent) && AgentBridge.shared.isEnabled
+        case .agentPowersProfile: Addons.shared.installed.contains(.agent) && AgentBridge.shared.isEnabled && BrowserCore.shared.profiles.count > 1
         case .onDeviceModel, .addEngine: Addons.shared.installed.contains(.intelligence)
+        case .capturesScreenshots, .capturesPreset, .capturesPresets, .capturesWarn, .capturesAskToDelete, .capturesRulerZoom, .capturesExport: Addons.shared.installed.contains(.capture)
+        case .captureSecrets:
+            Addons.shared.installed.isSuperset(of: [.intelligence, .capture]) && (Intelligence.isReady || !IntelligenceEngine.all.isEmpty)
         case .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .rulesFromWords:
             Addons.shared.installed.contains(.intelligence) && (Intelligence.isReady || !IntelligenceEngine.all.isEmpty)
         default: true
@@ -812,7 +992,7 @@ private struct SettingsAnchor: ViewModifier {
         let lit = spotlight.lit == id
         content
             .background {
-                RoundedRectangle(cornerRadius: 6)
+                RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                     .fill(Color.accentColor.opacity(lit ? 0.22 : 0))
                     .padding(.horizontal, -6)
                     .padding(.vertical, -3)

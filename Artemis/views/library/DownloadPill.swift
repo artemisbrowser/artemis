@@ -45,7 +45,7 @@ struct DownloadPill: View {
                             .foregroundStyle(ink.opacity(0.6))
                     }
                 }
-                .font(.system(size: 12, weight: .medium))
+                .font(.callout.weight(.medium))
                 .foregroundStyle(ink.opacity(0.9))
                 .padding(.horizontal, 10)
                 .frame(maxWidth: .infinity, minHeight: 28)

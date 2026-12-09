@@ -194,7 +194,12 @@ nonisolated enum AppStorageLocation {
         // a clear yet to land stays a clear: the primary still holds what it erased
         let keepsBackup = keepsBackup && unsaved[url]?.keepsBackup != false
         let backup = url.appendingPathExtension("bak")
-        let previous = keepsBackup ? (try? Data(contentsOf: url)) : nil
+        // the backup is the replaced file's own inode, linked aside, so keeping it writes nothing
+        let staged = url.appendingPathExtension("bak-next")
+        unlink(staged.path)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let linked = keepsBackup && size > 0 && link(url.path, staged.path) == 0
+        let previous = keepsBackup && !linked ? (try? Data(contentsOf: url)) : nil
         do {
             do { try write(data, to: url) } catch {
                 let folder = url.deletingLastPathComponent()
@@ -210,10 +215,12 @@ nonisolated enum AppStorageLocation {
                 try write(data, to: url)
             }
             // only behind a landed write: a failed one leaves both files as they were
+            if linked { rename(staged.path, backup.path) }
             if let previous, !previous.isEmpty { try? write(previous, to: backup) }
             if !keepsBackup { try? FileManager.default.removeItem(at: backup) }
             unsaved[url] = nil
         } catch {
+            if linked { unlink(staged.path) }
             let failure = error as NSError
             let reason =
                 switch (failure.domain, failure.code) {

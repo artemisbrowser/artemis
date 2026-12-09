@@ -29,11 +29,21 @@ enum Bench {
     nonisolated(unsafe) private static let countLock = NSLock()
 
     /// call from a view's `body`: `Bench.tick("Sidebar")`
-    nonisolated static func tick(_ name: String) {
+    nonisolated static func tick(_ name: @autoclosure () -> String) {
         guard isCounting else { return }
+        let name = name()
         countLock.lock()
         counts[name, default: 0] += 1
         countLock.unlock()
+    }
+
+    /// the `tick`s counted while `work` runs, by name
+    static func bodies(during work: () async -> Void) async -> [String: Int] {
+        countLock.withLock { counts = [:] }
+        isCounting = true
+        await work()
+        isCounting = false
+        return countLock.withLock { counts }
     }
 
     /// ARTEMIS_BENCH_TIMELINE: the strip's and the backdrop's shown positions, in spaces
@@ -621,8 +631,9 @@ enum Bench {
         }
 
         // App Nap throttles a background app's timers ~10x; hold it off for the run
+        let idle = ProcessInfo.processInfo.environment["ARTEMIS_BENCH_LOOP"] == "idle"
         let activity = ProcessInfo.processInfo.beginActivity(
-            options: [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
+            options: idle ? [.idleSystemSleepDisabled] : [.userInitiated, .idleSystemSleepDisabled, .latencyCritical],
             reason: "artemis bench")
         defer { ProcessInfo.processInfo.endActivity(activity) }
 
@@ -743,7 +754,8 @@ enum Bench {
                 meter.spans = []
                 counter.stamps = []
             }
-            meter.start()
+            // idle meters the app alone, without the bench's display link or busy meter
+            if idle { counter.stop() } else { meter.start() }
             Coverage.mark("_launch")
             await phase("loop-\(loop)", counter: counter) {
                 let deadline = Date().addingTimeInterval(60)

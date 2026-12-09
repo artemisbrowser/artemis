@@ -24,9 +24,9 @@ struct LinkHoverCapsule: View {
                     .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.12), value: tabManager.hoveredLinkURL)
-        .animation(.easeOut(duration: 0.12), value: click)
-        .animation(.easeOut(duration: 0.12), value: isRight)
+        .animation(Motion.quick, value: tabManager.hoveredLinkURL)
+        .animation(Motion.quick, value: click)
+        .animation(Motion.quick, value: isRight)
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: isRight ? .bottomTrailing : .bottomLeading)
         .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { card = $0 }
@@ -60,13 +60,17 @@ struct LinkHoverCapsule: View {
     /// (in another app, say) leaves `click` stale, so the keys held now are read here too
     private func startMoveMonitor() {
         stopMoveMonitor()
-        refreshClick(NSEvent.modifierFlags)
-        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { event in
-            refreshClick(event.modifierFlags)
-            if let window = BrowserWindows.shared.window(of: tabManager), event.window == nil || event.window === window {
+        Self.refresh($click, NSEvent.modifierFlags)
+        moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) {
+            [weak tabManager, click = $click, size = $size, card = $card] event in
+            Self.refresh(click, event.modifierFlags)
+            if let tabManager, let window = BrowserWindows.shared.window(of: tabManager),
+                event.window == nil || event.window === window
+            {
                 let at = event.window == nil ? window.convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
                 let pointer = CGPoint(x: at.x, y: (window.contentView?.bounds.height ?? 0) - at.y)
-                if Self.dodged(pointer, size: size, card: card) != isRight {
+                let dodged = { Self.dodged($0, size: size.wrappedValue, card: card.wrappedValue) }
+                if dodged(pointer) != (tabManager.hoveredLinkPointer.map(dodged) ?? false) {
                     tabManager.hoveredLinkPointer = pointer
                 }
             }
@@ -81,12 +85,12 @@ struct LinkHoverCapsule: View {
 
     private func capsule(for url: URL) -> some View {
         label(for: url)
-            .font(.system(size: 11))
+            .font(.subheadline)
             .lineLimit(1)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .glassEffect(.regular, in: .rect(cornerRadius: 12))
+            .glassEffect(.regular, in: .capsule)
             // pre-trimmed label, so the capsule hugs its text and never overflows
             .fixedSize()
     }
@@ -127,16 +131,18 @@ struct LinkHoverCapsule: View {
     /// watch the modifiers directly — SwiftUI doesn't see them change over a WKWebView
     private func startFlagsMonitor() {
         stopFlagsMonitor()
-        refreshClick(NSEvent.modifierFlags)
-        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            refreshClick(event.modifierFlags)
+        Self.refresh($click, NSEvent.modifierFlags)
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [click = $click] event in
+            Self.refresh(click, event.modifierFlags)
             return event
         }
     }
 
-    private func refreshClick(_ flags: NSEvent.ModifierFlags) {
+    /// monitors hold bindings, never the view: a stopped monitor whose token outlives a
+    /// torn-down window would otherwise keep its `TabManager`
+    private static func refresh(_ click: Binding<LinkClick?>, _ flags: NSEvent.ModifierFlags) {
         let now = LinkClick.route(flags)
-        if click != now { click = now }
+        if click.wrappedValue != now { click.wrappedValue = now }
     }
 
     private func stopFlagsMonitor() {

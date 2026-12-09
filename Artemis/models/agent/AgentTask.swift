@@ -172,11 +172,10 @@ final class AgentTask: Identifiable {
     /// whether Claude Code's auto-mode classifier judges its calls; nil until Claude Code answers
     @ObservationIgnored private(set) var classifies: Bool?
     @ObservationIgnored private var input: FileHandle?
-    @ObservationIgnored private var stdoutHandle: FileHandle?
-    @ObservationIgnored private var stderrHandle: FileHandle?
+    @ObservationIgnored private var outputs: [FileHandle] = []
     @ObservationIgnored private var output = Data()
     @ObservationIgnored private var complaints = Data()
-
+    /// an unterminated line past this is dropped; stderr keeps only its tail
     private static let maxOutputBytes = 16 << 20
     private static let maxComplaintBytes = 16 << 10
 
@@ -302,15 +301,13 @@ final class AgentTask: Identifiable {
         return allowed
     }
 
-    /// denies any unanswered permission questions for a tab that navigated or closed
+    /// refuses the unanswered permission questions of a tab that navigated or closed
     func denyPermissions(for tabID: BrowserTab.ID) {
         let doomed = questions.filter { $0.permission && $0.tabID == tabID }
-        guard !doomed.isEmpty else { return }
         questions.removeAll { $0.permission && $0.tabID == tabID }
         for question in doomed { question.answer(.refuse) }
     }
 
-    /// the first unanswered permission prompt waiting on `tabID`, if any
     func pendingPermission(for tabID: BrowserTab.ID) -> Question? {
         questions.first { $0.permission && $0.tabID == tabID }
     }
@@ -540,10 +537,7 @@ final class AgentTask: Identifiable {
     func close() {
         isClosed = true
         stop()
-        stdoutHandle?.readabilityHandler = nil
-        stderrHandle?.readabilityHandler = nil
-        stdoutHandle = nil
-        stderrHandle = nil
+        unhook()
         process?.terminate()
         AgentBridge.shared.end(self)
         try? FileManager.default.removeItem(at: folder)
@@ -578,20 +572,15 @@ final class AgentTask: Identifiable {
         process.standardError = stderr
         stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
+            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(data) } }
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.receivedComplaint(data) } }
+            guard !data.isEmpty else { handle.readabilityHandler = nil; return }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.complained(data) } }
         }
+        outputs = [stdout.fileHandleForReading, stderr.fileHandleForReading]
         process.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.ended() } }
         }
@@ -602,8 +591,7 @@ final class AgentTask: Identifiable {
             try JSONSerialization.data(withJSONObject: servers).write(to: config)
             try process.run()
         } catch {
-            stdout.fileHandleForReading.readabilityHandler = nil
-            stderr.fileHandleForReading.readabilityHandler = nil
+            unhook()
             AgentBridge.shared.end(self)
             note(.problem, "Claude Code couldn't start: \(error.localizedDescription)")
             return false
@@ -611,8 +599,6 @@ final class AgentTask: Identifiable {
         // a write after the CLI quit must fail, not kill the app
         _ = fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         input = stdin.fileHandleForWriting
-        stdoutHandle = stdout.fileHandleForReading
-        stderrHandle = stderr.fileHandleForReading
         self.process = process
         sentMode = "default"
         launched = chosen
@@ -623,7 +609,7 @@ final class AgentTask: Identifiable {
     static let unasked = ["take_snapshot", "screenshot", "list_tabs", "list_spaces", "scroll", "hover", "wait_for", "show_tab", "close_tab"]
         .map { "mcp__artemis__\($0)" }.joined(separator: ",")
     /// the Claude Code release whose auto mode, permission asks and denial limit Artemis was checked against
-    static let checkedRelease = "2.1.334"
+    static let checkedRelease = "2.1.337"
 
     /// Auto runs under Claude Code's auto mode, whose classifier sees the user's messages and the
     /// calls; Manual and Bypass under its default mode, where Artemis answers each permission ask
@@ -656,21 +642,21 @@ final class AgentTask: Identifiable {
         try? input?.write(contentsOf: AgentSocket.line(object))
     }
 
-    private func receivedComplaint(_ data: Data) {
+    private func unhook() {
+        for handle in outputs { handle.readabilityHandler = nil }
+        outputs = []
+    }
+
+    private func complained(_ data: Data) {
         complaints.append(data)
-        if complaints.count > Self.maxComplaintBytes {
-            complaints = Data(complaints.suffix(Self.maxComplaintBytes))
-        }
+        if complaints.count > Self.maxComplaintBytes { complaints = Data(complaints.suffix(Self.maxComplaintBytes)) }
     }
 
     private func received(_ data: Data) {
         output.append(data)
-        if output.count > Self.maxOutputBytes {
-            debugLog("agent task output exceeded \(Self.maxOutputBytes) bytes without newline; dropping buffer")
-            output.removeAll(keepingCapacity: false)
-            return
-        }
-        for line in output.takeLines() {
+        let lines = output.takeLines()
+        if output.count > Self.maxOutputBytes { output = Data() }
+        for line in lines {
             guard let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else { continue }
             switch event["type"] as? String {
             case "system" where event["subtype"] as? String == "permission_denied":
@@ -699,6 +685,9 @@ final class AgentTask: Identifiable {
                 isWorking = false
                 if interrupted {
                     interrupted = false
+                } else if (event["errors"] as? [String])?.last?.hasSuffix("[auto_mode_unchecked]") == true {
+                    // `result` here is the reply already shown, not the error
+                    note(.problem, "Auto mode couldn't check some actions, so they didn't run. Ask again, or switch to Manual to approve each one.")
                 } else if event["is_error"] as? Bool == true { note(.problem, event["result"] as? String ?? "Claude Code reported an error.") }
             default:
                 break
@@ -707,10 +696,7 @@ final class AgentTask: Identifiable {
     }
 
     private func ended() {
-        stdoutHandle?.readabilityHandler = nil
-        stderrHandle?.readabilityHandler = nil
-        stdoutHandle = nil
-        stderrHandle = nil
+        unhook()
         if isWorking {
             let said = String(decoding: complaints.suffix(400), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             note(.problem, said.isEmpty ? "Claude Code stopped." : "Claude Code stopped: \(said)")

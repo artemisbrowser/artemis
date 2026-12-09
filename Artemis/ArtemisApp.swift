@@ -13,7 +13,6 @@ enum Launch {
     static func main() {
         let command = CommandLine.arguments.dropFirst().first
         if command == "mcp" { AgentStdio.run() }
-        if command == "repl" { AgentStdio.runRepl() }
         if command == ContentBlocker.helperArgument { ContentBlocker.runHelper() }
         ArtemisApp.main()
     }
@@ -33,6 +32,7 @@ struct ArtemisApp: App {
     /// the Edit menu's Undo and Redo, which `UndoRoute` names and routes
     @State private var undoRoute = UndoRoute.shared
     @State private var plugins = AddonPlugins.shared
+    @State private var shortcuts = Shortcuts.shared
     @State private var addons = Addons.shared
     /// which pinned extension ⌘E reaches next
     @State private var extensionCycleIndex = 0
@@ -51,7 +51,7 @@ struct ArtemisApp: App {
     /// spaces — belong to a browser window even when a Scout window has focus
     private var browser: TabManager {
         if let focusedManager, focusedManager.kind == .main { return focusedManager }
-        return windows.browserScope ?? windows.seed ?? seedManager
+        return windows.browserOrSeed ?? seedManager
     }
 
     /// `manager`, once a window is on its way to show it: with every browser
@@ -74,6 +74,8 @@ struct ArtemisApp: App {
         // before anything saves a session, which would read as an existing install
         _ = Onboarding.isDue
         Intelligence.adoptSwitches()
+        SpaceHeaderStyle.adoptSwitch()
+        FaviconStore.adoptGoogleSwitch()
         WindowChrome.clampStoredEdgeInset()
         // before any window exists, or AppKit's window-tab items stay in the menus
         NSWindow.allowsAutomaticWindowTabbing = false
@@ -113,10 +115,13 @@ struct ArtemisApp: App {
 
             CommandGroup(replacing: .appInfo) {
                 Button("About Artemis") { SettingsView.open(.about) }
+                    .keyboardShortcut(shortcuts[.about])
                 if Updates.shared.isEnabled {
                     Button("Check for Updates…") { Updates.shared.checkNow() }
+                        .keyboardShortcut(shortcuts[.checkUpdates])
                 }
                 Button("\(Gift.title)…") { Gift.open(in: strip ?? browser) }
+                    .keyboardShortcut(shortcuts[.gift])
             }
 
             // replaces `.newItem` so the group's own New Window item isn't shown too
@@ -124,54 +129,55 @@ struct ArtemisApp: App {
                 Button("New Tab…") {
                     shown(tabManager).requestNewTab()
                 }
-                .keyboardShortcut("t")
+                .keyboardShortcut(shortcuts[.newTab])
                 .disabled(tabManager.kind == .scout)
 
                 Button("New Window") {
                     BrowserWindows.shared.pendingSpaceID = browser.selectedSpaceID
                     openWindow(id: Self.browserWindowID)
                 }
-                .keyboardShortcut("n")
+                .keyboardShortcut(shortcuts[.newWindow])
 
                 Button("New Incognito Window") {
                     IncognitoWindow.open(openWindow)
                 }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.incognito])
 
                 Button(strip == nil ? "Close Window" : "Close Tab") {
                     handleCloseShortcut()
                 }
-                .keyboardShortcut("w")
+                .keyboardShortcut(shortcuts[.close])
 
                 // hidden in Scout, where ⌘W itself says "Close Window"
                 if strip != nil {
                     Button("Close Window") {
                         NSApp.keyWindow?.performClose(nil)
                     }
-                    .keyboardShortcut("w", modifiers: [.command, .shift])
+                    .keyboardShortcut(shortcuts[.closeWindow])
                 }
 
                 Button(browser.reopensFolderNext ? "Reopen Closed Folder" : "Reopen Closed Tab") {
                     shown(browser).reopenLastClosedTab()
                 }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.reopenClosed])
                 .disabled(browser.closedTabs.isEmpty && browser.closedFolders.isEmpty)
 
                 Button((strip?.selectedTab?.isPinned ?? false) ? "Unpin Tab" : "Pin Tab") {
                     if let strip, let tab = strip.selectedTab { strip.togglePin(tab) }
                 }
-                .keyboardShortcut("d")
+                .keyboardShortcut(shortcuts[.pin])
                 .disabled(strip?.selectedTab == nil)
 
                 Button("Duplicate Tab") {
                     if let strip, let tab = strip.selectedTab { strip.duplicateTab(tab) }
                 }
+                .keyboardShortcut(shortcuts[.duplicate])
                 .disabled(strip?.selectedTab?.url == nil)
 
                 Button("Clear Today's Tabs") {
                     strip?.clearTodayTabs()
                 }
-                .keyboardShortcut("k", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.clearToday])
                 .disabled((strip?.currentSpace.todayTabs.count ?? 0) < 2)
 
                 Button("Open Anything…") {
@@ -182,20 +188,20 @@ struct ArtemisApp: App {
                 Button("Open File…") {
                     openLocalFile()
                 }
-                .keyboardShortcut("o")
+                .keyboardShortcut(shortcuts[.openFile])
 
                 Divider()
 
                 Button("Copy Page Link") {
                     tabManager.unlockedContentTab?.copyLink()
                 }
-                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.copyURL])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button("Copy Page Link as Markdown") {
                     tabManager.unlockedContentTab?.copyLink(asMarkdown: true)
                 }
-                .keyboardShortcut("c", modifiers: [.command, .shift, .option])
+                .keyboardShortcut(shortcuts[.copyMarkdown])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Divider()
@@ -203,24 +209,24 @@ struct ArtemisApp: App {
                 Button("Open Location…") {
                     shown(tabManager).urlFieldFocusRequest += 1
                 }
-                .keyboardShortcut("l")
+                .keyboardShortcut(shortcuts[.openLocation])
 
                 Button("Find…") {
                     tabManager.opensFindBarAsking = false
                     tabManager.isFindBarVisible = true
                 }
-                .keyboardShortcut("f")
+                .keyboardShortcut(shortcuts[.find])
 
                 Button("Find Next") {
                     tabManager.findNextRequest += 1
                 }
-                .keyboardShortcut("g")
+                .keyboardShortcut(shortcuts[.findNext])
                 .disabled(!tabManager.isFindBarVisible)
 
                 Button("Find Previous") {
                     tabManager.findPreviousRequest += 1
                 }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.findPrevious])
                 .disabled(!tabManager.isFindBarVisible)
 
                 Button("Ask About This Page…") {
@@ -228,7 +234,7 @@ struct ArtemisApp: App {
                     tabManager.opensFindBarAsking = true
                     tabManager.isFindBarVisible = true
                 }
-                .keyboardShortcut("f", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.askPage])
                 .disabled(
                     addons.installed.contains(.intelligence)
                         && (tabManager.unlockedContentTab?.url == nil || !Intelligence.canRun(Intelligence.askPageKey)))
@@ -237,17 +243,22 @@ struct ArtemisApp: App {
                     guard addons.installed.contains(.agent) else { return tabManager.card = .addon(.agent) }
                     strip?.toggleAgent()
                 }
-                .keyboardShortcut("a", modifiers: [.control, .command])
+                .keyboardShortcut(shortcuts[.agent])
                 .disabled(tabManager.kind != .main || SpaceLock.shared.isLocked(tabManager.currentSpace))
 
                 Divider()
 
                 Button("Export Backup…") { BackupIO.export(from: browser) }
+                    .keyboardShortcut(shortcuts[.exportBackup])
                 Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: browser) }
+                    .keyboardShortcut(shortcuts[.restoreBackup])
                 Button("Import Bookmarks…") { importBookmarks() }
+                    .keyboardShortcut(shortcuts[.importBookmarks])
                 Button("Import from Arc…") { ArcMigration.run(into: browser) }
+                    .keyboardShortcut(shortcuts[.importArc])
                     .disabled(browser.importer != nil)
                 Button("Import from Browser…") { ImportModel.open(in: browser) }
+                    .keyboardShortcut(shortcuts[.importBrowser])
                     .disabled(browser.importer != nil)
 
                 Divider()
@@ -255,13 +266,24 @@ struct ArtemisApp: App {
                 Button("Print…") {
                     tabManager.unlockedContentTab?.printPage()
                 }
-                .keyboardShortcut("p")
+                .keyboardShortcut(shortcuts[.print])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Menu("Export Page") {
                     Button("PDF") { exportPage(.pdf) }
+                        .keyboardShortcut(shortcuts[.exportPDF])
                     Button("Web Archive") { exportPage(.webArchive) }
-                    Button("Full-Page Image") { exportPage(.fullPageImage) }
+                        .keyboardShortcut(shortcuts[.exportArchive])
+                }
+                .disabled(tabManager.unlockedContentTab?.url == nil)
+
+                Menu("Capture") {
+                    Button("Element or Area…") { capture(nil) }
+                        .keyboardShortcut(shortcuts[.capture])
+                    Button("Visible Area") { capture(.visible) }
+                        .keyboardShortcut(shortcuts[.captureVisible])
+                    Button("Full Page") { capture(.fullPage) }
+                        .keyboardShortcut(shortcuts[.captureFull])
                 }
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
@@ -269,6 +291,7 @@ struct ArtemisApp: App {
                     guard addons.installed.contains(.webApps) else { return tabManager.card = .addon(.webApps) }
                     if let tab = tabManager.unlockedContentTab { WebApps.shared.askToInstall(tab) }
                 }
+                .keyboardShortcut(shortcuts[.installApp])
                 .disabled(addons.installed.contains(.webApps) && !(tabManager.unlockedContentTab.map(WebApps.canInstall) ?? false))
             }
 
@@ -281,45 +304,39 @@ struct ArtemisApp: App {
                     .disabled(!undoRoute.canRedo)
             }
 
-            // Chrome's key; a page sees the keydown first and keeps it if it prevents it
             CommandGroup(after: .pasteboard) {
                 Button("Paste and Match Style") {
                     NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
                 }
-                .keyboardShortcut("v", modifiers: [.command, .shift])
-
-                Divider()
-
-                Button("Payment Card Vault…") {
-                    shown(tabManager).toggleCardVault()
-                }
-                .keyboardShortcut("y", modifiers: [.command, .option])
-                .disabled(SpaceLock.shared.isLocked(tabManager.currentSpace))
+                .keyboardShortcut(shortcuts[.pasteMatch])
+                Button("Payment Card Vault…") { strip?.toggleCardVault() }
+                    .keyboardShortcut(shortcuts[.cardVault])
+                    .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
             }
 
             CommandGroup(replacing: .sidebar) {}
             CommandGroup(replacing: .help) {
                 Button("Send Feedback…") { FeedbackDraft.open(in: strip ?? browser) }
+                    .keyboardShortcut(shortcuts[.feedback])
             }
 
             CommandGroup(before: .toolbar) {
-                // "+" on the shift-less key, so ⌘= zooms in too
                 Button("Zoom In") {
                     tabManager.selectedTab?.zoomIn()
                 }
-                .keyboardShortcut("+", modifiers: .command)
+                .keyboardShortcut(shortcuts[.zoomIn])
                 .disabled(tabManager.selectedTab?.url == nil)
 
                 Button("Zoom Out") {
                     tabManager.selectedTab?.zoomOut()
                 }
-                .keyboardShortcut("-", modifiers: .command)
+                .keyboardShortcut(shortcuts[.zoomOut])
                 .disabled(tabManager.selectedTab?.url == nil)
 
                 Button("Actual Size") {
                     tabManager.selectedTab?.resetZoom()
                 }
-                .keyboardShortcut("0", modifiers: .command)
+                .keyboardShortcut(shortcuts[.zoomReset])
                 .disabled(tabManager.selectedTab?.url == nil)
 
                 Divider()
@@ -328,7 +345,7 @@ struct ArtemisApp: App {
                     let tab = tabManager.unlockedContentTab
                     Task { await tab?.toggleReader() }
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.reader])
                 .disabled(
                     !(tabManager.unlockedContentTab?.isReaderAvailable ?? false)
                         && !(tabManager.unlockedContentTab?.isReaderMode ?? false))
@@ -337,14 +354,14 @@ struct ArtemisApp: App {
                     let tab = tabManager.unlockedContentTab
                     Task { await tab?.translateSelection() }
                 }
-                .keyboardShortcut("t", modifiers: [.command, .shift, .option])
+                .keyboardShortcut(shortcuts[.translateSelection])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button(tabManager.unlockedContentTab?.pageTranslation.isActive == true ? "Show Original" : "Translate Page") {
                     let tab = tabManager.unlockedContentTab
                     Task { await tab?.toggleTranslation() }
                 }
-                .keyboardShortcut("t", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.translatePage])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Divider()
@@ -352,7 +369,7 @@ struct ArtemisApp: App {
                 Button((tabManager.selectedTab?.isMuted ?? false) ? "Unmute Tab" : "Mute Tab") {
                     tabManager.selectedTab?.toggleMuted()
                 }
-                .keyboardShortcut("m", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.mute])
                 .disabled(tabManager.selectedTab?.url == nil)
 
                 Divider()
@@ -360,20 +377,19 @@ struct ArtemisApp: App {
                 Button(strip?.sidebarToggleTitle ?? "Hide Sidebar") {
                     strip?.toggleSidebar()
                 }
-                .keyboardShortcut("s")
+                .keyboardShortcut(shortcuts[.sidebar])
                 .disabled(strip == nil)
 
-                // Arc's key for it
                 Button(showsToolbar ? "Hide Toolbar" : "Show Toolbar") { showsToolbar.toggle() }
-                    .keyboardShortcut("d", modifiers: [.command, .shift])
+                    .keyboardShortcut(shortcuts[.toolbar])
                     .disabled(strip == nil || tabsOnTop)
 
                 if BoostInjection.isAvailable {
                     Button(tabManager.isBoostPanelVisible ? "Hide Boost" : "Boost This Site") { strip?.toggleBoostPanel() }
-                        .keyboardShortcut("b", modifiers: [.command, .option])
+                        .keyboardShortcut(shortcuts[.boostSite])
                         .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
                     Button(tabManager.isZapping ? "Stop Hiding Elements" : "Hide Elements…") { strip?.zap() }
-                        .keyboardShortcut("z", modifiers: [.command, .option])
+                        .keyboardShortcut(shortcuts[.boostZap])
                         .disabled(
                             strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace)
                                 || BoostStore.site(of: tabManager.selectedTab?.url) == nil)
@@ -389,10 +405,9 @@ struct ArtemisApp: App {
                 Button(strip?.displayedSplitGroup == nil ? "Split View" : "Unsplit") {
                     strip?.toggleSplit()
                 }
-                .keyboardShortcut("v", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.split])
                 .disabled(strip?.selectedTab == nil)
 
-                // Arc's own split keys, alongside Artemis' ⌘⌥V
                 Button("Add Split Pane") {
                     guard let strip else { return }
                     let pane = strip.newTab(select: false)
@@ -400,7 +415,7 @@ struct ArtemisApp: App {
                     strip.selectedTabID = pane.id
                     strip.urlFieldFocusRequest += 1
                 }
-                .keyboardShortcut("+", modifiers: [.control, .shift])
+                .keyboardShortcut(shortcuts[.addPane])
                 .disabled(
                     strip?.selectedTab == nil
                         || (strip?.displayedSplitGroup?.leafCount ?? 0) >= SplitGroup.maxPanes)
@@ -410,19 +425,19 @@ struct ArtemisApp: App {
                         strip.removeFromSplit(tab)
                     }
                 }
-                .keyboardShortcut("-", modifiers: [.control, .shift])
+                .keyboardShortcut(shortcuts[.closePane])
                 .disabled(strip?.displayedSplitGroup == nil)
 
                 Button("Focus Next Pane") {
                     strip?.focusAdjacentPane(1)
                 }
-                .keyboardShortcut("]", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.nextPane])
                 .disabled(strip?.displayedSplitGroup == nil)
 
                 Button("Focus Previous Pane") {
                     strip?.focusAdjacentPane(-1)
                 }
-                .keyboardShortcut("[", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.previousPane])
                 .disabled(strip?.displayedSplitGroup == nil)
 
                 // ⌃⇧1…4: focus a pane by number, as Arc does
@@ -440,7 +455,7 @@ struct ArtemisApp: App {
                 Button("Picture in Picture") {
                     tabManager.togglePictureInPicture()
                 }
-                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.pip])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 ForEach(plugins.commands) { plugin in
@@ -458,14 +473,26 @@ struct ArtemisApp: App {
                     Button("Show Web Inspector") { tabManager.card = .addon(.devTools) }
                         .keyboardShortcut("i", modifiers: [.command, .option])
                 }
+                Button("Toggle Developer Mode for This Site") {
+                    if let page = tabManager.unlockedContentTab { DevMode.toggle(for: page) }
+                }
+                .keyboardShortcut(shortcuts[.developerMode])
+                .disabled(tabManager.unlockedContentTab?.url?.scheme?.hasPrefix("http") != true)
+                Button("Show Page Console") { tabManager.unlockedContentTab?.devOpen = .console }
+                    .keyboardShortcut(shortcuts[.devConsole])
+                    .disabled(tabManager.unlockedContentTab?.isDevPage != true)
+                Button("Toggle Responsive Viewport") {
+                    if let page = tabManager.unlockedContentTab { DevMode.toggleViewport(for: page) }
+                }
+                .keyboardShortcut(shortcuts[.devViewport])
+                .disabled(tabManager.unlockedContentTab?.isDevPage != true)
 
                 Divider()
 
-                // ⌘E, Arc's key for reaching a pinned extension from the keyboard
                 Button("Next Extension") {
                     cycleExtensions()
                 }
-                .keyboardShortcut("e")
+                .keyboardShortcut(shortcuts[.nextExtension])
                 .disabled(!ExtensionManager.shared.enabledExtensions(in: tabManager).contains(where: \.isPinned))
             }
 
@@ -473,76 +500,80 @@ struct ArtemisApp: App {
                 Button("Reload Page") {
                     tabManager.unlockedContentTab?.reload()
                 }
-                .keyboardShortcut("r")
+                .keyboardShortcut(shortcuts[.reload])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
-                // Safari's key: ⌘⇧R is Reader
                 Button("Reload From Origin") {
                     tabManager.unlockedContentTab?.reloadFromOrigin()
                 }
-                .keyboardShortcut("r", modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.reloadFromOrigin])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button("Back") {
                     tabManager.unlockedContentTab?.goBack()
                 }
-                .keyboardShortcut("[")
+                .keyboardShortcut(shortcuts[.back])
                 .disabled(tabManager.unlockedContentTab?.canGoBack != true)
 
                 Button("Forward") {
                     tabManager.unlockedContentTab?.goForward()
                 }
-                .keyboardShortcut("]")
+                .keyboardShortcut(shortcuts[.forward])
                 .disabled(tabManager.unlockedContentTab?.canGoForward != true)
 
-                // Arc's arrow spellings of the same two
-                Button("Back ") {
-                    if !textFieldTookKey() { tabManager.unlockedContentTab?.goBack() }
+                // a second key for the same two, listed only while it has one
+                if let key = shortcuts[.backAlternate] {
+                    Button("Back ") {
+                        if !textFieldTookKey() { tabManager.unlockedContentTab?.goBack() }
+                    }
+                    .keyboardShortcut(key)
+                    .disabled(tabManager.unlockedContentTab?.canGoBack != true)
                 }
-                .keyboardShortcut(.leftArrow, modifiers: .command)
-                .disabled(tabManager.unlockedContentTab?.canGoBack != true)
-
-                Button("Forward ") {
-                    if !textFieldTookKey() { tabManager.unlockedContentTab?.goForward() }
+                if let key = shortcuts[.forwardAlternate] {
+                    Button("Forward ") {
+                        if !textFieldTookKey() { tabManager.unlockedContentTab?.goForward() }
+                    }
+                    .keyboardShortcut(key)
+                    .disabled(tabManager.unlockedContentTab?.canGoForward != true)
                 }
-                .keyboardShortcut(.rightArrow, modifiers: .command)
-                .disabled(tabManager.unlockedContentTab?.canGoForward != true)
 
                 Divider()
 
                 Button("Next Tab") {
                     strip?.selectNextTab()
                 }
-                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.nextTab])
                 .disabled(strip == nil)
 
                 Button("Previous Tab") {
                     strip?.selectPreviousTab()
                 }
-                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.previousTab])
                 .disabled(strip == nil)
 
-                // Arc's own keys for the same pair
-                Button("Next Tab ") {
-                    strip?.selectNextTab()
+                if let key = shortcuts[.nextTabAlternate] {
+                    Button("Next Tab ") {
+                        strip?.selectNextTab()
+                    }
+                    .keyboardShortcut(key)
+                    .disabled(strip == nil)
                 }
-                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
-                .disabled(strip == nil)
-
-                Button("Previous Tab ") {
-                    strip?.selectPreviousTab()
+                if let key = shortcuts[.previousTabAlternate] {
+                    Button("Previous Tab ") {
+                        strip?.selectPreviousTab()
+                    }
+                    .keyboardShortcut(key)
+                    .disabled(strip == nil)
                 }
-                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
-                .disabled(strip == nil)
 
                 Button("Recent Tab") {
-                    strip?.tabSwitcher.begin(controlDown: true)
+                    strip?.tabSwitcher.begin()
                 }
                 .keyboardShortcut(.tab, modifiers: .control)
                 .disabled(strip == nil)
 
                 Button("Tab Before Last") {
-                    strip?.tabSwitcher.begin(offset: 2, controlDown: true)
+                    strip?.tabSwitcher.begin(offset: 2)
                 }
                 .keyboardShortcut(.tab, modifiers: [.control, .shift])
                 .disabled(strip == nil)
@@ -552,22 +583,22 @@ struct ArtemisApp: App {
                 Button("History") {
                     shown(browser).openLibrary(.history)
                 }
-                .keyboardShortcut("y")
+                .keyboardShortcut(shortcuts[.history])
 
                 Button("Archive") {
                     shown(browser).openLibrary(.archive)
                 }
-                .keyboardShortcut("y", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.archive])
 
                 Button("Downloads") {
                     shown(browser).openLibrary(.downloads)
                 }
-                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.downloads])
 
                 Button("Library") {
                     shown(browser).isLibraryOpen.toggle()
                 }
-                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.library])
 
                 Divider()
 
@@ -599,7 +630,7 @@ struct ArtemisApp: App {
                 Button("New Space…") {
                     shown(browser).isSpaceCreatorVisible = true
                 }
-                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .keyboardShortcut(shortcuts[.newSpace])
                 .disabled(tabManager.kind != .main)
 
                 Divider()
@@ -607,13 +638,13 @@ struct ArtemisApp: App {
                 Button("Previous Space") {
                     shown(browser).cycleSpace(by: -1)
                 }
-                .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.previousSpace])
                 .disabled(tabManager.kind != .main)
 
                 Button("Next Space") {
                     shown(browser).cycleSpace(by: 1)
                 }
-                .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .keyboardShortcut(shortcuts[.nextSpace])
                 .disabled(tabManager.kind != .main)
 
                 Divider()
@@ -705,7 +736,8 @@ struct ArtemisApp: App {
     /// ⌘← and ⌘→ back for its own line, through the user's key bindings
     private func textFieldTookKey() -> Bool {
         guard let field = NSApp.keyWindow?.firstResponder as? NSTextView,
-            let event = NSApp.currentEvent, event.type == .keyDown
+            let event = NSApp.currentEvent, event.type == .keyDown,
+            event.specialKey == .leftArrow || event.specialKey == .rightArrow
         else { return false }
         field.interpretKeyEvents([event])
         return true
@@ -723,6 +755,14 @@ struct ArtemisApp: App {
     private func exportPage(_ kind: BrowserTab.PageExport) {
         guard let tab = tabManager.unlockedContentTab else { return }
         Task { await tab.export(kind) }
+    }
+
+    /// nil picks an element or area
+    private func capture(_ area: CaptureArea?) {
+        guard addons.installed.contains(.capture) else { return tabManager.card = .addon(.capture) }
+        guard let tab = tabManager.unlockedContentTab else { return }
+        guard let area else { return PageCaptureFlow.pick(on: tab) }
+        Task { await PageCaptureFlow.take(area, of: tab) }
     }
 
     /// ⌘E: step through the pinned extensions, running each one's action
@@ -754,7 +794,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the front never leaves `.active`, so `scenePhase` alone misses it
     func applicationWillTerminate(_ notification: Notification) {
         for manager in BrowserWindows.shared.mainManagers { manager.endAgent() }
-        (BrowserWindows.shared.browserScope ?? BrowserWindows.shared.seed)?.saveNow()
+        AgentBridge.shared.closeRepls()
+        BrowserWindows.shared.browserOrSeed?.saveNow()
         TabNameStore.shared.saveNow()
         for profile in BrowserCore.shared.profiles { profile.saveNow() }
         ZoomStore.shared.saveNow()
@@ -762,6 +803,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WebApps.shared.saveNow()
         AutofillStore.shared.saveNow()
         PasswordStore.saveNow()
+        CaptureEditor.flushAllNow()
         AppStorageLocation.retryUnsavedNow()
         // a page's notifications die with its document
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -775,29 +817,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         ScoutWindow.watchActivation()
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            if Self.tiles(event) { return nil }
+            if Shortcuts.shared.record(event) || Self.tiles(event) || Shortcuts.shared.runBarAction(event) { return nil }
+            // under keyboard navigation SwiftUI's own Tab skips the sidebar's nested hosting views; AppKit's
+            // key-view loop holds every sidebar control in reading order
+            if event.keyCode == 48, NSApp.isFullKeyboardAccessEnabled,
+                event.modifierFlags.isDisjoint(with: [.command, .control, .option]),
+                let window = event.window, let focus = window.firstResponder as? NSView, !(focus is NSText),
+                sequence(first: focus, next: \.superview).contains(where: { $0 is PassthroughHostingView<AnyView> })
+            {
+                event.modifierFlags.contains(.shift) ? window.selectPreviousKeyView(nil) : window.selectNextKeyView(nil)
+                return nil
+            }
             let fKey = event.charactersIgnoringModifiers?.unicodeScalars.first.map { (0xF704...0xF726).contains($0.value) } == true
             guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]), let menu = NSApp.mainMenu else { return event }
             guard let (holder, index) = Self.tabSwitchItem(in: Self.refresh(menu, for: event), for: event) else { return event }
             holder.performActionForItem(at: index)
             return nil
-        }
-        _ = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseUp]) { event in
-            guard event.buttonNumber == 3 || event.buttonNumber == 4 else { return event }
-            return MainActor.assumeIsolated {
-                guard let window = event.window ?? NSApp.keyWindow,
-                    let manager = BrowserWindows.shared.manager(for: window) ?? BrowserWindows.shared.manager(for: window.parent)
-                else { return event }
-                if event.type == .otherMouseDown {
-                    let tab = manager.peekTab ?? manager.unlockedContentTab
-                    if event.buttonNumber == 3 {
-                        if tab?.canGoBack == true { tab?.goBack() }
-                    } else {
-                        if tab?.canGoForward == true { tab?.goForward() }
-                    }
-                }
-                return nil
-            }
         }
         Lobby.install()
         // ⌘⌥N from any app
@@ -805,9 +840,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppIconChoice.apply()
         WebApps.shared.start()
         SpotlightIndex.scheduleRefresh()
-        // Safari and Passwords exports a quit or crash left unpacked
+        // Safari exports a quit or crash left unpacked
         try? FileManager.default.removeItem(at: SafariImport.exports)
-        try? FileManager.default.removeItem(at: ApplePasswordsImport.exports)
         if AppStorageLocation.reportsAndUpdates() {
             Diagnostics.watchExceptions()
             Task { await Reports.run() }
@@ -881,18 +915,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return menu?.performKeyEquivalent(with: event) == true
     }
 
-    /// ⇧⌘[ ⇧⌘] switch tabs from the key monitor, before AppKit's search of every menu and before the
+    /// Next Tab and Previous Tab's keys switch tabs from the key monitor, before AppKit's search of every menu and before the
     /// page; not under a modal panel, nor in the Web Inspector, whose own panels switch on them
     static func tabSwitchItem(in menus: [NSMenu], for event: NSEvent) -> (NSMenu, Int)? {
-        let mask: NSEvent.ModifierFlags = [.command, .shift]
-        guard PerfFlags.reservesTabKeys, NSApp.modalWindow == nil, !inInspector(event.window),
-            event.modifierFlags.intersection(keyModifiers) == mask,
-            let key = event.characters(byApplyingModifiers: .command), key == "[" || key == "]"
+        guard PerfFlags.reservesTabKeys, NSApp.modalWindow == nil, !inInspector(event.window), let combo = KeyCombo(event),
+            [ShortcutCommand.nextTab, .previousTab].contains(where: { Shortcuts.shared.combo($0) == combo })
         else { return nil }
         for menu in menus {
-            if let index = menu.items.firstIndex(where: { $0.isEnabled && $0.keyEquivalent == key && $0.keyEquivalentModifierMask == mask }) {
-                return (menu, index)
-            }
+            if let index = menu.items.firstIndex(where: { $0.isEnabled && KeyCombo($0) == combo }) { return (menu, index) }
         }
         return nil
     }

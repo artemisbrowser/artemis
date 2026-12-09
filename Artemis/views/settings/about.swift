@@ -24,6 +24,7 @@ struct AboutSettings: View {
             } label: {
                 Image(systemName: "arrow.up.right")
             }
+            .tooltip("Open \(title)")
             .accessibilityLabel("Open \(title)")
         }
         .settingsAnchor(id)
@@ -76,8 +77,12 @@ struct AboutSettings: View {
                         }
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
+                        if flow == .misplaced {
+                            InfoButton(
+                                "macOS is running Artemis from a temporary read-only copy, which updates can't replace. Quit Artemis, drag it into Applications, and open it from there.")
+                        }
                         Button(flow.offer?.title ?? "Check Now") { Updates.shared.act() }
-                            .disabled(flow.isBusy)
+                            .disabled(flow.isBusy || flow == .misplaced)
                     }
                     .settingsAnchor(.checkForUpdates)
                 }
@@ -179,7 +184,7 @@ struct AboutSettings: View {
                     link("Website", detail: "artemisbrowser.app", "https://artemisbrowser.app", id: .website)
                 }
                 Text("Artemis is made by Fin.")
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
             }
         }

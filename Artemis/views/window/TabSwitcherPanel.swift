@@ -39,7 +39,7 @@ private struct TabSwitcherPanel: View {
     let pick: (Int) -> Void
 
     private enum Metrics {
-        static let radius: CGFloat = 26
+        static let radius: CGFloat = Radius.panel
         static let inset: CGFloat = 10
         static let cardPadding: CGFloat = 6
         static let gap: CGFloat = 4
@@ -142,7 +142,7 @@ private struct TabSwitcherPanel: View {
                 .resizable()
                 .scaledToFit()
                 .frame(width: size, height: size)
-                .clipShape(RoundedRectangle(cornerRadius: size / 4))
+                .clipShape(RoundedRectangle(cornerRadius: size / 4, style: .continuous))
         } else {
             Image(systemName: "globe")
                 .font(.system(size: size * 0.75))

@@ -31,7 +31,7 @@ struct ExtensionsSettings: View {
             SettingsCard(title: "Installed") {
                 if extensions.installed.isEmpty {
                     Text("No extensions installed yet.")
-                        .font(.system(size: 13))
+                        .font(.body)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.installedExtensions)
@@ -59,7 +59,7 @@ struct ExtensionsSettings: View {
                 ForEach(CatalogEntry.curated) { entry in
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(entry.name).font(.system(size: 13, weight: .medium))
+                            Text(entry.name).font(.body.weight(.medium))
                             Text(entry.blurb).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -89,7 +89,7 @@ struct ExtensionsSettings: View {
                 if let addError {
                     Text(addError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(.error)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -189,9 +189,11 @@ enum BoostFile {
 
 /// off until the owner reads it here and approves it
 private struct BoostsSection: View {
+    @State private var removing: UUID?
     @State private var store = BoostStore.shared
     @AppStorage(BoostInjection.enabledKey) private var isEnabled = true
     @AppStorage(BoostInjection.indicatorKey) private var indicator = BoostInjection.Indicator.tint
+    @AppStorage(BoostInjection.darkKey) private var dark = BoostInjection.Dark.recolour
     @State private var editing: Boost?
     @State private var reviewing: Boost?
     @State private var newHost = ""
@@ -229,6 +231,12 @@ private struct BoostsSection: View {
                 selection: $indicator, options: [(.dot, "Dot"), (.bolt, "Bolt"), (.tint, "Tint")])
                 .settingsAnchor(.boostIndicator)
                 .disabled(!isEnabled)
+            SettingsPopUp(
+                title: "Dark", info: "How Dark turns a page dark: each colour rewritten, or a filter over the page.",
+                selection: $dark, options: [(.recolour, "Recolour"), (.filter, "Filter")])
+                .settingsAnchor(.boostDark)
+                .disabled(!isEnabled)
+                .onChange(of: dark) { BoostInjection.refresh() }
             ForEach(store.boosts) { boost in
                 HStack(spacing: 8) {
                     Toggle(
@@ -242,7 +250,7 @@ private struct BoostsSection: View {
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(boost.title).font(.system(size: 13, weight: .medium))
+                        Text(boost.title).font(.body.weight(.medium))
                         Text(summary(for: boost)).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -255,8 +263,13 @@ private struct BoostsSection: View {
                     }
                     Button("Export…") { export(boost) }
                         .accessibilityLabel("Export \(boost.title)")
-                    Button("Remove", role: .destructive) { store.remove(boost) }
+                    Button("Remove", role: .destructive) { removing = boost.id }
                         .accessibilityLabel("Remove \(boost.title)")
+                        .confirmationDialog(
+                            "Remove \(boost.title)?", isPresented: Binding { removing == boost.id } set: { if !$0 { removing = nil } }
+                        ) {
+                            Button("Remove", role: .destructive) { store.remove(boost) }
+                        }
                 }
                 .controlSize(.small)
                 .disabled(!isEnabled)
@@ -348,7 +361,7 @@ private struct BoostEditor: View {
         TextEditor(text: text)
             .font(.system(.caption, design: .monospaced))
             .frame(height: height)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).stroke(.separator))
     }
 }
 
@@ -392,7 +405,7 @@ struct BoostReview: View {
                     .padding(8)
             }
             .frame(height: 180)
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).stroke(.separator))
             HStack {
                 Button(cssOnly ? "Delete CSS" : "Delete Code", role: .destructive) {
                     if var cleared = BoostStore.shared.boosts.first(where: { $0.id == boost.id }) {
@@ -459,9 +472,9 @@ struct ExtensionRow: View {
             HStack(spacing: 10) {
                 icon
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(ext.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(ext.name).font(.body.weight(.semibold)).lineLimit(1)
                     Text([ext.version.map { "v\($0)" }, ext.source.label].compactMap(\.self).joined(separator: " · "))
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -503,7 +516,23 @@ struct ExtensionRow: View {
                     .controlSize(.mini)
                     .disabled(ext.refusesIncognito)
             }
-            .font(.system(size: 12))
+            .font(.callout)
+
+            if ext.refusesMoreSites || !ext.extraSites.isEmpty || !ext.extraPermissions.isEmpty {
+                HStack(spacing: 6) {
+                    Text("Access since install")
+                    InfoButton(
+                        ((ext.extraPermissions.sorted() + ext.extraSites.sorted()).isEmpty
+                            ? "" : "Allowed: " + (ext.extraPermissions.sorted() + ext.extraSites.sorted()).joined(separator: ", ") + ". ")
+                            + (ext.refusesMoreSites ? "It can't ask about other sites. " : "")
+                            + "Reset to be asked again.")
+                    Spacer()
+                    Button("Reset") { extensions.resetExtraAccess(ext) }
+                        .controlSize(.mini)
+                        .tooltip("Forget what \(ext.name) was allowed or refused since you installed it")
+                }
+                .font(.callout)
+            }
 
             // the master switch unloads every context, and another profile's isn't this one's
             if extensions.isMasterEnabled, ext.profiles.contains(extensions.currentProfile), !ext.context.isLoaded {
@@ -592,9 +621,9 @@ struct ExtensionRow: View {
         if let image = ext.icon(size: 32) {
             Image(nsImage: image).resizable().interpolation(.high)
                 .frame(width: 32, height: 32)
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
         } else {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                 .fill(.quaternary)
                 .frame(width: 32, height: 32)
                 .overlay(Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(.secondary))

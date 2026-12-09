@@ -55,7 +55,7 @@ struct FolderPeek: View {
             searchField
             if rows.isEmpty {
                 Text(query.isEmpty ? "Empty folder" : "No tabs match that search")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(ink.opacity(0.45))
                     .padding(.vertical, 10)
                     // a search holds the panel at its resting height; the message centres in that room
@@ -83,7 +83,7 @@ struct FolderPeek: View {
         .onGeometryChange(for: CGFloat.self, of: \.size.height) { height in
             if query.isEmpty { restingHeight = height }
         }
-        .chromeGlass(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .chromeGlass(in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
         // the panel comes up ready to type; focus has to wait a runloop turn for
         // the field to exist
@@ -115,7 +115,7 @@ struct FolderPeek: View {
                 prompt: Text("Search \(folder.name)…").foregroundStyle(ink.opacity(0.45))
             )
             .textFieldStyle(.plain)
-            .font(.system(size: 13))
+            .font(.body)
             .foregroundStyle(ink)
             .focused($isSearchFocused)
         }
@@ -168,7 +168,7 @@ private struct FolderPeekRow: View {
                 Image(nsImage: favicon)
                     .resizable().scaledToFit()
                     .frame(width: 16, height: 16)
-                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
             } else {
                 Image(systemName: "globe")
                     .font(.system(size: 12))
@@ -177,12 +177,12 @@ private struct FolderPeekRow: View {
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(tab.displayTitle)
-                    .font(.system(size: 13))
+                    .font(.body)
                     .foregroundStyle(ink.opacity(0.9))
                     .lineLimit(1)
                 if let subtitle {
                     Text(subtitle)
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(ink.opacity(0.45))
                         .lineLimit(1)
                 }
@@ -199,6 +199,11 @@ private struct FolderPeekRow: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { pick(tab) }
+        .focusable(interactions: .activate)
+        .onKeyPress(keys: [.return, .space]) { _ in
+            pick(tab)
+            return .handled
+        }
         .onTapGesture { pick(tab) }
     }
 }

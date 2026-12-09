@@ -7,18 +7,14 @@ import SwiftUI
 /// a colour swatch that opens `ColorPickerPanel` in a popover
 struct ColorSwatchPicker: View {
     @Binding var color: Color
-    var size: CGFloat = 26
     @State private var showing = false
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
         Button { showing.toggle() } label: {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(color)
-                .frame(width: size, height: size)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(.white.opacity(0.25), lineWidth: 1))
-                .shadow(color: .black.opacity(0.2), radius: 1, y: 1)
+            shape.fill(color)
+                .frame(width: 26, height: 26)
+                .overlay(shape.strokeBorder(.primary.opacity(0.15)))
         }
         .buttonStyle(.plain)
         .tooltip("Colour")
@@ -28,365 +24,303 @@ struct ColorSwatchPicker: View {
     }
 }
 
-/// an HSB colour picker: saturation/brightness field, hue rail, an editable
-/// value in the chosen format, and per-channel sliders for that format
+/// a colour as the picker holds it, each part 0...1. hue survives a trip through grey
+struct HSB: Equatable {
+    var h = 0.0
+    var s = 1.0
+    var b = 1.0
+
+    var color: Color { Color(hue: h, saturation: s, brightness: b) }
+
+    var rgb: (r: Double, g: Double, b: Double) {
+        let sector = floor(h * 6), f = h * 6 - sector
+        let p = b * (1 - s), q = b * (1 - f * s), t = b * (1 - (1 - f) * s)
+        switch Int(sector) % 6 {
+        case 0: return (b, t, p)
+        case 1: return (q, b, p)
+        case 2: return (p, b, t)
+        case 3: return (p, q, b)
+        case 4: return (t, p, b)
+        default: return (b, p, q)
+        }
+    }
+
+    var hsl: (s: Double, l: Double) {
+        let l = b * (1 - s / 2), m = min(l, 1 - l)
+        return (m == 0 ? 0 : (b - l) / m, l)
+    }
+
+    mutating func set(r: Double, g: Double, b blue: Double) {
+        let top = max(r, g, blue), spread = top - min(r, g, blue)
+        if spread > 0 {
+            let sixth = top == r ? (g - blue) / spread : top == g ? 2 + (blue - r) / spread : 4 + (r - g) / spread
+            h = (sixth / 6 + 1).truncatingRemainder(dividingBy: 1)
+        }
+        s = top == 0 ? 0 : spread / top
+        b = top
+    }
+
+    mutating func set(hslSaturation: Double, lightness: Double) {
+        b = lightness + hslSaturation * min(lightness, 1 - lightness)
+        s = b == 0 ? 0 : 2 * (1 - lightness / b)
+    }
+}
+
+/// how the picker writes a colour out and reads one back
+enum ColorFormat: String, CaseIterable {
+    case hex = "Hex"
+    case rgb = "RGB"
+    case hsl = "HSL"
+    case hsv = "HSV"
+
+    func text(_ c: HSB) -> String {
+        func n(_ value: Double, _ scale: Double) -> Int { Int((value * scale).rounded()) }
+        let (r, g, b) = c.rgb
+        switch self {
+        case .hex: return String(format: "#%02X%02X%02X", n(r, 255), n(g, 255), n(b, 255))
+        case .rgb: return "rgb(\(n(r, 255)), \(n(g, 255)), \(n(b, 255)))"
+        case .hsl: return "hsl(\(n(c.h, 360)), \(n(c.hsl.s, 100))%, \(n(c.hsl.l, 100))%)"
+        case .hsv: return "hsv(\(n(c.h, 360)), \(n(c.s, 100))%, \(n(c.b, 100))%)"
+        }
+    }
+
+    /// `text` read onto `current`, whose hue a grey keeps; nil when it isn't in this format
+    func parse(_ text: String, onto current: HSB) -> HSB? {
+        var c = current
+        if self == .hex {
+            let digits = text.trimmingCharacters(in: .whitespaces).drop { $0 == "#" }
+            guard digits.count == 6, let v = Int(digits, radix: 16) else { return nil }
+            c.set(r: Double(v >> 16 & 0xFF) / 255, g: Double(v >> 8 & 0xFF) / 255, b: Double(v & 0xFF) / 255)
+            return c
+        }
+        let n = text.components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted)
+            .compactMap(Double.init)
+        guard n.count >= 3 else { return nil }
+        func unit(_ value: Double, _ scale: Double) -> Double { min(max(value / scale, 0), 1) }
+        switch self {
+        case .rgb: c.set(r: unit(n[0], 255), g: unit(n[1], 255), b: unit(n[2], 255))
+        case .hsl:
+            c.h = unit(n[0], 360)
+            c.set(hslSaturation: unit(n[1], 100), lightness: unit(n[2], 100))
+        default: c = HSB(h: unit(n[0], 360), s: unit(n[1], 100), b: unit(n[2], 100))
+        }
+        return c
+    }
+}
+
+/// a colour picker: a saturation and brightness field, a hue rail, the value as editable
+/// text in a chosen format, and a slider for each of that format's channels
 struct ColorPickerPanel: View {
     @Binding var color: Color
 
-    private enum Fmt: String, CaseIterable { case hex = "HEX", rgb = "RGB", hsl = "HSL", hsv = "HSV" }
+    @State private var hsb = HSB()
+    @State private var format = ColorFormat.hex
+    @State private var text = ""
 
-    @State private var hue = 0.0
-    @State private var sat = 1.0
-    @State private var bri = 1.0
-    @State private var format: Fmt = .hex
-    @State private var value = ""
-
-    private static let ring = Color(red: 0.2, green: 0.83, blue: 0.7)
+    private static let knobSize: CGFloat = 16
+    private static let hues = stride(from: 0.0, through: 1.0, by: 1.0 / 12).map {
+        Color(hue: $0, saturation: 1, brightness: 1)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            svField
-            hueRail
-            formatRow
-            // hex has no channels to tune
-            if format != .hex {
-                Divider().opacity(0.4)
-                fineTune
+        VStack(spacing: 12) {
+            field
+            HStack(spacing: 10) {
+                iconButton("Pick from screen", "eyedropper", action: sample)
+                hueRail
             }
-        }
-        .padding(16)
-        .frame(width: 344)
-        .onAppear(perform: load)
-        .onChange(of: format) { syncValue() }
-    }
-
-    // MARK: Header
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(live)
-                .frame(width: 46, height: 46)
-                .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.white.opacity(0.18)))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(value)
-                    .font(.system(size: 15, weight: .bold).monospaced())
-                    .contentTransition(.numericText())
-                    .lineLimit(1).minimumScaleFactor(0.7)
-                Text("Current colour").font(.system(size: 11)).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 4)
             HStack(spacing: 6) {
-                actionButton("shuffle", help: "Random") { randomise() }
-                actionButton("doc.on.doc", help: "Copy") { copy() }
-                actionButton("eyedropper", help: "Pick from screen") { sample() }
+                GlassMenu(title: "Format", value: format.rawValue) {
+                    Picker("Format", selection: $format) {
+                        ForEach(ColorFormat.allCases, id: \.self) { Text($0.rawValue) }
+                    }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
+                }
+                TextField("Colour value", text: $text)
+                    .textFieldStyle(.plain)
+                    .font(.callout.monospaced())
+                    .padding(.horizontal, 12)
+                    .frame(height: GlassControl.height)
+                    .glassEffect(.regular, in: .capsule)
+                    .onSubmit(applyText)
+                    .accessibilityLabel("Colour value")
+                iconButton("Copy", "doc.on.doc") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                iconButton("Random", "shuffle") {
+                    edit(animated: true) {
+                        $0 = HSB(h: .random(in: 0..<1), s: .random(in: 0.45...1), b: .random(in: 0.5...1))
+                    }
+                }
             }
+            if !channels.isEmpty { channelSliders }
         }
+        .padding(14)
+        .frame(width: 300)
+        .onAppear {
+            let ns = NSColor(color).usingColorSpace(.sRGB) ?? .black
+            hsb.set(r: ns.redComponent, g: ns.greenComponent, b: ns.blueComponent)
+            text = format.text(hsb)
+        }
+        .onChange(of: format) { text = format.text(hsb) }
     }
 
-    private func actionButton(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.primary.opacity(0.8))
-                .frame(width: 30, height: 30)
-                .glassEffect(.regular, in: .rect(cornerRadius: 9))
-        }
-        .buttonStyle(.plain)
-        .tooltip(help)
+    private func iconButton(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(title, systemImage: symbol, action: action)
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .tooltip(title)
     }
 
-    // MARK: Saturation / Brightness field
+    static func knob(_ fill: Color) -> some View {
+        Circle().fill(fill)
+            .overlay(Circle().strokeBorder(.white, lineWidth: 2))
+            .frame(width: knobSize, height: knobSize)
+            .shadow(color: .black.opacity(0.3), radius: 1, y: 0.5)
+    }
 
-    private var svField: some View {
-        GeometryReader { geo in
-            let w = geo.size.width, h = geo.size.height
+    // MARK: Field and rail
+
+    private var field: some View {
+        let shape = RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+        return GeometryReader { geo in
+            let size = geo.size
             ZStack {
                 LinearGradient(
-                    colors: [.white, Color(hue: hue, saturation: 1, brightness: 1)],
+                    colors: [.white, Color(hue: hsb.h, saturation: 1, brightness: 1)],
                     startPoint: .leading, endPoint: .trailing)
                 LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(.white.opacity(0.12), lineWidth: 1))
-            .overlay(svKnob.position(x: sat * w, y: (1 - bri) * h))
-            .contentShape(Rectangle())
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(.primary.opacity(0.1)))
+            .overlay(Self.knob(hsb.color).position(x: hsb.s * size.width, y: (1 - hsb.b) * size.height))
+            .contentShape(.rect)
             .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { v in
-                        sat = clamp(v.location.x / w)
-                        bri = 1 - clamp(v.location.y / h)
-                        push()
-                    })
+                DragGesture(minimumDistance: 0).onChanged { drag in
+                    edit {
+                        $0.s = unit(drag.location.x / size.width)
+                        $0.b = 1 - unit(drag.location.y / size.height)
+                    }
+                })
         }
         .frame(height: 150)
+        .accessibilityElement()
+        .accessibilityLabel("Saturation and brightness")
     }
 
-    private var svKnob: some View {
-        Circle().fill(.white.opacity(0.001))
-            .frame(width: 18, height: 18)
-            .overlay(Circle().strokeBorder(.white, lineWidth: 3))
-            .shadow(color: .black.opacity(0.35), radius: 1.5)
-    }
-
-    // MARK: Hue rail
-
+    /// the knob's centre runs between the rail's end caps, and the hues with it
     private var hueRail: some View {
         GeometryReader { geo in
-            let w = geo.size.width
+            let cap = Self.knobSize / 2, travel = geo.size.width - Self.knobSize
             Capsule()
-                .fill(LinearGradient(colors: Self.hueStops, startPoint: .leading, endPoint: .trailing))
+                .fill(
+                    LinearGradient(
+                        colors: Self.hues,
+                        startPoint: UnitPoint(x: cap / geo.size.width, y: 0.5),
+                        endPoint: UnitPoint(x: 1 - cap / geo.size.width, y: 0.5)))
                 .overlay(
-                    Circle().fill(Color(hue: hue, saturation: 1, brightness: 1))
-                        .frame(width: 18, height: 18)
-                        .overlay(Circle().strokeBorder(.white, lineWidth: 3))
-                        .shadow(color: .black.opacity(0.3), radius: 1.5)
-                        .position(x: hue * w, y: geo.size.height / 2))
-                .contentShape(Rectangle())
+                    Self.knob(Color(hue: hsb.h, saturation: 1, brightness: 1))
+                        .position(x: cap + hsb.h * travel, y: cap))
+                .contentShape(.rect)
                 .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { v in hue = clamp(v.location.x / w); push() })
+                    DragGesture(minimumDistance: 0).onChanged { drag in
+                        edit { $0.h = unit((drag.location.x - cap) / travel) }
+                    })
         }
-        .frame(height: 16)
+        .frame(height: Self.knobSize)
+        .accessibilityElement()
+        .accessibilityLabel("Hue")
     }
 
-    // MARK: Format + value
+    // MARK: Channels
 
-    private var formatRow: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("FORMAT").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary.opacity(0.45))
-                Menu {
-                    ForEach(Fmt.allCases, id: \.self) { f in Button(f.rawValue) { format = f } }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(format.rawValue).font(.system(size: 13, weight: .semibold))
-                        Spacer(minLength: 0)
-                        Image(systemName: "chevron.up.chevron.down").font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.5))
-                    }
-                    .padding(.horizontal, 11).padding(.vertical, 8)
-                    .glassEffect(.regular, in: .rect(cornerRadius: 10))
-                }
-                .buttonStyle(.plain)
-                .frame(width: 96)
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("VALUE").font(.system(size: 11, weight: .semibold)).foregroundStyle(.primary.opacity(0.45))
-                TextField("", text: $value)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13).monospaced())
-                    .accessibilityLabel("Colour value")
-                    .onSubmit(applyValue)
-                    .padding(.horizontal, 11).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(.primary.opacity(0.06)))
-            }
-        }
+    private struct Channel {
+        let label: String
+        /// 0...1
+        let value: Double
+        let scale: Double
+        var unit = ""
+        let set: (inout HSB, Double) -> Void
     }
 
-    // MARK: Fine tune
-
-    private var fineTune: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Fine tune").font(.system(size: 14, weight: .semibold))
-            switch format {
-            case .hex:
-                EmptyView()
-            case .rgb:
-                let (r, g, b) = rgbD()
-                fineSlider("R", r * 255, 0...255, "\(Int(round(r * 255)))",
-                    [srgb(0, g, b), srgb(1, g, b)]) { setRGB($0 / 255, g, b) }
-                fineSlider("G", g * 255, 0...255, "\(Int(round(g * 255)))",
-                    [srgb(r, 0, b), srgb(r, 1, b)]) { setRGB(r, $0 / 255, b) }
-                fineSlider("B", b * 255, 0...255, "\(Int(round(b * 255)))",
-                    [srgb(r, g, 0), srgb(r, g, 1)]) { setRGB(r, g, $0 / 255) }
-            case .hsl:
-                let (h, s, l) = hslD()
-                fineSlider("Hue", h * 360, 0...360, "\(Int(round(h * 360)))°", Self.hueStops) {
-                    hue = $0 / 360; push()
-                }
-                fineSlider("Saturation", s * 100, 0...100, "\(Int(round(s * 100)))%",
-                    [hslColor(h, 0, l), hslColor(h, 1, l)]) { setHSL(h, $0 / 100, l) }
-                fineSlider("Lightness", l * 100, 0...100, "\(Int(round(l * 100)))%",
-                    [.black, hslColor(h, s, 0.5), .white]) { setHSL(h, s, $0 / 100) }
-            case .hsv:
-                fineSlider("Hue", hue * 360, 0...360, "\(Int(round(hue * 360)))°", Self.hueStops) {
-                    hue = $0 / 360; push()
-                }
-                fineSlider("Saturation", sat * 100, 0...100, "\(Int(round(sat * 100)))%",
-                    [Color(hue: hue, saturation: 0, brightness: bri), Color(hue: hue, saturation: 1, brightness: bri)]) {
-                    sat = $0 / 100; push()
-                }
-                fineSlider("Value", bri * 100, 0...100, "\(Int(round(bri * 100)))%",
-                    [.black, Color(hue: hue, saturation: sat, brightness: 1)]) { bri = $0 / 100; push() }
-            }
+    private var channels: [Channel] {
+        let (r, g, b) = hsb.rgb, (s, l) = hsb.hsl
+        let hue = Channel(label: "Hue", value: hsb.h, scale: 360, unit: "°") { $0.h = $1 }
+        switch format {
+        case .hex: return []
+        case .rgb:
+            return [
+                Channel(label: "Red", value: r, scale: 255) { $0.set(r: $1, g: g, b: b) },
+                Channel(label: "Green", value: g, scale: 255) { $0.set(r: r, g: $1, b: b) },
+                Channel(label: "Blue", value: b, scale: 255) { $0.set(r: r, g: g, b: $1) },
+            ]
+        case .hsl:
+            return [
+                hue,
+                Channel(label: "Saturation", value: s, scale: 100, unit: "%") {
+                    $0.set(hslSaturation: $1, lightness: l)
+                },
+                Channel(label: "Lightness", value: l, scale: 100, unit: "%") {
+                    $0.set(hslSaturation: s, lightness: $1)
+                },
+            ]
+        case .hsv:
+            return [
+                hue,
+                Channel(label: "Saturation", value: hsb.s, scale: 100, unit: "%") { $0.s = $1 },
+                Channel(label: "Brightness", value: hsb.b, scale: 100, unit: "%") { $0.b = $1 },
+            ]
         }
     }
 
-    private func fineSlider(
-        _ label: String, _ value: Double, _ range: ClosedRange<Double>, _ display: String,
-        _ track: [Color], _ onChange: @escaping (Double) -> Void
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(label).font(.system(size: 12)).foregroundStyle(.primary.opacity(0.7))
-                Spacer()
-                Text(display).font(.system(size: 12).monospacedDigit())
-                    .contentTransition(.numericText())
-                    .foregroundStyle(.primary.opacity(0.4))
-            }
-            GeometryReader { geo in
-                let w = geo.size.width
-                let t = (value - range.lowerBound) / (range.upperBound - range.lowerBound)
-                ZStack(alignment: .leading) {
-                    Capsule().fill(LinearGradient(colors: track, startPoint: .leading, endPoint: .trailing))
-                        .frame(height: 8)
-                    Circle().fill(.white).frame(width: 16, height: 16)
-                        .overlay(Circle().strokeBorder(Self.ring, lineWidth: 3))
-                        .shadow(color: .black.opacity(0.3), radius: 1.5)
-                        .offset(x: t * (w - 16))
+    private var channelSliders: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
+            ForEach(channels, id: \.label) { channel in
+                GridRow {
+                    Text(channel.label)
+                    Slider(
+                        value: Binding(
+                            get: { channel.value * channel.scale },
+                            set: { new in edit { channel.set(&$0, new / channel.scale) } }),
+                        in: 0...channel.scale
+                    )
+                    .accessibilityLabel(channel.label)
+                    // a fixed width: the slider keeps its length as the digits change
+                    Text("\(Int((channel.value * channel.scale).rounded()))\(channel.unit)")
+                        .monospacedDigit()
+                        .frame(width: 36, alignment: .trailing)
                 }
-                .frame(height: 16)
-                .contentShape(Rectangle())
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { v in
-                            let nt = min(max((v.location.x - 8) / (w - 16), 0), 1)
-                            onChange(range.lowerBound + nt * (range.upperBound - range.lowerBound))
-                        })
             }
-            .frame(height: 16)
+        }
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .controlSize(.small)
+    }
+
+    // MARK: Edits
+
+    /// drags pass `animated: false`, so the knob stays under the pointer
+    private func edit(animated: Bool = false, _ change: (inout HSB) -> Void) {
+        withAnimation(animated ? Motion.hover : nil) {
+            change(&hsb)
+            color = hsb.color
+            text = format.text(hsb)
         }
     }
 
-    // MARK: Colour plumbing
-
-    private var live: Color { Color(hue: hue, saturation: sat, brightness: bri) }
-
-    private func load() {
-        let ns = NSColor(color).usingColorSpace(.sRGB) ?? .black
-        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        if s > 0.0001 { hue = Double(h) }
-        sat = Double(s); bri = Double(b)
-        syncValue()
-    }
-
-    private func push() {
-        color = live
-        syncValue()
-    }
-
-    private func randomise() {
-        // only discrete jumps animate; drags stay instant so the knob tracks the pointer
-        withAnimation(.snappy(duration: 0.4)) {
-            hue = .random(in: 0...1); sat = .random(in: 0.45...1); bri = .random(in: 0.5...1)
-            push()
-        }
-    }
-
-    private func copy() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+    private func applyText() {
+        guard let parsed = format.parse(text, onto: hsb) else { return text = format.text(hsb) }
+        edit(animated: true) { $0 = parsed }
     }
 
     private func sample() {
         NSColorSampler().show { picked in
-            guard let picked else { return }
-            let c = picked.usingColorSpace(.sRGB).map(Color.init) ?? color
-            withAnimation(.snappy(duration: 0.4)) { color = c; load() }
+            guard let picked = picked?.usingColorSpace(.sRGB) else { return }
+            edit(animated: true) { $0.set(r: picked.redComponent, g: picked.greenComponent, b: picked.blueComponent) }
         }
     }
 
-    // MARK: Conversions
-
-    private func srgb(_ r: Double, _ g: Double, _ b: Double) -> Color {
-        Color(.sRGB, red: clampD(r), green: clampD(g), blue: clampD(b))
-    }
-
-    private func rgbD() -> (Double, Double, Double) {
-        let ns = NSColor(live).usingColorSpace(.sRGB) ?? .black
-        return (Double(ns.redComponent), Double(ns.greenComponent), Double(ns.blueComponent))
-    }
-
-    private func hslD() -> (Double, Double, Double) {
-        let (r, g, b) = rgbD()
-        let mx = max(r, g, b), mn = min(r, g, b), l = (mx + mn) / 2, d = mx - mn
-        let s = d == 0 ? 0 : d / (1 - abs(2 * l - 1))
-        return (hue, s, l)
-    }
-
-    private func hslColor(_ h: Double, _ s: Double, _ l: Double) -> Color {
-        let c = (1 - abs(2 * l - 1)) * s
-        let x = c * (1 - abs((h * 6).truncatingRemainder(dividingBy: 2) - 1))
-        let m = l - c / 2
-        let (r, g, b): (Double, Double, Double)
-        switch h * 6 {
-        case ..<1: (r, g, b) = (c, x, 0)
-        case ..<2: (r, g, b) = (x, c, 0)
-        case ..<3: (r, g, b) = (0, c, x)
-        case ..<4: (r, g, b) = (0, x, c)
-        case ..<5: (r, g, b) = (x, 0, c)
-        default: (r, g, b) = (c, 0, x)
-        }
-        return srgb(r + m, g + m, b + m)
-    }
-
-    private func setRGB(_ r: Double, _ g: Double, _ b: Double) {
-        color = srgb(r, g, b); load()
-    }
-
-    private func setHSL(_ h: Double, _ s: Double, _ l: Double) {
-        color = hslColor(h, s, l); load()
-    }
-
-    // MARK: Format value
-
-    private func syncValue() {
-        let ns = NSColor(live).usingColorSpace(.sRGB) ?? .black
-        let r = Int(round(ns.redComponent * 255)), g = Int(round(ns.greenComponent * 255))
-        let b = Int(round(ns.blueComponent * 255))
-        switch format {
-        case .hex: value = String(format: "#%02X%02X%02X", r, g, b)
-        case .rgb: value = "rgb(\(r), \(g), \(b))"
-        case .hsl: let (h, s, l) = hslD(); value = "hsl(\(Int(round(h * 360))), \(Int(round(s * 100)))%, \(Int(round(l * 100)))%)"
-        case .hsv: value = "hsv(\(Int(round(hue * 360))), \(Int(round(sat * 100)))%, \(Int(round(bri * 100)))%)"
-        }
-    }
-
-    private func applyValue() {
-        withAnimation(.snappy(duration: 0.4)) { applyValueChange() }
-    }
-
-    private func applyValueChange() {
-        switch format {
-        case .hex:
-            let s = value.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "#", with: "")
-            guard s.count == 6, let v = Int(s, radix: 16) else { syncValue(); return }
-            setRGB(Double((v >> 16) & 0xFF) / 255, Double((v >> 8) & 0xFF) / 255, Double(v & 0xFF) / 255)
-        case .rgb:
-            let n = numbers(value); guard n.count >= 3 else { syncValue(); return }
-            setRGB(n[0] / 255, n[1] / 255, n[2] / 255)
-        case .hsl:
-            let n = numbers(value); guard n.count >= 3 else { syncValue(); return }
-            setHSL(n[0] / 360, n[1] / 100, n[2] / 100)
-        case .hsv:
-            let n = numbers(value); guard n.count >= 3 else { syncValue(); return }
-            hue = clampD(n[0] / 360); sat = clampD(n[1] / 100); bri = clampD(n[2] / 100); push()
-        }
-    }
-
-    private func numbers(_ s: String) -> [Double] {
-        s.components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted).compactMap(Double.init)
-    }
-
-    private func clamp(_ v: CGFloat) -> Double { Double(min(max(v, 0), 1)) }
-    private func clampD(_ v: Double) -> Double { min(max(v, 0), 1) }
-
-    private static let hueStops: [Color] =
-        stride(from: 0.0, through: 1.0, by: 1.0 / 12).map { Color(hue: $0, saturation: 1, brightness: 1) }
+    private func unit(_ value: CGFloat) -> Double { Double(min(max(value, 0), 1)) }
 }

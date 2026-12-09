@@ -100,6 +100,12 @@ enum Motion {
     /// opacity and colour cross-fades, with no bounce
     static let fade = Animation.easeInOut(duration: 0.2)
 
+    /// a small surface answering the pointer at once, with no bounce
+    static let quick = Animation.easeOut(duration: 0.12)
+
+    /// a load bar's fill catching up with the page's progress
+    static let progress = Animation.easeOut(duration: 0.25)
+
     /// the web card swapping pages, eased in and out by `PageStackView`
     static let contentSwapDuration: TimeInterval = 0.08
 }

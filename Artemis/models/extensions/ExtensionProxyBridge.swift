@@ -506,11 +506,11 @@ final class ExtensionProxyBridge {
     }
 
     /// the profile's cookies a request to `url` carries, as a Cookie header: RFC 6265 domain, path,
-    /// secure and expiry matching, where a domain without a leading dot is that host alone
+    /// secure, port-list and expiry matching, where a domain without a leading dot is that host alone
     static func cookieHeader(for url: URL, in profile: UUID) async -> String? {
         guard let host = url.host()?.lowercased() else { return nil }
-        let scheme = url.scheme?.lowercased()
-        let effectivePort = url.port ?? (scheme == "https" ? 443 : 80)
+        let secure = url.scheme?.lowercased() == "https"
+        let port = NSNumber(value: url.port ?? (secure ? 443 : 80))
         let path = url.path(percentEncoded: true).isEmpty ? "/" : url.path(percentEncoded: true)
         let now = Date()
         let matching = await ProfileStore.dataStore(for: profile).httpCookieStore.allCookies().filter { cookie in
@@ -520,8 +520,8 @@ final class ExtensionProxyBridge {
                 path == cookie.path
                 || path.hasPrefix(cookie.path)
                     && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).hasPrefix("/"))
-            let portOK = cookie.portList.map { $0.isEmpty || $0.contains(NSNumber(value: effectivePort)) } ?? true
-            return domainOK && pathOK && portOK && (!cookie.isSecure || scheme == "https")
+            return domainOK && pathOK && (!cookie.isSecure || secure)
+                && cookie.portList.map { $0.isEmpty || $0.contains(port) } ?? true
                 && (cookie.expiresDate ?? .distantFuture) > now
         }
         guard !matching.isEmpty else { return nil }
@@ -548,7 +548,7 @@ final class ExtensionProxyBridge {
         _ message: [String: Any], for context: WKWebExtensionContext, in profile: UUID
     ) async -> [String: Any] {
         guard let raw = message["url"] as? String, let url = URL(string: raw),
-            let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http"
+            ["https", "http"].contains(url.scheme?.lowercased())
         else { return [:] }
 
         let cookieStore = ProfileStore.dataStore(for: profile).httpCookieStore
@@ -567,8 +567,7 @@ final class ExtensionProxyBridge {
 
         let session = URLSession(
             configuration: sessionConfiguration(in: profile),
-            delegate: BridgedFetchRedirects(profile: profile, crossOriginCookies: true) { context.hasAccess(to: $0) },
-            delegateQueue: nil)
+            delegate: BridgedFetchRedirects(profile: profile, crossOriginCookies: true) { context.hasAccess(to: $0) }, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, response) = try await session.data(for: request)

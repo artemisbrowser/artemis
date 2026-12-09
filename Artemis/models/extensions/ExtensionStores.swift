@@ -27,6 +27,9 @@ enum ExtensionStores {
     /// the Chrome build claimed to the update endpoint, which refuses outdated ones
     private static let chromeProductVersion = "131.0.0.0"
 
+    /// the stores' hosts, where agents' native input never goes
+    static let hosts: Set = ["chromewebstore.google.com", "chrome.google.com", "addons.mozilla.org"]
+
     /// store landing pages the "+" chooser opens for browsing
     static let chromeWebStoreHome = URL(string: "https://chromewebstore.google.com/")!
     static let firefoxAddonsHome = URL(string: "https://addons.mozilla.org/firefox/")!
@@ -95,8 +98,7 @@ enum ExtensionStores {
     /// pull the 32-char extension id out of a chromewebstore.google.com URL
     private static func chromeExtensionID(from url: URL) -> String? {
         guard url.scheme?.lowercased() == "https",
-            let host = url.host()?.lowercased(),
-            host == "chromewebstore.google.com" || host == "chrome.google.com"
+            ["chromewebstore.google.com", "chrome.google.com"].contains(url.host()?.lowercased())
         else { return nil }
         // .../detail/<slug>/<id> or .../detail/<id>
         return url.pathComponents.last { $0.range(of: "^[a-p]{32}$", options: .regularExpression) != nil }
@@ -147,9 +149,7 @@ enum ExtensionStores {
 
     /// pull the add-on slug out of an addons.mozilla.org URL
     private static func firefoxSlug(from url: URL) -> String? {
-        guard url.scheme?.lowercased() == "https",
-            url.host()?.lowercased() == "addons.mozilla.org"
-        else { return nil }
+        guard url.scheme?.lowercased() == "https", url.host()?.lowercased() == "addons.mozilla.org" else { return nil }
         // .../addon/<slug>/...
         guard let i = url.pathComponents.firstIndex(of: "addon"),
             url.pathComponents.indices.contains(i + 1)

@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
-import ImageIO
 import SwiftUI
 import Translation
 import UniformTypeIdentifiers
@@ -74,7 +73,9 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// what ✕ does to it: an incognito pin has no archive to go to
     var closeTitle: String { isPinned ? (isPrivate ? "Close Pinned Tab" : "Archive Pinned Tab") : "Close Tab" }
-    private(set) var url: URL?
+    private(set) var url: URL? {
+        didSet { if url != oldValue { DevMode.mark(self) } }
+    }
     private(set) var isLoading = false
     private(set) var progress: Double = 0
     /// true briefly after a load completes so the progress bar can run to 100%
@@ -89,6 +90,8 @@ final class BrowserTab: NSObject, Identifiable {
     private(set) var lastAttemptedURL: URL?
     /// the url `load` asked for, until that navigation commits or otherwise ends
     private(set) var requestedURL: URL?
+    /// the requested load reopens the tab, at launch or from sleep, so a file it turns into asks first
+    @ObservationIgnored private var requestReopens = false
     /// the page `load` left for an extension's page, while this web view is that extension's
     @ObservationIgnored private var pageUnderExtension: URL?
     /// this web view is built from an extension's configuration: WebKit loads only that extension's pages in it
@@ -130,7 +133,9 @@ final class BrowserTab: NSObject, Identifiable {
     /// seconds a press in this tab's page stays good for one download and one app launch
     private static let gestureWindow: TimeInterval = 10
     /// human-readable load failure, nil when fine; drives the error page
-    private(set) var loadError: String?
+    private(set) var loadError: String? {
+        didSet { DevMode.mark(self) }
+    }
     static let crashLoopError = "Artemis stopped reloading it after it crashed twice in a minute."
     static let webArchiveError = "Web archives open only from a file on this Mac. Download it, then open the file."
     /// set while the tab shows a local web archive, in a web view of the reader's own
@@ -182,48 +187,6 @@ final class BrowserTab: NSObject, Identifiable {
     /// an agent task's say over each navigation here, with the time of the user's own press when one
     /// started it; false cancels it
     var agentGate: ((WKNavigationAction, Date?) -> Bool)?
-
-    struct AgentArmedUpload {
-        let urls: [URL]
-        let consumed: (Result<[URL], AgentFailure>) -> Void
-    }
-
-    struct AgentDialogPolicy {
-        var accept: Bool
-        var promptText: String
-        var once: Bool
-    }
-
-    struct AgentDialogRecord {
-        let kind: String
-        let message: String
-        let host: String
-        let handled: Bool
-        let accepted: Bool?
-        let timestamp: Date
-    }
-
-    @ObservationIgnored var agentArmedUpload: AgentArmedUpload?
-    @ObservationIgnored var agentDialogPolicy: AgentDialogPolicy?
-    @ObservationIgnored private(set) var recentAgentDialogs: [AgentDialogRecord] = []
-    @ObservationIgnored private(set) var agentNetworkLog: [[String: Any]] = []
-
-    func clearAgentHooks() {
-        agentArmedUpload = nil
-        agentDialogPolicy = nil
-    }
-
-    func clearAgentNetworkLog() {
-        agentNetworkLog.removeAll()
-    }
-
-    private func recordAgentNetwork(_ entry: [String: Any]) {
-        guard agentName != nil else { return }
-        agentNetworkLog.append(entry)
-        if agentNetworkLog.count > 200 {
-            agentNetworkLog.removeFirst(agentNetworkLog.count - 200)
-        }
-    }
 
     /// set through `navigator.setAppBadge`, and dropped once the tab leaves `appBadgeOrigin`
     private(set) var appBadge: AppBadge?
@@ -322,6 +285,48 @@ final class BrowserTab: NSObject, Identifiable {
     /// the slot that last held this tab's web view, where the mini-player hands it back
     @ObservationIgnored weak var webHost: WebHostView?
 
+    /// the toolbar row carries developer mode's items for this page
+    var isDevPage = false
+    /// this document's console errors and warnings, kept only on a developer-mode page
+    var devLog: [DevMode.Entry] = []
+    /// the log outlives the document it came from
+    var devKeepsLog = false
+    /// the size the page is laid out at, in css px; the host scales it down to fit the card
+    var devViewport: CGSize? {
+        didSet {
+            if let devViewport { DevMode.lastViewport = devViewport }
+            webHost?.needsLayout = true
+        }
+    }
+    /// the error the toolbar's console count spells out for a moment
+    var devToast: DevMode.Entry?
+    /// developer mode's open popover
+    var devOpen: DevMode.Panel?
+    /// the scale the host drew `devViewport` at
+    var devScale: CGFloat = 1
+    /// the colour scheme the page is told, over the system's
+    var devDark: Bool? {
+        didSet { scheme() }
+    }
+    /// the page is styled as its print media
+    var devPrint = false {
+        didSet { if devPrint != oldValue { madeWebView?.mediaType = devPrint ? "print" : nil } }
+    }
+    /// a Boost's Dark covers the page
+    var boostDark = false {
+        didSet { if boostDark != oldValue { scheme() } }
+    }
+    private func scheme() {
+        madeWebView?.appearance = (devDark ?? (boostDark ? true : nil)).flatMap { NSAppearance(named: $0 ? .darkAqua : .aqua) }
+    }
+    func endDeveloperState() {
+        if devViewport != nil { devViewport = nil }
+        if devDark != nil { devDark = nil }
+        if devPrint { devPrint = false }
+        if !devLog.isEmpty { devLog = [] }
+        if devKeepsLog { devKeepsLog = false }
+    }
+
     /// the page's last frame, for a second window showing the same tab: only one
     /// window can hold the live web view, and the other stands this in
     var stillFrame: NSImage?
@@ -335,6 +340,17 @@ final class BrowserTab: NSObject, Identifiable {
     private(set) var pendingDialog: PageDialogRequest?
     /// an upload's open panel is up
     @ObservationIgnored private(set) var isChoosingFile = false
+    /// armed by an agent's upload: answers the next open panel in the user's stead
+    @ObservationIgnored var agentPicker: ((WKOpenPanelParameters, WKFrameInfo) -> [URL]?)?
+    /// folders holding an agent's upload copies for this page, removed once it is gone
+    @ObservationIgnored var agentUploads: [URL] = []
+    /// armed by an agent's download: the next download the page starts saves here, unasked
+    /// the agent folder and the link an agent's download call clicked; `granted` once that link's own download went ahead
+    @ObservationIgnored var agentDownload: (folder: URL, link: URL, granted: Bool)?
+    /// an outside agent's standing answer to a page dialog, set only while that agent's own act runs; nil leaves it to the user
+    @ObservationIgnored var agentDialogAnswer: ((PageDialogRequest.Kind, String) -> PageDialogRequest.Answer?)?
+    /// until then trusted input here may be an outside agent's native event, which no autofill offer or pick answers
+    @ObservationIgnored var nativeInputUntil = Date.distantPast
     /// the user asked this page to stop putting up dialogs; cleared on navigation
     private var suppressesDialogs = false
     /// dialogs since the last commit — the second one earns a suppression offer
@@ -360,8 +376,10 @@ final class BrowserTab: NSObject, Identifiable {
     /// each host's trust from this page's challenges, until the next commit. a failed
     /// load carries none, so the certificate its error page asks about is kept here
     @ObservationIgnored private(set) var serverTrusts: [String: SecTrust] = [:]
-    /// the URL of the main frame's HTTP response since this navigation started; nil for local or file HTML
-    @ObservationIgnored private var mainHTTPResponse: URL?
+    /// the main frame's HTTP response since this navigation started; nil for local or file HTML
+    @ObservationIgnored private var mainHTTPResponse: HTTPURLResponse?
+    /// the committed page's HTTP status; nil for local or file HTML
+    @ObservationIgnored private(set) var httpStatus: Int?
     /// the main-frame host a certificate exception let through; holds until a page on another host commits,
     /// as the connection it opened can carry that host's later loads, exception or not
     private(set) var exceptionHost: String?
@@ -645,9 +663,15 @@ final class BrowserTab: NSObject, Identifiable {
 
     var autofillOffer: AutofillOffer?
     /// each frame's address and card fields, by `LoginKeys.key`
-    @ObservationIgnored var autofillFrames: [AnyHashable: AutofillFrame] = [:]
-    /// true while any frame in this tab reports live card fields
-    var hasCardFields = false
+    @ObservationIgnored var autofillFrames: [AnyHashable: AutofillFrame] = [:] {
+        didSet {
+            let has = autofillFrames.values.contains { $0.kinds["card"] != nil }
+            if has != hasCardForm { hasCardForm = has }
+        }
+    }
+    private(set) var hasCardForm = false
+    /// the frame of the card field the person last focused, which the card popover fills first
+    @ObservationIgnored var cardFocus: AnyHashable?
 
     // MARK: - Zoom
 
@@ -816,8 +840,10 @@ final class BrowserTab: NSObject, Identifiable {
         webView.allowsMagnification = true
         webView.uiDelegate = self
         webView.navigationDelegate = self
-        // carries zoom and mute across a rebuild
+        // carries zoom, mute and the scheme and print overrides across a rebuild
         webView.pageZoom = zoomLevel
+        scheme()
+        if devPrint { webView.mediaType = "print" }
         applyMuteState()
         resetFrameState()
     }
@@ -843,7 +869,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// over it has landed, so nothing that still holds the view can keep it playing
     func retire() {
         endPageTranslation()
-        clearAgentHooks()
+        dropAgentUploads()
         guard let webView = madeWebView else { return }
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
@@ -854,6 +880,11 @@ final class BrowserTab: NSObject, Identifiable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak webView] in
             if webView?.responds(to: close) == true { webView?.perform(close) }
         }
+    }
+
+    private func dropAgentUploads() {
+        for folder in agentUploads { try? FileManager.default.removeItem(at: folder) }
+        agentUploads = []
     }
 
     /// a fresh web view, which the url and history observers have re-read empty
@@ -961,10 +992,10 @@ final class BrowserTab: NSObject, Identifiable {
             // WebKit can decline a stale blob; then load the url
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
                 guard let self, self.webView.url == nil, !self.webView.isLoading else { return }
-                self.load(pendingURL)
+                self.load(pendingURL, reopening: true)
             }
         } else {
-            load(pendingURL)
+            load(pendingURL, reopening: true)
         }
     }
 
@@ -990,7 +1021,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// asleep: the web view and its process are released until next selected
     private(set) var isHibernated = false
 
-    /// tidak ada di memori: sedang di-sleep, atau pin/tab hasil restore yang belum dibuka sesi ini
+    /// not in memory: hibernating, or a restored pin this session has not opened yet
     var isAsleep: Bool { isHibernated || pendingURL != nil }
 
     /// WebKit's opaque session blob (scroll, forms, back/forward list), kept while asleep
@@ -1036,6 +1067,9 @@ final class BrowserTab: NSObject, Identifiable {
         let list: String
     }
 
+    /// what Hide Until Reload hid in the current document
+    var onceZaps: [ZapPick] = []
+
     /// blocked requests for the current document, oldest first
     @ObservationIgnored private(set) var blockedRequests: [BlockedRequest] = []
 
@@ -1060,7 +1094,16 @@ final class BrowserTab: NSObject, Identifiable {
     /// asleep or not yet restored (an unloaded web view's state is empty). none for a saved copy,
     /// whose pages only its reader can load
     var persistableInteractionState: Any? {
-        isHibernated || pendingURL != nil ? savedInteractionState : reader == nil ? webView.interactionState : nil
+        holdsAgentFill ? nil : isHibernated || pendingURL != nil ? savedInteractionState : reader == nil ? webView.interactionState : nil
+    }
+
+    /// Artemis filled a saved secret here for an agent, or in the tab that opened this one: its page state, which can
+    /// carry filled values, is never kept, and no POST it sends follows a redirect to another site
+    @ObservationIgnored var holdsAgentFill = false {
+        didSet {
+            hasUnsavedState = true
+            TabStateStore.remove(id, immediately: true)
+        }
     }
 
     /// set by navigation; a debounced save writes only tabs that have it
@@ -1195,7 +1238,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// of a restored pin at `pinnedURL`, with its session dropped
     func closeToPinned() {
         guard let anchor = pinnedURL ?? url ?? lastAttemptedURL ?? pendingURL else { return }
-        // hanya kalau tab masih di halaman pin-nya; kalau sudah navigasi keluar, judul itu milik halaman lain
+        // keep the title only while still on the pinned page; it belongs elsewhere after navigating away
         let keptTitle = isOffPinnedURL || title.isEmpty || title == "New Tab" ? nil : title
         park(at: anchor, title: keptTitle)
         url = anchor
@@ -1301,13 +1344,18 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     /// a blank page whose process has run its first load, which costs a fresh process ~25 ms
-    private static var warmPage: WKWebView?
+    private(set) static var warmPage: WKWebView?
 
     static func warmPage(in store: WKWebsiteDataStore) {
         guard canSharePages, warmPage?.configuration.websiteDataStore !== store else { return }
         let view = WKWebView(frame: .zero, configuration: defaultConfiguration(dataStore: store))
         view.loadHTMLString("", baseURL: nil)
         warmPage = view
+    }
+
+    /// called once no incognito window is left: a preloaded page would keep its store alive
+    static func forgetPrivateWarmPage() {
+        if warmPage?.configuration.websiteDataStore.isPersistent == false { warmPage = nil }
     }
 
     private static func takeWarmPage(in store: WKWebsiteDataStore) -> WKWebView? {
@@ -1373,7 +1421,7 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// `afterMount` waits for this turn's display commit, so the page is already in its window
     /// and main is free when its web process asks for a connection
-    func load(_ url: URL, afterMount: Bool = false) {
+    func load(_ url: URL, afterMount: Bool = false, reopening: Bool = false) {
         // WebKit runs a loaded `javascript:` URL in the current document's origin
         guard url.scheme?.lowercased() != "javascript" else { return }
         loadTicket += 1
@@ -1394,39 +1442,44 @@ final class BrowserTab: NSObject, Identifiable {
                 [weak self] observer, _ in
                 CFRunLoopObserverInvalidate(observer)
                 guard let self, loadTicket == ticket else { return }
-                start(url)
+                start(url, reopening: reopening)
             }
             return CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
-        start(url)
+        start(url, reopening: reopening)
     }
 
-    private func start(_ url: URL) {
+    private func start(_ url: URL, reopening: Bool) {
         debugLog("tab load: \(url.absoluteString)")
         launchOwed = Date()
         lastAttemptedURL = url
         requestedURL = url
+        requestReopens = reopening
         loadError = nil
         lastAccessed = Date()
         addressText = url.absoluteString
         if url.isFileURL, url.pathExtension.lowercased() == "webarchive" { return openArchive(url) }
         let underneath = pageUnderExtension ?? webView.url
+        // a local page reads the home folder it sits in, or else its own folder, so its stylesheets,
+        // images and linked pages load; a quarantined one reads only its own folder, in a process no
+        // earlier page widened, as WebKit's grants outlive the page. each file stays its own origin
+        let quarantined = url.isFileURL && getxattr(url.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0
         if let configuration = extensionPageConfiguration(for: url) {
             replaceWebView(with: configuration)
             pageUnderExtension = underneath
-        } else if reader != nil || isExtensionView && url.scheme?.hasSuffix("-extension") != true {
+        } else if reader != nil || isExtensionView && url.scheme?.hasSuffix("-extension") != true
+            || quarantined && webView.url != nil
+        {
             replaceWebView(with: BrowserTab.defaultConfiguration(dataStore: dataStore))
         }
-        // a local page reads the home folder it sits in, or else its own folder, so its
-        // stylesheets, images and linked pages load. each file stays its own origin
         let home = URL.homeDirectory
+        let reach = url.path.hasPrefix(home.path + "/") && !quarantined ? home : url.deletingLastPathComponent()
         // a load asked for before WebKit reports a stop keeps isLoading true throughout,
         // so nothing else would clear the stop's hold on progress
         stopRequested = false
         requestedNavigation =
             url.isFileURL
-            ? webView.loadFileURL(
-                url, allowingReadAccessTo: url.path.hasPrefix(home.path + "/") ? home : url.deletingLastPathComponent())
+            ? webView.loadFileURL(url, allowingReadAccessTo: reach)
             : webView.load(URLRequest(url: url))
         asked = requestedNavigation.map { ($0, { [weak self] in self?.load(url) }) }
         traceLoad("load", requestedNavigation)
@@ -1484,33 +1537,25 @@ final class BrowserTab: NSObject, Identifiable {
         load(url)
     }
 
-    enum PageExport { case pdf, webArchive, fullPageImage }
-
-    /// a free file in the downloads folder named for the page, created now so a second export
-    /// started before this one is written picks another name
-    private func claimDownloadFile(extension ext: String, suffix: String = "") -> URL {
-        var name = displayTitle.replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        // APFS caps a file name at 255 UTF-16 units; this leaves room for " (NN).webarchive"
-        var units = 0
-        name = String(name.prefix { units += $0.utf16.count; return units <= 200 })
-        let file = DownloadItem.uniqueURL(
-            for: DownloadManager.defaultFolder.appendingPathComponent("\(name.isEmpty ? "Page" : name)\(suffix).\(ext)"))
-        FileManager.default.createFile(atPath: file.path, contents: nil)
-        return file
-    }
+    enum PageExport { case pdf, webArchive }
 
     /// writes the page into ~/Downloads under a non-clashing name, then shows it in Finder
     @MainActor
     func export(_ kind: PageExport) async {
         guard url != nil, pendingURL == nil else { return }
+        var name = displayTitle.replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        // APFS caps a file name at 255 UTF-16 units; this leaves room for " (NN).webarchive"
+        var units = 0
+        name = String(name.prefix { units += $0.utf16.count; return units <= 200 })
         let ext =
             switch kind {
             case .pdf: "pdf"
             case .webArchive: "webarchive"
-            case .fullPageImage: "png"
             }
-        let file = claimDownloadFile(extension: ext)
+        let file = DownloadItem.uniqueURL(for: DownloadManager.defaultFolder.appendingPathComponent("\(name.isEmpty ? "Page" : name).\(ext)"))
+        // claimed before the awaits below, so an export started meanwhile picks another name
+        FileManager.default.createFile(atPath: file.path, contents: nil)
         do {
             switch kind {
             case .pdf:
@@ -1519,12 +1564,6 @@ final class BrowserTab: NSObject, Identifiable {
                 try await withCheckedThrowingContinuation { done in
                     webView.createWebArchiveData { done.resume(with: $0) }
                 }.write(to: file)
-            case .fullPageImage:
-                guard let captured = await captureFullPagePDF() else { throw CocoaError(.fileWriteUnknown) }
-                let data = try await Task.detached(priority: .utility) {
-                    try await Self.renderFullPagePNG(captured) { _ in }
-                }.value
-                try data.write(to: file)
             }
         } catch {
             try? FileManager.default.removeItem(at: file)
@@ -1539,235 +1578,8 @@ final class BrowserTab: NSObject, Identifiable {
             }
             return
         }
-        NSWorkspace.shared.activateFileViewerSelecting([file])
-    }
-
-    enum ScreenshotArea { case visible, fullPage }
-
-    /// the page as a PNG on the pasteboard and in ~/Downloads, announced by a toast rather than Finder
-    @MainActor
-    func screenshot(_ area: ScreenshotArea) async {
-        guard url != nil else { return }
-        switch area {
-        case .visible:
-            let configuration = WKSnapshotConfiguration()
-            configuration.afterScreenUpdates = true
-            guard let picture = try? await webView.takeSnapshot(configuration: configuration) else {
-                manager?.showToast(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
-                return
-            }
-            let file = claimDownloadFile(extension: "png", suffix: " Screenshot")
-            do {
-                guard let image = picture.cgImage(forProposedRect: nil, context: nil, hints: nil)
-                else { throw CocoaError(.fileWriteUnknown) }
-                try await Self.writePNG(image, scale: CGFloat(image.width) / max(picture.size.width, 1), to: file)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([picture])
-                manager?.showToast(icon: "camera.fill", message: "Screenshot copied", detail: "Saved to Downloads")
-            } catch {
-                try? FileManager.default.removeItem(at: file)
-                manager?.showToast(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
-            }
-        case .fullPage:
-            await screenshotFullPage()
-        }
-    }
-
-    /// a full-page screenshot at the display's own resolution: captured to PDF, then rendered and
-    /// encoded in the background while a running toast reports progress, so browsing carries on
-    /// meanwhile; the pasteboard takes the encoded PNG rather than a decoded bitmap
-    @MainActor
-    private func screenshotFullPage() async {
-        let file = claimDownloadFile(extension: "png", suffix: " Screenshot")
-        let manager = self.manager
-        let runningID = manager?.showRunningToast(icon: "camera", message: "Screenshot", detail: "Capturing full page…")
-        func finish(icon: String, message: String, detail: String? = nil) {
-            if let runningID { manager?.finishToast(runningID, icon: icon, message: message, detail: detail) }
-        }
-        guard let captured = await captureFullPagePDF() else {
-            try? FileManager.default.removeItem(at: file)
-            finish(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
-            return
-        }
-        var continuation: AsyncStream<Double>.Continuation?
-        let progress = AsyncStream<Double> { continuation = $0 }
-        let consumer = Task { @MainActor [weak manager] in
-            guard let manager, let runningID else { return }
-            for await value in progress {
-                manager.updateToast(runningID, progress: value, detail: "Rendering \(Int(value * 100))%")
-            }
-        }
-        do {
-            let data = try await Task.detached(priority: .utility) {
-                try await Self.renderFullPagePNG(captured) { continuation?.yield($0) }
-            }.value
-            continuation?.finish()
-            consumer.cancel()
-            try data.write(to: file)
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setData(data, forType: .png)
-            finish(icon: "camera.fill", message: "Screenshot copied", detail: "Saved to Downloads")
-        } catch {
-            continuation?.finish()
-            consumer.cancel()
-            try? FileManager.default.removeItem(at: file)
-            finish(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
-        }
-    }
-
-    /// PNG-encodes `image` straight into `file`, off the main actor. the DPI names `scale` pixels per
-    /// point, so the file opens at the size the image was drawn at rather than at its pixel size
-    @concurrent
-    private nonisolated static func writePNG(_ image: CGImage, scale: CGFloat = 1, to file: URL) async throws {
-        guard let destination = CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileWriteUnknown) }
-        let dpi = 72 * max(scale, 1)
-        let properties = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary
-        CGImageDestinationAddImage(destination, image, properties)
-        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-    }
-
-    /// a captured page's PDF and the geometry it was drawn at, handed to background rendering
-    private struct FullPageCapture: Sendable {
-        let pdf: Data
-        let width: CGFloat
-        let backing: CGFloat
-    }
-
-    /// the whole document as a PDF, capped at 6000x24000pt: a snapshot rect past the viewport only
-    /// captures what is showing on macOS, so the page is drawn to PDF at its laid-out size instead
-    @MainActor
-    private func captureFullPagePDF() async -> FullPageCapture? {
-        let size = try? await webView.evaluateJavaScript("""
-            [Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0, innerWidth),
-             Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0, innerHeight)]
-            """) as? [Double]
-        guard let size, size.count == 2, size[0] > 0, size[1] > 0 else { return nil }
-        let width = min(max(CGFloat(size[0]), webView.bounds.width), 6_000)
-        let height = min(max(CGFloat(size[1]), webView.bounds.height), 24_000)
-        let backing = webView.window?.backingScaleFactor ?? 2
-        debugLog(
-            "captureFullPagePDF js=\(size) rect=\(width)x\(height) bounds=\(webView.bounds.size) zoom=\(webView.pageZoom) backing=\(backing)")
-        let configuration = WKPDFConfiguration()
-        configuration.rect = CGRect(x: 0, y: 0, width: width, height: height)
-        guard let pdf = try? await webView.pdf(configuration: configuration) else { return nil }
-        return FullPageCapture(pdf: pdf, width: width, backing: backing)
-    }
-
-    /// the whole document, not just the viewport, `maxWidth` pt wide: for callers that need an image
-    /// (the agent tools resize it anyway), so it keeps the old pixel caps the file paths dropped
-    @MainActor
-    func fullPageSnapshot(maxWidth: Double = 1600) async -> NSImage? {
-        guard let captured = await captureFullPagePDF() else { return nil }
-        let requested = maxWidth > 0 ? min(CGFloat(maxWidth), 4096) : 1600
-        let shown = min(captured.width, requested)
-        let scale = shown / captured.width * captured.backing
-        guard let image = await Self.rasterize(captured.pdf, scale: scale, pixelCap: 100_000_000, maxPixelHeight: 32_000)
-        else { return nil }
-        // the size follows the rasterised pixels, so the NSImage and its CGImage agree
-        let points = NSSize(
-            width: CGFloat(image.width) / captured.backing, height: CGFloat(image.height) / captured.backing)
-        return NSImage(cgImage: image, size: points)
-    }
-
-    /// a captured page as full-resolution PNG data, rendered and encoded off the main actor;
-    /// `progress` runs 0...1 across rendering (to 0.85) and encoding. a context the size of the
-    /// whole page can fail to allocate on the longest pages, so the scale halves until one fits
-    private nonisolated static func renderFullPagePNG(
-        _ captured: FullPageCapture, progress: @Sendable (Double) -> Void
-    ) async throws -> Data {
-        var scale = captured.backing
-        var image: CGImage?
-        for _ in 0..<4 where image == nil {
-            image = await rasterize(captured.pdf, scale: scale, pixelCap: 200_000_000, maxPixelHeight: nil, bandPoints: 2048) {
-                progress($0 * 0.85)
-            }
-            if image == nil { scale /= 2 }
-        }
-        guard let image else { throw CocoaError(.fileWriteUnknown) }
-        progress(0.9)
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileWriteUnknown) }
-        let dpi = 72 * captured.backing
-        let properties = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary
-        CGImageDestinationAddImage(destination, image, properties)
-        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-        progress(1)
-        return data as Data
-    }
-
-    /// every page of `pdf` stacked in order on white, at `scale` pixels per point, shrunk to stay
-    /// under `pixelCap` pixels (and `maxPixelHeight` tall when given). WebKit paginates a tall page
-    /// (14400pt sheets), so every page is drawn. the upscale is the context's own scale:
-    /// `getDrawingTransform` only ever scales a page down to fit its rect (centred), so it is asked
-    /// for the 1:1 mapping of each page's media box and the context scale does the rest. with
-    /// `bandPoints` each page is drawn band by band, reporting `progress` per band
-    @concurrent
-    private nonisolated static func rasterize(
-        _ pdf: Data, scale: CGFloat, pixelCap: Double, maxPixelHeight: CGFloat?,
-        bandPoints: CGFloat? = nil, progress: @Sendable (Double) -> Void = { _ in }
-    ) async -> CGImage? {
-        guard let provider = CGDataProvider(data: pdf as CFData), let document = CGPDFDocument(provider),
-            document.numberOfPages >= 1, let space = CGColorSpace(name: CGColorSpace.sRGB)
-        else { return nil }
-        let boxes: [CGRect] = (1...document.numberOfPages).compactMap { index in
-            document.page(at: index).map { $0.getBoxRect(.mediaBox) }
-        }
-        guard !boxes.isEmpty, boxes.allSatisfy({ $0.width > 0 && $0.height > 0 }) else { return nil }
-        let totalWidth = boxes.lazy.map(\.width).max() ?? 0
-        let totalHeight = boxes.reduce(0) { $0 + $1.height }
-        var fit = min(scale, (pixelCap / (totalWidth * totalHeight)).squareRoot())
-        if let maxPixelHeight { fit = min(fit, maxPixelHeight / totalHeight) }
-        guard fit > 0 else { return nil }
-        let pixels = CGSize(width: (totalWidth * fit).rounded(.up), height: (totalHeight * fit).rounded(.up))
-        debugLog("rasterize pages=\(document.numberOfPages) boxes=\(boxes) fit=\(fit) pixels=\(pixels)")
-        guard
-            let context = CGContext(
-                data: nil, width: Int(pixels.width), height: Int(pixels.height), bitsPerComponent: 8,
-                bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-        else { return nil }
-        context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(origin: .zero, size: pixels))
-        let bandsPerPage: [Int] = boxes.map { box in
-            bandPoints.map { max(1, Int((box.height / $0).rounded(.up))) } ?? 1
-        }
-        let totalBands = max(1, bandsPerPage.reduce(0, +))
-        var bandsDone = 0
-        var topOffset: CGFloat = 0
-        for (index, box) in boxes.enumerated() {
-            guard let page = document.page(at: index + 1) else { return nil }
-            context.saveGState()
-            let segmentBottom = (totalHeight - topOffset - box.height) * fit
-            context.translateBy(x: -box.minX * fit, y: segmentBottom - box.minY * fit)
-            context.scaleBy(x: fit, y: fit)
-            if let bandPoints {
-                var bandTop: CGFloat = 0
-                while bandTop < box.height {
-                    let bandHeight = min(bandPoints, box.height - bandTop)
-                    let bandBottom = box.height - bandTop - bandHeight
-                    context.saveGState()
-                    context.clip(
-                        to: CGRect(x: box.minX, y: box.minY + bandBottom, width: box.width, height: bandHeight))
-                    context.concatenate(
-                        page.getDrawingTransform(.mediaBox, rect: box, rotate: 0, preserveAspectRatio: false))
-                    context.drawPDFPage(page)
-                    context.restoreGState()
-                    bandTop += bandHeight
-                    bandsDone += 1
-                    progress(Double(bandsDone) / Double(totalBands))
-                }
-            } else {
-                context.concatenate(
-                    page.getDrawingTransform(.mediaBox, rect: box, rotate: 0, preserveAspectRatio: false))
-                context.drawPDFPage(page)
-                bandsDone += bandsPerPage[index]
-                progress(Double(bandsDone) / Double(totalBands))
-            }
-            context.restoreGState()
-            topOffset += box.height
-        }
-        return context.makeImage()
+        DownloadItem.quarantine(file, from: isPrivate ? nil : url)
+        if !AppStorageLocation.isTestRun { NSWorkspace.shared.activateFileViewerSelecting([file]) }
     }
 
     /// the page's address without tracking parameters, optionally as `[title](url)`
@@ -1830,7 +1642,7 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     /// the main frame's committed url, same-document changes included; SPI, else `webView.url`
-    private var committedURL: URL? {
+    var committedURL: URL? {
         guard let webView = madeWebView else { return nil }
         guard webView.responds(to: Selector(("_committedURL"))) else { return webView.url }
         return webView.spiValue(forKey: "_committedURL") as? URL
@@ -2055,9 +1867,11 @@ extension BrowserTab: WKNavigationDelegate {
     /// adopt the new site's zoom here, before the page paints
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         traceLoad("didCommit", navigation)
+        dropAgentUploads()
         if let asked, asked.navigation !== navigation { DispatchQueue.main.async(execute: asked.again) }
         asked = nil
         committedAt = Date()
+        onceZaps = []
         committedDisguised = !(webView.customUserAgent ?? "").isEmpty
         BrowserWindows.shared.manager(for: webView.window)?.dropStaleHoveredLink(navigating: webView)
         endRequestedLoad()
@@ -2073,7 +1887,8 @@ extension BrowserTab: WKNavigationDelegate {
         {
             openerOrigin = nil
         }
-        let response = mainHTTPResponse
+        let response = mainHTTPResponse?.url
+        httpStatus = mainHTTPResponse?.statusCode
         (serverTrusts, mainHTTPResponse) = ([:], nil)
         guard reader == nil else { return }
         if Self.canSharePages { committedProcess = webView.spiValue(forKey: "_webProcessIdentifier") as? Int32 ?? 0 }
@@ -2173,14 +1988,8 @@ extension BrowserTab: WKNavigationDelegate {
         wakeStill = nil
         traceLoad("didFailProvisional \((error as NSError).code)", navigation, ended: true)
         if navigation === requestedNavigation { endRequestedLoad() }
-        recordAgentNetwork([
-            "kind": "navigation",
-            "url": (webView.url ?? lastAttemptedURL)?.absoluteString ?? "",
-            "status": 0,
-            "ok": false,
-            "error": error.localizedDescription,
-            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
-        ])
+        if asked?.navigation === navigation { asked = nil }
+        endLoad(after: navigation)
         if let navigation, navigationDecisions.object(forKey: navigation)?.intValue == userAgentAllowed {
             matchUserAgent()
         }
@@ -2197,14 +2006,6 @@ extension BrowserTab: WKNavigationDelegate {
         wakeStill = nil
         traceLoad("didFail \((error as NSError).code)", navigation, ended: true)
         endLoad(after: navigation)
-        recordAgentNetwork([
-            "kind": "navigation",
-            "url": (webView.url ?? lastAttemptedURL)?.absoluteString ?? "",
-            "status": 0,
-            "ok": false,
-            "error": error.localizedDescription,
-            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
-        ])
         handleLoadError(error)
     }
 
@@ -2349,6 +2150,10 @@ extension BrowserTab: WKNavigationDelegate {
         if mainFrame { await ContentBlocker.shared.untilRulesSettled() }
         let redirect = navigationAction.spiValue(forKey: "_isRedirect") as? Bool == true
         if mainFrame, !redirect { userAgentDecisions += 1 }
+        if redirect, holdsAgentFill, navigationAction.request.httpMethod?.uppercased() == "POST" {
+            let site = { (host: String?) in host.map { PasswordStore.registrableDomain($0.lowercased()) ?? $0.lowercased() } }
+            if site(navigationAction.request.url?.host()) != site(source?.securityOrigin.host ?? committedURL?.host()) { return (.cancel, preferences) }
+        }
         let decision = userAgentDecisions
         // a script Artemis runs in the page carries a user gesture too; only a press in the view is the user's
         let pressed = userInitiated ? UserGesture.recent(in: webView, within: 2) : nil
@@ -2359,7 +2164,8 @@ extension BrowserTab: WKNavigationDelegate {
         if navigationAction.shouldPerformDownload {
             let allowed = await mayDownload(
                 navigationAction.request.url.flatMap { $0.scheme?.hasPrefix("http") == true ? $0.lastPathComponent : nil } ?? "",
-                from: source.map { SitePermissionStore.originString($0.securityOrigin) }, userInitiated: userInitiated)
+                from: source.map { SitePermissionStore.originString($0.securityOrigin) }, userInitiated: userInitiated,
+                url: navigationAction.request.url)
             return (allowed ? .download : .cancel, preferences)
         }
         // only a person's click is re-routed (new tab, Scout, a linked pane): those loads count as the
@@ -2462,6 +2268,10 @@ extension BrowserTab: WKNavigationDelegate {
                     || redirect && decision == userAgentAllowed && allowedDisguised)
             if on { await ChromeDisguise.attach(to: webView.configuration.userContentController) }
             guard decision == userAgentDecisions else { return (.cancel, preferences) }
+            if let url {
+                if DevMode.isOn(url) { DevMode.arm(url) } else { endDeveloperState() }
+                boostDark = BoostInjection.darkens(url, profile: loginProfile)
+            }
             if !redirect, navigation !== restarted {
                 let type = navigationAction.navigationType
                 // a load asked of the web view shows in `webView.url` before it is decided; a page's own doesn't
@@ -2478,6 +2288,10 @@ extension BrowserTab: WKNavigationDelegate {
             if let navigation { navigationDecisions.setObject(decision as NSNumber, forKey: navigation) }
             ChromeDisguise.gate(preferences, on: on)
             ContentBlocker.shared.gate(preferences, for: url, ephemeral: isPrivate)
+            // an http page is tried over https first, falling back when that fails; local hosts rarely serve https
+            if url?.scheme == "http", let host = url?.host(), !URLInput.isLocal(host), host.contains(".") {
+                preferences.preferredHTTPSNavigationPolicy = .automaticFallbackToHTTP
+            }
         }
         return (navigation != nil && navigation === restarted ? Self.allowInNewProcess : .allow, preferences)
     }
@@ -2528,15 +2342,7 @@ extension BrowserTab: WKNavigationDelegate {
                 + "mime=\(response.mimeType ?? "nil") "
                 + "canShow=\(navigationResponse.canShowMIMEType)")
         let http = response as? HTTPURLResponse
-        if navigationResponse.isForMainFrame { mainHTTPResponse = http?.url }
-        recordAgentNetwork([
-            "kind": navigationResponse.isForMainFrame ? "document" : "subframe",
-            "url": response.url?.absoluteString ?? "",
-            "status": http?.statusCode ?? 0,
-            "ok": (http?.statusCode ?? 200) < 400,
-            "mimeType": response.mimeType ?? "",
-            "timestamp": Int(Date().timeIntervalSince1970 * 1000),
-        ])
+        if navigationResponse.isForMainFrame { mainHTTPResponse = http }
         if let http, let host = response.url?.host(), response.url?.scheme == "https",
             let header = http.value(forHTTPHeaderField: "Strict-Transport-Security"),
             let certificateTrust, !certificateTrust.hasException(for: host, ephemeral: isPrivate)
@@ -2580,19 +2386,20 @@ extension BrowserTab: WKNavigationDelegate {
         let frame = Self.handle(of: navigationResponse.spiValue(forKey: "_frame") as? WKFrameInfo)
         let userInitiated = frame.flatMap { userInitiatedFrames.remove($0) } != nil
         // a load an agent may have started is asked about like the page's own
-        let started = navigationResponse.isForMainFrame && requestedURL != nil && agentName == nil
+        let started = navigationResponse.isForMainFrame && requestedURL != nil && !requestReopens && agentName == nil
         let file = response.suggestedFilename ?? response.url?.lastPathComponent ?? ""
-        return await mayDownload(file, from: initiator, userInitiated: userInitiated, appStarted: started)
+        return await mayDownload(file, from: initiator, userInitiated: userInitiated, appStarted: started, url: response.url)
             ? .download : .cancel
     }
 
-    /// a download goes ahead for a load the app started, on the site's allow where no agent drives the tab, or on a press in this
+    /// a download goes ahead for a typed or clicked load, on the site's allow where no agent drives the tab, or on a press in this
     /// tab's page, or the opener's press that opened it, that no other download spent. a frame from another
     /// origin is never asked about, and its press counts only on a navigation WebKit saw the user start
     private func mayDownload(
-        _ file: String, from initiator: String?, userInitiated: Bool, appStarted: Bool = false
+        _ file: String, from initiator: String?, userInitiated: Bool, appStarted: Bool = false, url: URL?
     ) async -> Bool {
         let site = SitePermissionStore.originString(committedURL) ?? openerOrigin
+            ?? (requestReopens ? SitePermissionStore.originString(requestedURL) : nil)
         let decision = site.flatMap { sitePermissions?.decision(for: $0, .downloads, ephemeral: isPrivate) }
         let press = (UserGesture.recent(in: webView, within: Self.gestureWindow) ?? openerPress).flatMap {
             $0 > spentDownloadGesture && Date().timeIntervalSince($0) < Self.gestureWindow ? $0 : nil
@@ -2604,13 +2411,16 @@ extension BrowserTab: WKNavigationDelegate {
             return false
         }
         if appStarted { return true }
-        if DownloadManager.shared.hasAgentWaiter(for: id) { return true }
         let crossOrigin = initiator.map { $0 != site && $0 != openerOrigin } ?? false
         if let press, userInitiated || !crossOrigin {
             spentDownloadGesture = press
             return true
         }
         guard !crossOrigin else { return false }
+        if let armed = agentDownload, !armed.granted, url == armed.link {
+            agentDownload?.granted = true
+            return true
+        }
         if decision == .allow, agentName == nil { return true }
         guard let site, let manager else { return false }
         if webView.isLoading {
@@ -2640,7 +2450,9 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationAction didBecome download")
         traceLoad("action became download")
-        DownloadManager.shared.register(download, tabID: id)
+        let armed = agentDownload.flatMap { $0.granted && download.originalRequest?.url == $0.link ? $0.folder : nil }
+        DownloadManager.shared.register(download, into: armed)
+        if armed != nil { agentDownload = nil }
     }
 
     func webView(
@@ -2650,21 +2462,36 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationResponse didBecome download")
         traceLoad("response became download")
-        DownloadManager.shared.register(download, tabID: id)
+        let armed = agentDownload.flatMap { $0.granted && download.originalRequest?.url == $0.link ? $0.folder : nil }
+        DownloadManager.shared.register(download, into: armed)
+        if armed != nil { agentDownload = nil }
     }
 
-    /// hand the page's declared icon to the shared store, which fetches and caches it by host
+    /// hand the page's declared icons to the shared store, which fetches and caches the best by host
     private func fetchFavicon() {
-        let script = #"document.querySelector('link[rel~="icon"]')?.href || ''"#
+        let script = #"""
+            (() => {
+              const links = rel => [...document.querySelectorAll(rel.map(r => `link[rel~="${r}" i]`).join())]
+                .map(l => ({ src: l.href, sizes: l.getAttribute('sizes') || '', type: l.type }))
+              return JSON.stringify({
+                icon: links(['icon']), touch: links(['apple-touch-icon', 'apple-touch-icon-precomposed']),
+                manifest: document.querySelector('link[rel~="manifest" i]')?.href || '' })
+            })()
+            """#
         webView.evaluateJavaScript(script) { [weak self] result, _ in
             guard let self else { return }
-            let host = self.webView.url?.host() ?? self.faviconHost
-            var declared: URL?
-            if let href = result as? String, !href.isEmpty {
-                declared = URL(string: href, relativeTo: self.webView.url)
+            struct Declared: Decodable {
+                let icon, touch: [FaviconStore.IconLink]
+                let manifest: String
             }
+            let host = self.webView.url?.host() ?? self.faviconHost
+            let found = (result as? String).flatMap { try? JSONDecoder().decode(Declared.self, from: Data($0.utf8)) }
+            let page = FaviconStore.PageIcons(
+                icon: found.flatMap { FaviconStore.best($0.icon, relativeTo: self.webView.url) },
+                touchIcon: found.flatMap { FaviconStore.best($0.touch, relativeTo: self.webView.url) },
+                manifest: found.flatMap { $0.manifest.isEmpty ? nil : URL(string: $0.manifest, relativeTo: self.webView.url) })
             FaviconStore.shared.update(
-                host: host, declaredIconURL: declared, profile: ProfileStore.proxyProfile(of: self.dataStore),
+                host: host, declared: page, profile: ProfileStore.proxyProfile(of: self.dataStore),
                 isPrivate: self.isPrivate)
         }
     }
@@ -2697,6 +2524,7 @@ extension BrowserTab: WKUIDelegate {
         let opened = onRequestNewTab?(configuration, windowFeatures)
         if let tab = opened?.navigationDelegate as? BrowserTab {
             tab.isOpenedByPage = true
+            if holdsAgentFill { tab.holdsAgentFill = true }
             tab.openerOrigin = Self.sourceFrame(of: navigationAction).map { SitePermissionStore.originString($0.securityOrigin) }
             tab.agentGate = agentGate
             // a link's press moves to the page it opens and still lets through one file; a script's stays here
@@ -2731,23 +2559,9 @@ extension BrowserTab: WKUIDelegate {
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping ([URL]?) -> Void
     ) {
-        if let armed = agentArmedUpload {
-            agentArmedUpload = nil
-            if armed.urls.count > 1, !parameters.allowsMultipleSelection {
-                completionHandler(nil)
-                armed.consumed(.failure(AgentFailure("This file input accepts only one file.")))
-                return
-            }
-            if !parameters.allowsDirectories, armed.urls.contains(where: {
-                (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-            }) {
-                completionHandler(nil)
-                armed.consumed(.failure(AgentFailure("This file input does not accept directories.")))
-                return
-            }
-            completionHandler(armed.urls)
-            armed.consumed(.success(armed.urls))
-            return
+        if let pick = agentPicker {
+            agentPicker = nil
+            return completionHandler(pick(parameters, frame))
         }
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
@@ -2851,31 +2665,11 @@ extension BrowserTab: WKUIDelegate {
         _ kind: PageDialogRequest.Kind, message: String, frame: WKFrameInfo,
         respond: @escaping (PageDialogRequest.Answer) -> Void
     ) {
-        let kindName = switch kind {
-        case .alert: "alert"
-        case .confirm: "confirm"
-        case .prompt: "prompt"
-        case .leaveConfirm: "beforeunload"
-        case .openExternal: "openExternal"
-        case .httpAuth: "httpAuth"
-        }
-        if let policy = agentDialogPolicy {
-            if policy.once { agentDialogPolicy = nil }
-            recentAgentDialogs.append(AgentDialogRecord(
-                kind: kindName, message: message, host: frame.securityOrigin.host,
-                handled: true, accepted: policy.accept, timestamp: Date()))
-            if recentAgentDialogs.count > 50 { recentAgentDialogs.removeFirst(recentAgentDialogs.count - 50) }
-            respond(.init(confirmed: policy.accept, text: policy.promptText))
-            return
-        }
-        recentAgentDialogs.append(AgentDialogRecord(
-            kind: kindName, message: message, host: frame.securityOrigin.host,
-            handled: false, accepted: nil, timestamp: Date()))
-        if recentAgentDialogs.count > 50 { recentAgentDialogs.removeFirst(recentAgentDialogs.count - 50) }
         guard !suppressesDialogs, pendingDialog == nil else {
             // a refused `beforeunload` means the navigation goes ahead
             return respond(.init(confirmed: kind == .leaveConfirm))
         }
+        if let answer = agentDialogAnswer?(kind, message) { return respond(answer) }
         dialogsThisPage += 1
         pendingDialog = PageDialogRequest(
             kind: kind, message: message,

@@ -14,11 +14,29 @@ enum SessionStore {
     private static let legacySelectedSpaceKey = "selectedSpaceID"
 
     /// the stored session, lifted out of the pre-file `UserDefaults` keys the first time
-    static func load() -> BrowsingSession? {
-        if let session = AppStorageLocation.loadDurable(BrowsingSession.self, from: fileURL) {
+    static func load(from url: URL = fileURL) -> BrowsingSession? {
+        if let session = AppStorageLocation.loadDurable(BrowsingSession.self, from: url) {
+            if session.droppedSpaces > 0 { setAside(url) }
             return session
         }
         return migrateFromDefaults()
+    }
+
+    /// a file that lost a space keeps a copy where no save or rotation reaches it, once
+    private static func setAside(_ url: URL) {
+        let aside = url.appendingPathExtension("unreadable")
+        guard !FileManager.default.fileExists(atPath: aside.path), let data = try? Data(contentsOf: url) else { return }
+        try? data.write(to: aside, options: .atomic)
+    }
+
+    /// a set-aside session younger than this may still be recovered, so its tabs' state stays
+    private static let recoveryWindow: TimeInterval = 30 * 86400
+
+    static func awaitsRecovery(_ url: URL = fileURL) -> Bool {
+        let aside = url.appendingPathExtension("unreadable")
+        guard let made = (try? aside.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        else { return false }
+        return Date().timeIntervalSince(made) < recoveryWindow
     }
 
     static func save(_ session: BrowsingSession) {

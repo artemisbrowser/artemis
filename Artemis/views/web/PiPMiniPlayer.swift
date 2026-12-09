@@ -191,8 +191,7 @@ final class MiniPlayer {
 
     private func open(_ tab: BrowserTab) {
         // a locked space shows none of its pages, and the panel floats over every app
-        guard panel == nil, tab.webView.fullscreenState == .notInFullscreen,
-            tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) != true
+        guard panel == nil, tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) != true
         else { return }
         let webView = tab.webView
         self.tab = tab
@@ -212,7 +211,7 @@ final class MiniPlayer {
         if isCall {
             let glass = NSGlassEffectView(frame: content.frame)
             glass.appearance = NSAppearance(named: .darkAqua)
-            glass.cornerRadius = 22
+            glass.cornerRadius = Radius.panel
             glass.tintColor = NSColor(white: 0, alpha: 0.3)
             glass.contentView = content
             root = glass
@@ -221,7 +220,7 @@ final class MiniPlayer {
                 x: inset, y: Self.callControlsHeight,
                 width: size.width - 2 * inset, height: size.height - Self.callControlsHeight - inset))
             clip.wantsLayer = true
-            clip.layer?.cornerRadius = 14
+            clip.layer?.cornerRadius = Radius.inner(Radius.panel, padding: inset)
             clip.layer?.cornerCurve = .continuous
             clip.layer?.masksToBounds = true
             clip.autoresizingMask = [.width, .height]
@@ -743,14 +742,26 @@ final class MiniPlayer {
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
             [weak self] result, _ in
             guard let self, let panel = self.panel else { return done() }
-            if let d = result as? [String: Any], let w = d["w"] as? Double, let h = d["h"] as? Double,
-                w > 0, h > 0 {
+            if let d = result as? [String: Any], let (w, h) = Self.videoSize(d) {
                 self.aspectApplied = true
                 panel.contentAspectRatio = NSSize(width: w, height: h)
                 panel.setFrame(panel.reshaped(panel.frame, aspect: w / h), display: true)
             }
             self.afterPresentation(done)
         }
+    }
+
+    /// a page can replace `state()`, so its numbers are bounded before they size a panel or a range
+    static func seconds(_ value: Any?) -> Double {
+        guard let value = value as? Double, value.isFinite else { return 0 }
+        return min(max(value, 0), 1e7)
+    }
+
+    static func videoSize(_ state: [String: Any]) -> (Double, Double)? {
+        guard let w = state["w"] as? Double, let h = state["h"] as? Double, w.isFinite, h.isFinite,
+            w > 0, h > 0, (0.05...20).contains(w / h)
+        else { return nil }
+        return (w, h)
     }
 
     /// `done` once the page's latest change is on screen, so the panel never
@@ -829,7 +840,7 @@ final class MiniPlayer {
             guard let self, let d = result as? [String: Any] else { return }
             let playing = (d["playing"] as? Bool) ?? false
             if self.isPlaying != playing { self.isPlaying = playing }
-            let duration = (d["duration"] as? Double) ?? 0
+            let duration = Self.seconds(d["duration"])
             if self.duration != duration { self.duration = duration }
             let muted = (d["muted"] as? Bool) ?? false
             if self.muted != muted { self.muted = muted }
@@ -850,7 +861,7 @@ final class MiniPlayer {
             if let label = d["skipLabel"] as? String, !label.isEmpty, self.skipLabel != label {
                 self.skipLabel = label
             }
-            let current = (d["current"] as? Double) ?? 0
+            let current = Self.seconds(d["current"])
             // a short loops rather than ending: coming round is the cue to move on
             if self.isShortForm, self.autoScroll, !self.switchingShort, self.duration > 1,
                 self.lastTime >= self.duration - 0.8, current < 1 {
@@ -864,8 +875,7 @@ final class MiniPlayer {
                 if self.currentTime != current { self.currentTime = current }
             }
 
-            if !self.aspectApplied,
-                let w = d["w"] as? Double, let h = d["h"] as? Double, w > 0, h > 0 {
+            if !self.aspectApplied, let (w, h) = Self.videoSize(d) {
                 self.aspectApplied = true
                 panel.contentAspectRatio = NSSize(width: w, height: h)
                 panel.setFrame(panel.reshaped(panel.frame, aspect: w / h), display: true)
@@ -951,8 +961,8 @@ private struct MiniPlayerChrome: View {
             .opacity(visible ? 1 : 0)
             .allowsHitTesting(visible)
         }
-        .animation(.easeInOut(duration: 0.18), value: visible)
-        .animation(.easeInOut(duration: 0.18), value: player.pageButtons)
+        .animation(Motion.fade, value: visible)
+        .animation(Motion.fade, value: player.pageButtons)
         .onChange(of: cornerRadius) { _, r in player.setCornerRadius(r) }
     }
 
@@ -972,7 +982,27 @@ private struct MiniPlayerChrome: View {
         }
     }
 
+    /// the site's buttons ride a line of their own above the bar, right-aligned
     private var bottomBar: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            // the site's skip button is pinned under ours, so the click lands on it trusted
+            if player.isSkippable {
+                OverlayButton(label: player.skipLabel, systemImage: "forward.end.fill") { rect in
+                    player.setSkipTarget(rect)
+                }
+            } else if !player.pageButtons.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(player.pageButtons, id: \.self) { label in
+                        PageButtonPill(label: label) { player.clickPageButton(label) }
+                    }
+                }
+            }
+            bar
+        }
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { player.controlsFrame = $0 }
+    }
+
+    private var bar: some View {
         HStack(spacing: 10) {
             HStack(spacing: 10) {
                 timeLabel(showRemaining
@@ -987,43 +1017,34 @@ private struct MiniPlayerChrome: View {
                 timeLabel(Self.clock(player.duration), opacity: 0.6)
             }
 
-            // the site's skip button is pinned under ours, so the click lands on it trusted
-            if player.isSkippable {
-                OverlayButton(label: player.skipLabel, systemImage: "forward.end.fill") { rect in
-                    player.setSkipTarget(rect)
-                }
-            } else if player.pageButtons.isEmpty {
-                VolumeControl(player: player)
+            VolumeControl(player: player)
 
-                ChromeButton(
-                    symbol: player.captionsOn ? "captions.bubble.fill" : "captions.bubble",
-                    label: "Captions"
-                ) {
-                    player.refreshCaptionTracks()
-                    player.captionMenuOpen.toggle()
-                }
-            } else {
-                ForEach(player.pageButtons, id: \.self) { label in
-                    PageButtonPill(label: label) { player.clickPageButton(label) }
-                }
+            ChromeButton(
+                symbol: player.captionsOn ? "captions.bubble.fill" : "captions.bubble",
+                label: "Captions"
+            ) {
+                player.refreshCaptionTracks()
+                player.captionMenuOpen.toggle()
             }
         }
         .padding(.leading, 14)
         .padding(.trailing, 4)
         .padding(.vertical, 2)
         .glassEffect(.regular, in: .capsule)
-        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { player.controlsFrame = $0 }
     }
 
     /// a time readout; tapping either flips the leading one between elapsed
     /// and remaining
     private func timeLabel(_ text: String, opacity: Double) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .font(.subheadline.weight(.medium).monospacedDigit())
             .foregroundStyle(.white.opacity(opacity))
             .shadow(color: .black.opacity(0.5), radius: 1.5, y: 0.5)
             .contentShape(Rectangle())
             .onTapGesture { showRemaining.toggle() }
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Switches between time played and time left")
+            .accessibilityAction { showRemaining.toggle() }
     }
 
     /// numbered SF skip symbol when one exists for the interval, plain arrows
@@ -1046,7 +1067,7 @@ private struct MiniPlayerChrome: View {
     }
 }
 
-/// caption text over the video, in a leaf view so caption updates never rebuild the controls
+/// the caption over the video, a view of its own so a caption change re-runs this rather than the controls
 private struct CaptionOverlay: View {
     let player: MiniPlayer
     let chromeVisible: Bool
@@ -1058,17 +1079,7 @@ private struct CaptionOverlay: View {
                 GeometryReader { geo in
                     VStack {
                         Spacer(minLength: 0)
-                        Text(Self.clampLines(player.captionText, 2))
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-                            .frame(maxWidth: max(geo.size.width * 0.86, 80))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .glassEffect(.regular, in: .rect(cornerRadius: 9))
+                        captionBubble(maxWidth: geo.size.width * 0.86)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, chromeVisible ? 52 : 22)
@@ -1076,12 +1087,26 @@ private struct CaptionOverlay: View {
             }
         }
         .allowsHitTesting(false)
-        .animation(.easeInOut(duration: 0.18), value: chromeVisible)
+        .animation(Motion.fade, value: chromeVisible)
         .animation(.easeInOut(duration: 0.1), value: player.captionText)
     }
 
+    private func captionBubble(maxWidth: CGFloat) -> some View {
+        Text(Self.clampLines(player.captionText, 2))
+            .font(.title3.weight(.semibold))
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+            .frame(maxWidth: max(maxWidth, 80))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .glassEffect(.regular, in: .rect(cornerRadius: Radius.row))
+    }
+
     /// the last `n` lines, since captions read bottom-up
-    private static func clampLines(_ s: String, _ n: Int) -> String {
+    static func clampLines(_ s: String, _ n: Int) -> String {
         let lines = s.split(whereSeparator: \.isNewline)
         if lines.count <= n { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
         return lines.suffix(n).joined(separator: "\n")
@@ -1133,7 +1158,7 @@ struct MiniPlayerPreview: View {
 
     private func time(_ text: String, opacity: Double) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .medium).monospacedDigit())
+            .font(.subheadline.weight(.medium).monospacedDigit())
             .foregroundStyle(.white.opacity(opacity))
             .shadow(color: .black.opacity(0.5), radius: 1.5, y: 0.5)
     }
@@ -1180,7 +1205,7 @@ private struct CaptionMenu: View {
                 }
                 if player.captionTracks.isEmpty {
                     Text("No captions detected")
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.5))
                         .padding(.horizontal, 8)
                         .frame(height: 26, alignment: .leading)
@@ -1197,7 +1222,7 @@ private struct CaptionMenu: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(width: Self.width)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
     }
 
     private var stylePicker: some View {
@@ -1206,7 +1231,7 @@ private struct CaptionMenu: View {
             styleChip("Website", custom: false)
         }
         .padding(3)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(.white.opacity(0.08)))
+        .background(RoundedRectangle(cornerRadius: Radius.row, style: .continuous).fill(.white.opacity(0.08)))
         .padding(.horizontal, 2)
         .padding(.top, 2)
     }
@@ -1217,11 +1242,11 @@ private struct CaptionMenu: View {
             player.applyCaptionRender()
         } label: {
             Text(label)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.subheadline.weight(.semibold))
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 5)
                 .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.inner(Radius.row, padding: 3), style: .continuous)
                         .fill(.white.opacity(customCaptions == custom ? 0.22 : 0)))
                 .foregroundStyle(.white.opacity(customCaptions == custom ? 1 : 0.55))
                 .contentShape(Rectangle())
@@ -1305,7 +1330,7 @@ private struct VolumeControl: View {
                     .transition(.opacity)
                 }
             }
-            .animation(.easeInOut(duration: 0.16), value: hovering)
+            .animation(Motion.fade, value: hovering)
     }
 
     /// hides a beat after exit, so the capsule survives the button→slider gap
@@ -1351,8 +1376,8 @@ private struct CallControls: View {
             .padding(.horizontal, MiniPlayer.callInset)
             .frame(height: MiniPlayer.callControlsHeight)
         }
-        .animation(.easeInOut(duration: 0.18), value: player.micOn)
-        .animation(.easeInOut(duration: 0.18), value: player.cameraOn)
+        .animation(Motion.fade, value: player.micOn)
+        .animation(Motion.fade, value: player.cameraOn)
     }
 }
 
@@ -1419,11 +1444,10 @@ private struct PageButtonPill: View {
     var body: some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.callout.weight(.semibold))
                 .foregroundStyle(.white.opacity(hovering ? 1 : 0.85))
                 .lineLimit(1)
-                .frame(maxWidth: 140)
-                .fixedSize(horizontal: false, vertical: true)
+                .fixedSize()
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .glassEffect(.regular, in: .capsule)
@@ -1443,8 +1467,8 @@ private struct OverlayButton: View {
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: systemImage).font(.system(size: 10, weight: .bold))
-            Text(label).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            Image(systemName: systemImage).font(.caption.weight(.bold))
+            Text(label).font(.callout.weight(.semibold)).lineLimit(1)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 14)
@@ -1465,11 +1489,11 @@ private struct CaptionRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption.weight(.bold))
                     .opacity(active ? 1 : 0)
                     .frame(width: 12)
                 Text(label)
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
@@ -1478,11 +1502,12 @@ private struct CaptionRow: View {
             .frame(height: 28)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.inner(Radius.card, padding: 6), style: .continuous)
                     .fill(.white.opacity(hovering ? 0.16 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.inner(Radius.card, padding: 6), style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
         .onHover { hovering = $0 }
     }
 }
@@ -2161,7 +2186,7 @@ struct NotchFace: View {
         let shape = PiPNotchShape(onRight: onRight)
         Button(action: action) {
             Image(systemName: onRight ? "chevron.left" : "chevron.right")
-                .font(.system(size: 13, weight: .bold))
+                .font(.body.weight(.bold))
                 .frame(width: PiPGesture.notchSize.width, height: PiPGesture.notchSize.height)
                 .contentShape(shape)
                 .glassEffect(.regular.interactive(), in: shape)

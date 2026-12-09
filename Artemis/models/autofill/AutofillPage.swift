@@ -349,6 +349,8 @@ enum AutofillPage {
           case "cc-exp": return expiryText(el, v);
           case "cc-csc": return v.csc || "";
           case "cc-type": return v.brand;
+          // a code only beside a number box or where the page tags it, never into a field longer than a code
+          case "cc-csc": return v.csc && (s?.types.has("cc-number") || s?.tagged) && !(el.maxLength > 4) ? v.csc : "";
         }
         return "";
       }
@@ -575,17 +577,20 @@ enum AutofillPage {
         waiters.get(nonce)?.();
       }, true);
 
+      \#(PasswordPage.sends)
+
       Object.defineProperty(globalThis, "__artemisAutofill", { value: Object.freeze({
         // this frame's field kinds as of now, also reported
         rescan: () => report(),
         // `values` into one section of `kind`: the one the person picked from, else the first live one.
         // Returns how many fields took a value
-        fill(origin, values, kind) {
+        // a `home` fill writes only into forms posting to that site
+        fill(origin, values, kind, home) {
           if (window.origin !== origin) return 0;
           scan();
           const picked = field?.isConnected && meta.get(field)?.section;
           const s = picked?.kind === kind && picked.live ? picked : sections.find(s => s.kind === kind && s.live);
-          if (!s) return 0;
+          if (!s || (home != null && sends(s.fields.map(f => f.el), home))) return 0;
           let count = 0;
           filling = true;
           try {

@@ -109,11 +109,41 @@ nonisolated enum AgentSocket {
         var pid = process
         for _ in 0..<8 where pid > 1 {
             if pid == ancestor { return true }
-            var info = proc_bsdinfo()
-            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return false }
-            pid = pid_t(info.pbi_ppid)
+            guard let parent = parent(of: pid) else { return false }
+            pid = parent
         }
         return false
+    }
+
+    private static func parent(of pid: pid_t) -> pid_t? {
+        var info = proc_bsdinfo()
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return nil }
+        return pid_t(info.pbi_ppid)
+    }
+
+    /// the signer of the program that started the peer, which must still be its parent once read
+    static func launcherSigner(_ fd: Int32) -> String? {
+        guard let peer = peerProcess(fd), let launcher = parent(of: peer), launcher > 1 else { return nil }
+        let signer = signer(of: launcher)
+        return parent(of: peer) == launcher ? signer : nil
+    }
+
+    /// "identifier (team)" of a process signed with an Apple-issued developer certificate;
+    /// nil when it is unsigned, ad hoc, Apple's own or gone
+    static func signer(of pid: pid_t) -> String? {
+        var code: SecCode?, staticCode: SecStaticCode?, signing: CFDictionary?, requirement: SecRequirement?
+        guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess,
+            let code, SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
+            SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &signing) == errSecSuccess,
+            let info = signing as? [String: Any],
+            let team = info[kSecCodeInfoTeamIdentifier as String] as? String, team.wholeMatch(of: /[A-Z0-9]{10}/) != nil,
+            let identifier = info[kSecCodeInfoIdentifier as String] as? String, identifier.wholeMatch(of: /[\w.+-]+/) != nil,
+            SecRequirementCreateWithString(
+                "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\"" as CFString,
+                [], &requirement) == errSecSuccess, let requirement,
+            SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+        else { return nil }
+        return AgentBridge.identity("\(identifier) (\(team))")
     }
 
     static func writeAll(_ fd: Int32, _ data: Data) {
@@ -128,59 +158,21 @@ nonisolated enum AgentSocket {
         }
     }
 
+    /// NaN and infinity become null: JSONSerialization raises on them rather than throwing
     static func line(_ object: Any) -> Data {
-        var data: Data
-        if JSONSerialization.isValidJSONObject(object),
-            let encoded = try? JSONSerialization.data(withJSONObject: object)
-        {
-            data = encoded
-        } else {
-            let clean = sanitizeJSON(object)
-            if JSONSerialization.isValidJSONObject(clean),
-                let encoded = try? JSONSerialization.data(withJSONObject: clean)
-            {
-                data = encoded
-            } else if let dict = object as? [String: Any],
-                let envelope = dict["result"] as? [String: Any],
-                let id = envelope["id"] as? Int,
-                let fallback = try? JSONSerialization.data(withJSONObject: [
-                    "result": [
-                        "id": id,
-                        "result": [
-                            "content": [["type": "text", "text": "Internal error: result could not be serialized as JSON."]],
-                            "isError": true,
-                        ],
-                    ],
-                ])
-            {
-                data = fallback
-            } else {
-                data = Data(#"{"error":"serialization_failed"}"#.utf8)
-            }
-        }
+        let clean = JSONSerialization.isValidJSONObject(object) ? object : finite(object)
+        var data = JSONSerialization.isValidJSONObject(clean)
+            ? (try? JSONSerialization.data(withJSONObject: clean)) ?? Data() : Data()
         data.append(0x0A)
         return data
     }
 
-    private static func sanitizeJSON(_ value: Any) -> Any {
+    private static func finite(_ value: Any) -> Any {
         switch value {
-        case let dict as [String: Any]:
-            var out: [String: Any] = [:]
-            for (k, v) in dict { out[k] = sanitizeJSON(v) }
-            return out
-        case let array as [Any]:
-            return array.map(sanitizeJSON)
-        case let number as Double:
-            return number.isFinite ? number : NSNull()
-        case let number as Float:
-            return number.isFinite ? number : NSNull()
-        case let nsNumber as NSNumber:
-            let d = nsNumber.doubleValue
-            return d.isFinite ? nsNumber : NSNull()
-        case is String, is Bool, is Int, is NSNull:
-            return value
-        default:
-            return String(describing: value)
+        case let dict as [String: Any]: dict.mapValues(finite)
+        case let array as [Any]: array.map(finite)
+        case let number as NSNumber: number.doubleValue.isFinite ? number : NSNull()
+        default: value
         }
     }
 }

@@ -20,7 +20,7 @@ struct ImportSheet: View {
         }
         .padding(18)
         .frame(width: 420)
-        .glassEffect(.regular, in: .rect(cornerRadius: 14))
+        .glassEffect(.regular, in: .rect(cornerRadius: Radius.card))
         .shadow(color: .black.opacity(0.35), radius: 24, y: 8)
     }
 
@@ -29,7 +29,7 @@ struct ImportSheet: View {
     @ViewBuilder
     private var chooser: some View {
         Text("Import from Another Browser")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.title3.weight(.semibold))
 
         if model.browsers.isEmpty {
             note("No other browser's data was found on this Mac.")
@@ -58,9 +58,9 @@ struct ImportSheet: View {
 
         HStack {
             Button("Not Now") { model.cancel(in: tabManager) }
-                .buttonStyle(.plain)
-                .font(.system(size: 13))
-                .foregroundStyle(.primary.opacity(0.6))
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
                 .keyboardShortcut(.cancelAction)
             Spacer()
             capsule("Import", enabled: model.canImport) { model.run(into: tabManager) }
@@ -75,7 +75,7 @@ struct ImportSheet: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text("Reading \(browser.name)…")
-                    .font(.system(size: 12))
+                    .font(.callout)
                     .foregroundStyle(.primary.opacity(0.6))
             }
             .padding(8)
@@ -112,24 +112,25 @@ struct ImportSheet: View {
                     .lineLimit(1)
                 if browser.profiles.count > 1 {
                     Text(ImportModel.count(browser.profiles.count, "profile"))
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.primary.opacity(0.5))
                 }
                 Spacer(minLength: 0)
                 if isOn {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                 }
             }
             .padding(.vertical, 5)
             .padding(.horizontal, 8)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
                     .fill(.primary.opacity(isOn ? 0.08 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
         .disabled(model.reading)
     }
 
@@ -138,23 +139,19 @@ struct ImportSheet: View {
         let isOn = model.included.contains(profile.id)
         return HStack(spacing: 8) {
             if !alone {
-                Button {
-                    if isOn { model.included.remove(profile.id) } else { model.included.insert(profile.id) }
-                } label: {
-                    Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 14))
-                        .foregroundStyle(isOn ? Color.accentColor : .primary.opacity(0.3))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Include \(profile.name)")
-                .accessibilityValue(isOn ? "on" : "off")
+                Toggle(
+                    "Include \(profile.name)",
+                    isOn: Binding { isOn } set: { if $0 { model.included.insert(profile.id) } else { model.included.remove(profile.id) } }
+                )
+                .toggleStyle(.checkbox)
+                .labelsHidden()
             }
             VStack(alignment: .leading, spacing: 1) {
                 Text(profile.name)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.body.weight(.medium))
                     .lineLimit(1)
                 Text(Self.contents(profile))
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
             }
@@ -301,29 +298,24 @@ struct ImportSheet: View {
         }
     }
 
-    /// a browser whose passwords leave only as an exported file
+    /// a browser whose passwords leave only as an exported CSV
     private var passwordFile: some View {
         let hint = model.chosen.lazy.compactMap { if case .csvOnly(let hint) = $0.logins { hint } else { nil } }.first
         return HStack(spacing: 6) {
             Image(systemName: "key")
-                .font(.system(size: 11))
+                .font(.subheadline)
                 .foregroundStyle(.primary.opacity(0.5))
                 .frame(width: 14)
-            Text("Passwords").font(.system(size: 13, weight: .medium))
-            InfoButton((hint.map { $0 + " " } ?? "") + "CSV, FIDO CXF JSON, and ZIP exports work.")
-                .font(.system(size: 11))
+            Text("Passwords").font(.body.weight(.medium))
+            InfoButton((hint.map { $0 + " " } ?? "") + "Bitwarden and 1Password CSVs work too.")
+                .font(.subheadline)
             Spacer()
             if let file = model.passwordFile {
                 Text(file.lastPathComponent)
-                    .font(.system(size: 11))
+                    .font(.subheadline)
                     .foregroundStyle(.primary.opacity(0.5))
                     .lineLimit(1)
                     .truncationMode(.middle)
-            } else if model.browser?.family == .safari, ApplePasswordsImport.passwordsAppURL != nil {
-                Button("Open Passwords") {
-                    Task { _ = await ApplePasswordsImport.openPasswordsApp() }
-                }
-                .controlSize(.small)
             }
             Button(model.passwordFile == nil ? "Choose File…" : "Change…") { model.choosePasswordFile() }
                 .controlSize(.small)
@@ -385,7 +377,7 @@ struct ImportSheet: View {
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11))
+            .font(.subheadline)
             .foregroundStyle(.primary.opacity(0.5))
             .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 8)
@@ -396,11 +388,11 @@ struct ImportSheet: View {
     @ViewBuilder
     private func progress(_ step: String) -> some View {
         Text("Importing from \(model.browser?.name ?? "another browser")")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.title3.weight(.semibold))
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text(step)
-                .font(.system(size: 12))
+                .font(.callout)
                 .foregroundStyle(.primary.opacity(0.6))
         }
         .padding(.vertical, 6)
@@ -409,16 +401,16 @@ struct ImportSheet: View {
     @ViewBuilder
     private func summary(_ landed: [String]) -> some View {
         Text("Imported")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.title3.weight(.semibold))
         VStack(alignment: .leading, spacing: 4) {
             ForEach(landed, id: \.self) { line in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(Color.accentColor)
                         .padding(.top, 3)
                     Text(line)
-                        .font(.system(size: 12))
+                        .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -433,9 +425,9 @@ struct ImportSheet: View {
     @ViewBuilder
     private func failure(_ reason: String) -> some View {
         Text("Import stopped")
-            .font(.system(size: 15, weight: .semibold))
+            .font(.title3.weight(.semibold))
         Text(reason)
-            .font(.system(size: 12))
+            .font(.callout)
             .foregroundStyle(.primary.opacity(0.6))
             .fixedSize(horizontal: false, vertical: true)
         HStack {
@@ -446,18 +438,12 @@ struct ImportSheet: View {
     }
 
     private func capsule(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    Capsule().fill(enabled ? Color.accentColor.opacity(0.9) : Color.primary.opacity(0.12)))
-                .foregroundStyle(enabled ? .white : .primary.opacity(0.4))
-        }
-        .buttonStyle(.plain)
-        .keyboardShortcut(.defaultAction)
-        .disabled(!enabled)
+        Button(title, action: action)
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+            .disabled(!enabled)
     }
 }
 
@@ -476,40 +462,32 @@ struct ImportChoice: View {
     }
 
     var body: some View {
-        Button {
-            isOn.toggle()
-        } label: {
+        Toggle(isOn: $isOn) {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: isOn ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 14))
-                    .foregroundStyle(isOn ? Color.accentColor : .primary.opacity(0.3))
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 6) {
                         Image(systemName: symbol)
-                            .font(.system(size: 11))
+                            .font(.subheadline)
                             .foregroundStyle(.primary.opacity(0.5))
                             .frame(width: 14)
-                        Text(title).font(.system(size: 13, weight: .medium))
+                        Text(title).font(.body.weight(.medium))
                     }
                     Text(detail)
-                        .font(.system(size: 11))
+                        .font(.subheadline)
                         .foregroundStyle(.primary.opacity(0.5))
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 20)
                 }
                 Spacer(minLength: 0)
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(.primary.opacity(isOn ? 0.06 : 0)))
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .buttonStyle(.plain)
+        .toggleStyle(.checkbox)
+        .padding(.vertical, 6)
+        .padding(.horizontal, 8)
+        .background(
+            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+                .fill(.primary.opacity(isOn ? 0.06 : 0)))
         .accessibilityLabel(title)
         .accessibilityHint(detail)
-        .accessibilityValue(isOn ? "on" : "off")
-        .accessibilityAddTraits(.isToggle)
     }
 }

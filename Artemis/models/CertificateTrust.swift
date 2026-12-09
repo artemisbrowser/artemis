@@ -11,9 +11,15 @@ import SecurityInterface
 /// presents a different one is refused, and asked about, again
 @MainActor
 final class CertificateTrust {
-    private var exceptions: [String: Data]
-    /// accepted in this profile's incognito windows: never written, and applied to incognito pages only
+    private struct Exception: Codable {
+        var blob: Data
+        var expires: Date
+    }
+    /// regular pages' exceptions, each for `exceptionAge`
+    private var exceptions: [String: Exception]
+    /// accepted in this profile's incognito windows: never written, and the only ones incognito pages apply
     private var ephemeralExceptions: [String: Data] = [:]
+    private static let exceptionAge: TimeInterval = 7 * 86_400
     private let fileURL: URL
 
     /// hosts that sent Strict-Transport-Security over a trusted connection
@@ -30,20 +36,28 @@ final class CertificateTrust {
     init(fileURL: URL, strictURL: URL) {
         self.fileURL = fileURL
         self.strictURL = strictURL
-        exceptions = AppStorageLocation.loadDurable([String: Data].self, from: fileURL) ?? [:]
         let now = Date()
+        // a file of bare blobs carries no expiry: each gets a full term from now
+        exceptions = (AppStorageLocation.loadDurable([String: Exception].self, from: fileURL)
+            ?? AppStorageLocation.loadDurable([String: Data].self, from: fileURL)?
+                .mapValues { Exception(blob: $0, expires: now.addingTimeInterval(Self.exceptionAge)) }
+            ?? [:]).filter { $0.value.expires > now }
         strictHosts = (AppStorageLocation.loadDurable([String: StrictHost].self, from: strictURL) ?? [:])
             .filter { $0.value.expires > now }
     }
 
     func hasException(for host: String, ephemeral: Bool = false) -> Bool {
-        (ephemeral && ephemeralExceptions[host] != nil) || exceptions[host] != nil
+        blob(for: host, ephemeral: ephemeral) != nil
+    }
+
+    private func blob(for host: String, ephemeral: Bool) -> Data? {
+        ephemeral ? ephemeralExceptions[host] : exceptions[host].flatMap { $0.expires > .now ? $0.blob : nil }
     }
 
     /// apply a stored exception, returning true only when the trust then evaluates; a blob
     /// for another certificate leaves it untouched, and none applies where a secure connection is required
     func applyException(to trust: SecTrust, host: String, ephemeral: Bool) -> Bool {
-        guard let blob = (ephemeral ? ephemeralExceptions[host] : nil) ?? exceptions[host],
+        guard let blob = blob(for: host, ephemeral: ephemeral),
             !requiresSecureConnection(host, ephemeral: ephemeral)
         else { return false }
         guard SecTrustSetExceptions(trust, blob as CFData) else { return false }
@@ -60,7 +74,7 @@ final class CertificateTrust {
             ephemeralExceptions[host] = blob
             return true
         }
-        exceptions[host] = blob
+        exceptions[host] = Exception(blob: blob, expires: .now.addingTimeInterval(Self.exceptionAge))
         save()
         return true
     }

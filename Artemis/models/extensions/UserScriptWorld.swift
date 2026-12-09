@@ -72,7 +72,6 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             let entries = registry["scripts"] as? [String: [String: Any]]
         else { return }
         let granted = context.currentPermissionMatchPatterns.map(\.string)
-        guard Self.matchesSPI, !granted.isEmpty else { return }
         var scripts: [WKUserScript] = []
         for script in (registry["order"] as? [String] ?? entries.keys.sorted()).compactMap({ entries[$0] })
         where script["world"] as? String != "MAIN" {
@@ -80,20 +79,16 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
                 // only this profile's own files, whatever path the registry gives
                 let file = folder.appendingPathComponent((path as NSString).lastPathComponent)
                 guard let code = try? String(contentsOf: file, encoding: .utf8),
-                    let userScript = Self.makeScript(
-                        source: code, script: script, granted: granted,
-                        injectionTime: script["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
-                        forMainFrameOnly: script["allFrames"] as? Bool != true, in: world)
+                    let made = Self.script(code, script, granted: granted, in: world)
                 else { continue }
-                scripts.append(userScript)
+                scripts.append(made)
             }
         }
         guard !scripts.isEmpty else { return }
         let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
-        if messaging, let runtime = Self.makeScript(
-            source: Self.runtime(id: context.baseURL.host() ?? ""),
-            script: ["matches": ["<all_urls>"]], granted: granted,
-            injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world)
+        if messaging, let runtime = Self.script(
+            Self.runtime(id: context.baseURL.host() ?? ""), ["runAt": "document_start", "allFrames": true],
+            granted: granted, in: world)
         {
             scripts.insert(runtime, at: 0)
         }
@@ -117,11 +112,8 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         running[key] = world
         for (controller, script) in world.registered.removeValue(forKey: id) ?? [] { controller.perform(remove, with: script) }
         guard type == "contentScripts.register", let code = message["code"] as? String else { return ["ok": true] }
-        let granted = context.currentPermissionMatchPatterns.map(\.string)
-        guard let script = makeScript(
-            source: code, script: message, granted: granted,
-            injectionTime: message["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
-            forMainFrameOnly: message["allFrames"] as? Bool != true,
+        guard let script = Self.script(
+            code, message, granted: context.currentPermissionMatchPatterns.map(\.string),
             in: message["world"] as? String == "MAIN" ? .page : world.world)
         else { return ["ok": false] }
         for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
@@ -141,16 +133,17 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         installed = []
     }
 
-    /// enforces host permissions natively via WebKit match patterns; fails closed if nothing
-    /// intersects `granted` or the SPI is absent
-    static func makeScript(
-        source: String, script: [String: Any], granted: [String],
-        injectionTime: WKUserScriptInjectionTime, forMainFrameOnly: Bool, in world: WKContentWorld
-    ) -> WKUserScript? {
-        guard matchesSPI, !granted.isEmpty, let matches = script["matches"] as? [String], !matches.isEmpty else {
-            return nil
-        }
-        let include = intersect(matches, with: granted)
+    /// `code` only where the script's matches and the extension's host access overlap, enforced
+    /// natively as WebKit's own include list (which no text in `code` can widen); fails closed
+    /// when nothing intersects or the SPI is absent. A script without matches runs on every
+    /// granted page. File pages are never included, as before.
+    static func script(_ code: String, _ script: [String: Any], granted: [String], in world: WKContentWorld)
+        -> WKUserScript?
+    {
+        guard Self.matchesSPI, !granted.isEmpty else { return nil }
+        let wanted = (script["matches"] as? [String] ?? []).filter { !$0.isEmpty }
+        let matches = wanted.isEmpty ? granted : wanted
+        let include = intersect(matches, with: granted).filter { !$0.hasPrefix("file:") }
         guard !include.isEmpty else { return nil }
         let exclude = expand(script["excludeMatches"] as? [String] ?? [])
         let includeGlobs = (script["includeGlobs"] as? [String] ?? []).filter { !$0.isEmpty }
@@ -165,19 +158,20 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             if !excludeGlobs.isEmpty { conditions.append("!" + globMatch(excludeGlobs)) }
             let gate = conditions.joined(separator: " && ")
             if world === WKContentWorld.page {
-                body = "if (\(gate)) {\n\(source)\n}"
+                body = "if (\(gate)) {\n\(code)\n}"
             } else {
-                guard let data = try? JSONSerialization.data(withJSONObject: [source]) else { return nil }
+                guard let data = try? JSONSerialization.data(withJSONObject: [code]) else { return nil }
                 let literal = String(decoding: data, as: UTF8.self).dropFirst().dropLast()
                 body = "if (\(gate)) { (0, eval)(\(literal)); }"
             }
         } else {
-            body = source
+            body = code
         }
-        return unsafeBitCast(WKUserScript.self, to: UserScriptMatchSPI.Type.self).init(
-            source: body, injectionTime: injectionTime, forMainFrameOnly: forMainFrameOnly,
-            includeMatchPatternStrings: include, excludeMatchPatternStrings: exclude.isEmpty ? nil : exclude,
-            associatedURL: nil, contentWorld: world) as? WKUserScript
+        return unsafeBitCast(WKUserScript.self, to: UserScriptSPI.Type.self).init(
+            source: body,
+            injectionTime: script["runAt"] as? String == "document_start" ? .atDocumentStart : .atDocumentEnd,
+            forMainFrameOnly: script["allFrames"] as? Bool != true, includeMatchPatternStrings: include,
+            excludeMatchPatternStrings: exclude.isEmpty ? nil : exclude, associatedURL: nil, contentWorld: world) as? WKUserScript
     }
 
     private static func globMatch(_ globs: [String]) -> String {
@@ -540,12 +534,4 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         }
         return ["ok": false]
     }
-}
-
-@objc private protocol UserScriptMatchSPI {
-    @objc(_initWithSource:injectionTime:forMainFrameOnly:includeMatchPatternStrings:excludeMatchPatternStrings:associatedURL:contentWorld:)
-    init(
-        source: String, injectionTime: WKUserScriptInjectionTime, forMainFrameOnly: Bool,
-        includeMatchPatternStrings: [String]?, excludeMatchPatternStrings: [String]?, associatedURL: URL?,
-        contentWorld: WKContentWorld?)
 }
