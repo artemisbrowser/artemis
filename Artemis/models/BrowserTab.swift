@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
+import ImageIO
 import SwiftUI
 import Translation
 import UniformTypeIdentifiers
@@ -1485,24 +1486,31 @@ final class BrowserTab: NSObject, Identifiable {
 
     enum PageExport { case pdf, webArchive, fullPageImage }
 
-    /// writes the page into ~/Downloads under a non-clashing name, then shows it in Finder
-    @MainActor
-    func export(_ kind: PageExport) async {
-        guard url != nil, pendingURL == nil else { return }
+    /// a free file in the downloads folder named for the page, created now so a second export
+    /// started before this one is written picks another name
+    private func claimDownloadFile(extension ext: String, suffix: String = "") -> URL {
         var name = displayTitle.replacingOccurrences(of: "/", with: "-")
             .replacingOccurrences(of: ":", with: "-").trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         // APFS caps a file name at 255 UTF-16 units; this leaves room for " (NN).webarchive"
         var units = 0
         name = String(name.prefix { units += $0.utf16.count; return units <= 200 })
+        let file = DownloadItem.uniqueURL(
+            for: DownloadManager.defaultFolder.appendingPathComponent("\(name.isEmpty ? "Page" : name)\(suffix).\(ext)"))
+        FileManager.default.createFile(atPath: file.path, contents: nil)
+        return file
+    }
+
+    /// writes the page into ~/Downloads under a non-clashing name, then shows it in Finder
+    @MainActor
+    func export(_ kind: PageExport) async {
+        guard url != nil, pendingURL == nil else { return }
         let ext =
             switch kind {
             case .pdf: "pdf"
             case .webArchive: "webarchive"
             case .fullPageImage: "png"
             }
-        let file = DownloadItem.uniqueURL(for: DownloadManager.defaultFolder.appendingPathComponent("\(name.isEmpty ? "Page" : name).\(ext)"))
-        // claimed before the awaits below, so an export started meanwhile picks another name
-        FileManager.default.createFile(atPath: file.path, contents: nil)
+        let file = claimDownloadFile(extension: ext)
         do {
             switch kind {
             case .pdf:
@@ -1512,9 +1520,11 @@ final class BrowserTab: NSObject, Identifiable {
                     webView.createWebArchiveData { done.resume(with: $0) }
                 }.write(to: file)
             case .fullPageImage:
-                guard let image = await fullPageSnapshot()?.cgImage(forProposedRect: nil, context: nil, hints: nil)
-                else { throw CocoaError(.fileWriteUnknown) }
-                try await Self.writePNG(image, to: file)
+                guard let captured = await captureFullPagePDF() else { throw CocoaError(.fileWriteUnknown) }
+                let data = try await Task.detached(priority: .utility) {
+                    try await Self.renderFullPagePNG(captured) { _ in }
+                }.value
+                try data.write(to: file)
             }
         } catch {
             try? FileManager.default.removeItem(at: file)
@@ -1532,28 +1542,232 @@ final class BrowserTab: NSObject, Identifiable {
         NSWorkspace.shared.activateFileViewerSelecting([file])
     }
 
-    /// PNG-encodes `image` straight into `file`, off the main actor
+    enum ScreenshotArea { case visible, fullPage }
+
+    /// the page as a PNG on the pasteboard and in ~/Downloads, announced by a toast rather than Finder
+    @MainActor
+    func screenshot(_ area: ScreenshotArea) async {
+        guard url != nil else { return }
+        switch area {
+        case .visible:
+            let configuration = WKSnapshotConfiguration()
+            configuration.afterScreenUpdates = true
+            guard let picture = try? await webView.takeSnapshot(configuration: configuration) else {
+                manager?.showToast(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
+                return
+            }
+            let file = claimDownloadFile(extension: "png", suffix: " Screenshot")
+            do {
+                guard let image = picture.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                else { throw CocoaError(.fileWriteUnknown) }
+                try await Self.writePNG(image, scale: CGFloat(image.width) / max(picture.size.width, 1), to: file)
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([picture])
+                manager?.showToast(icon: "camera.fill", message: "Screenshot copied", detail: "Saved to Downloads")
+            } catch {
+                try? FileManager.default.removeItem(at: file)
+                manager?.showToast(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
+            }
+        case .fullPage:
+            await screenshotFullPage()
+        }
+    }
+
+    /// a full-page screenshot at the display's own resolution: captured to PDF, then rendered and
+    /// encoded in the background while a running toast reports progress, so browsing carries on
+    /// meanwhile; the pasteboard takes the encoded PNG rather than a decoded bitmap
+    @MainActor
+    private func screenshotFullPage() async {
+        let file = claimDownloadFile(extension: "png", suffix: " Screenshot")
+        let manager = self.manager
+        let runningID = manager?.showRunningToast(icon: "camera", message: "Screenshot", detail: "Capturing full page…")
+        func finish(icon: String, message: String, detail: String? = nil) {
+            if let runningID { manager?.finishToast(runningID, icon: icon, message: message, detail: detail) }
+        }
+        guard let captured = await captureFullPagePDF() else {
+            try? FileManager.default.removeItem(at: file)
+            finish(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
+            return
+        }
+        var continuation: AsyncStream<Double>.Continuation?
+        let progress = AsyncStream<Double> { continuation = $0 }
+        let consumer = Task { @MainActor [weak manager] in
+            guard let manager, let runningID else { return }
+            for await value in progress {
+                manager.updateToast(runningID, progress: value, detail: "Rendering \(Int(value * 100))%")
+            }
+        }
+        do {
+            let data = try await Task.detached(priority: .utility) {
+                try await Self.renderFullPagePNG(captured) { continuation?.yield($0) }
+            }.value
+            continuation?.finish()
+            consumer.cancel()
+            try data.write(to: file)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setData(data, forType: .png)
+            finish(icon: "camera.fill", message: "Screenshot copied", detail: "Saved to Downloads")
+        } catch {
+            continuation?.finish()
+            consumer.cancel()
+            try? FileManager.default.removeItem(at: file)
+            finish(icon: "exclamationmark.triangle.fill", message: "Couldn't take the screenshot")
+        }
+    }
+
+    /// PNG-encodes `image` straight into `file`, off the main actor. the DPI names `scale` pixels per
+    /// point, so the file opens at the size the image was drawn at rather than at its pixel size
     @concurrent
-    private nonisolated static func writePNG(_ image: CGImage, to file: URL) async throws {
+    private nonisolated static func writePNG(_ image: CGImage, scale: CGFloat = 1, to file: URL) async throws {
         guard let destination = CGImageDestinationCreateWithURL(file as CFURL, UTType.png.identifier as CFString, 1, nil)
         else { throw CocoaError(.fileWriteUnknown) }
-        CGImageDestinationAddImage(destination, image, nil)
+        let dpi = 72 * max(scale, 1)
+        let properties = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary
+        CGImageDestinationAddImage(destination, image, properties)
         guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
     }
 
-    /// the whole document, not just the viewport, capped at 6000x24000pt and `maxWidth` pt wide
+    /// a captured page's PDF and the geometry it was drawn at, handed to background rendering
+    private struct FullPageCapture: Sendable {
+        let pdf: Data
+        let width: CGFloat
+        let backing: CGFloat
+    }
+
+    /// the whole document as a PDF, capped at 6000x24000pt: a snapshot rect past the viewport only
+    /// captures what is showing on macOS, so the page is drawn to PDF at its laid-out size instead
     @MainActor
-    func fullPageSnapshot(maxWidth: Double = 1600) async -> NSImage? {
+    private func captureFullPagePDF() async -> FullPageCapture? {
         let size = try? await webView.evaluateJavaScript("""
             [Math.max(document.documentElement.scrollWidth, document.body?.scrollWidth ?? 0, innerWidth),
              Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0, innerHeight)]
             """) as? [Double]
-        guard let size, size.count == 2 else { return nil }
-        let config = WKSnapshotConfiguration()
-        config.rect = CGRect(x: 0, y: 0, width: min(size[0], 6000), height: min(size[1], 24000))
-        config.snapshotWidth = NSNumber(value: min(size[0], max(100, min(maxWidth, 4096))))
-        config.afterScreenUpdates = true
-        return try? await webView.takeSnapshot(configuration: config)
+        guard let size, size.count == 2, size[0] > 0, size[1] > 0 else { return nil }
+        let width = min(max(CGFloat(size[0]), webView.bounds.width), 6_000)
+        let height = min(max(CGFloat(size[1]), webView.bounds.height), 24_000)
+        let backing = webView.window?.backingScaleFactor ?? 2
+        debugLog(
+            "captureFullPagePDF js=\(size) rect=\(width)x\(height) bounds=\(webView.bounds.size) zoom=\(webView.pageZoom) backing=\(backing)")
+        let configuration = WKPDFConfiguration()
+        configuration.rect = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let pdf = try? await webView.pdf(configuration: configuration) else { return nil }
+        return FullPageCapture(pdf: pdf, width: width, backing: backing)
+    }
+
+    /// the whole document, not just the viewport, `maxWidth` pt wide: for callers that need an image
+    /// (the agent tools resize it anyway), so it keeps the old pixel caps the file paths dropped
+    @MainActor
+    func fullPageSnapshot(maxWidth: Double = 1600) async -> NSImage? {
+        guard let captured = await captureFullPagePDF() else { return nil }
+        let requested = maxWidth > 0 ? min(CGFloat(maxWidth), 4096) : 1600
+        let shown = min(captured.width, requested)
+        let scale = shown / captured.width * captured.backing
+        guard let image = await Self.rasterize(captured.pdf, scale: scale, pixelCap: 100_000_000, maxPixelHeight: 32_000)
+        else { return nil }
+        // the size follows the rasterised pixels, so the NSImage and its CGImage agree
+        let points = NSSize(
+            width: CGFloat(image.width) / captured.backing, height: CGFloat(image.height) / captured.backing)
+        return NSImage(cgImage: image, size: points)
+    }
+
+    /// a captured page as full-resolution PNG data, rendered and encoded off the main actor;
+    /// `progress` runs 0...1 across rendering (to 0.85) and encoding. a context the size of the
+    /// whole page can fail to allocate on the longest pages, so the scale halves until one fits
+    private nonisolated static func renderFullPagePNG(
+        _ captured: FullPageCapture, progress: @Sendable (Double) -> Void
+    ) async throws -> Data {
+        var scale = captured.backing
+        var image: CGImage?
+        for _ in 0..<4 where image == nil {
+            image = await rasterize(captured.pdf, scale: scale, pixelCap: 200_000_000, maxPixelHeight: nil, bandPoints: 2048) {
+                progress($0 * 0.85)
+            }
+            if image == nil { scale /= 2 }
+        }
+        guard let image else { throw CocoaError(.fileWriteUnknown) }
+        progress(0.9)
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        else { throw CocoaError(.fileWriteUnknown) }
+        let dpi = 72 * captured.backing
+        let properties = [kCGImagePropertyDPIWidth: dpi, kCGImagePropertyDPIHeight: dpi] as CFDictionary
+        CGImageDestinationAddImage(destination, image, properties)
+        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
+        progress(1)
+        return data as Data
+    }
+
+    /// every page of `pdf` stacked in order on white, at `scale` pixels per point, shrunk to stay
+    /// under `pixelCap` pixels (and `maxPixelHeight` tall when given). WebKit paginates a tall page
+    /// (14400pt sheets), so every page is drawn. the upscale is the context's own scale:
+    /// `getDrawingTransform` only ever scales a page down to fit its rect (centred), so it is asked
+    /// for the 1:1 mapping of each page's media box and the context scale does the rest. with
+    /// `bandPoints` each page is drawn band by band, reporting `progress` per band
+    @concurrent
+    private nonisolated static func rasterize(
+        _ pdf: Data, scale: CGFloat, pixelCap: Double, maxPixelHeight: CGFloat?,
+        bandPoints: CGFloat? = nil, progress: @Sendable (Double) -> Void = { _ in }
+    ) async -> CGImage? {
+        guard let provider = CGDataProvider(data: pdf as CFData), let document = CGPDFDocument(provider),
+            document.numberOfPages >= 1, let space = CGColorSpace(name: CGColorSpace.sRGB)
+        else { return nil }
+        let boxes: [CGRect] = (1...document.numberOfPages).compactMap { index in
+            document.page(at: index).map { $0.getBoxRect(.mediaBox) }
+        }
+        guard !boxes.isEmpty, boxes.allSatisfy({ $0.width > 0 && $0.height > 0 }) else { return nil }
+        let totalWidth = boxes.lazy.map(\.width).max() ?? 0
+        let totalHeight = boxes.reduce(0) { $0 + $1.height }
+        var fit = min(scale, (pixelCap / (totalWidth * totalHeight)).squareRoot())
+        if let maxPixelHeight { fit = min(fit, maxPixelHeight / totalHeight) }
+        guard fit > 0 else { return nil }
+        let pixels = CGSize(width: (totalWidth * fit).rounded(.up), height: (totalHeight * fit).rounded(.up))
+        debugLog("rasterize pages=\(document.numberOfPages) boxes=\(boxes) fit=\(fit) pixels=\(pixels)")
+        guard
+            let context = CGContext(
+                data: nil, width: Int(pixels.width), height: Int(pixels.height), bitsPerComponent: 8,
+                bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(origin: .zero, size: pixels))
+        let bandsPerPage: [Int] = boxes.map { box in
+            bandPoints.map { max(1, Int((box.height / $0).rounded(.up))) } ?? 1
+        }
+        let totalBands = max(1, bandsPerPage.reduce(0, +))
+        var bandsDone = 0
+        var topOffset: CGFloat = 0
+        for (index, box) in boxes.enumerated() {
+            guard let page = document.page(at: index + 1) else { return nil }
+            context.saveGState()
+            let segmentBottom = (totalHeight - topOffset - box.height) * fit
+            context.translateBy(x: -box.minX * fit, y: segmentBottom - box.minY * fit)
+            context.scaleBy(x: fit, y: fit)
+            if let bandPoints {
+                var bandTop: CGFloat = 0
+                while bandTop < box.height {
+                    let bandHeight = min(bandPoints, box.height - bandTop)
+                    let bandBottom = box.height - bandTop - bandHeight
+                    context.saveGState()
+                    context.clip(
+                        to: CGRect(x: box.minX, y: box.minY + bandBottom, width: box.width, height: bandHeight))
+                    context.concatenate(
+                        page.getDrawingTransform(.mediaBox, rect: box, rotate: 0, preserveAspectRatio: false))
+                    context.drawPDFPage(page)
+                    context.restoreGState()
+                    bandTop += bandHeight
+                    bandsDone += 1
+                    progress(Double(bandsDone) / Double(totalBands))
+                }
+            } else {
+                context.concatenate(
+                    page.getDrawingTransform(.mediaBox, rect: box, rotate: 0, preserveAspectRatio: false))
+                context.drawPDFPage(page)
+                bandsDone += bandsPerPage[index]
+                progress(Double(bandsDone) / Double(totalBands))
+            }
+            context.restoreGState()
+            topOffset += box.height
+        }
+        return context.makeImage()
     }
 
     /// the page's address without tracking parameters, optionally as `[title](url)`

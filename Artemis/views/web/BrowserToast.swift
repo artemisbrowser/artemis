@@ -26,9 +26,22 @@ struct BrowserToast: View {
         let accent = appearance.accent
 
         return HStack(spacing: 8) {
-            Image(systemName: toast.icon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(accent)
+            if toast.isRunning {
+                if let progress = toast.progress {
+                    ProgressView(value: progress)
+                        .progressViewStyle(.linear)
+                        .frame(width: 72)
+                        .animation(.linear(duration: 0.15), value: progress)
+                } else {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 16)
+                }
+            } else {
+                Image(systemName: toast.icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(accent)
+            }
 
             if let detail = toast.detail, !detail.isEmpty {
                 VStack(alignment: .leading, spacing: 1) {

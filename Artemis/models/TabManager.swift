@@ -338,7 +338,10 @@ final class TabManager {
         let id = UUID()
         let icon: String
         let message: String
-        let detail: String?
+        var detail: String?
+        /// while `isRunning`: nil is an indeterminate spinner, a value is 0...1 done
+        var progress: Double?
+        var isRunning = false
     }
     /// floating toast in the top-right corner of the content
     var currentToast: ToastInfo?
@@ -354,6 +357,28 @@ final class TabManager {
                 self.currentToast = nil
             }
         }
+    }
+
+    /// a toast that stays until `finishToast` replaces it, for work running in the background;
+    /// returns its id, and updates through it stop applying once another toast replaces it
+    func showRunningToast(icon: String, message: String, detail: String? = nil) -> UUID {
+        let toast = ToastInfo(icon: icon, message: message, detail: detail, progress: nil, isRunning: true)
+        currentToast = toast
+        toastTask?.cancel()
+        return toast.id
+    }
+
+    func updateToast(_ id: UUID, progress: Double?, detail: String? = nil) {
+        guard var toast = currentToast, toast.id == id else { return }
+        toast.progress = progress
+        if let detail { toast.detail = detail }
+        currentToast = toast
+    }
+
+    /// replaces a running toast with its outcome; a no-op once another toast has taken its place
+    func finishToast(_ id: UUID, icon: String, message: String, detail: String? = nil) {
+        guard currentToast?.id == id else { return }
+        showToast(icon: icon, message: message, detail: detail)
     }
 
     func showBackgroundTabToast(for url: URL) {
