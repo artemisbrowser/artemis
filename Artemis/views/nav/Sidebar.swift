@@ -2303,14 +2303,12 @@ struct TabRow: View {
                     .allowsHitTesting(false)
             }
         }
-        .overlay(alignment: .leading) {
+        .overlay {
             let spaceProfile = tabManager.currentSpace.profileID
             if !tab.isPrivate, let pid = tab.profileID, pid != spaceProfile,
                let profile = tabManager.core.profile(pid) {
-                Capsule()
-                    .fill(profile.displayColor)
-                    .frame(width: 3, height: metrics.rowHeight - 12)
-                    .padding(.leading, 3)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(profile.displayColor.opacity(0.9), lineWidth: 1.5)
                     .allowsHitTesting(false)
                     .help("Profile: \(profile.name)")
             }
@@ -2867,6 +2865,9 @@ struct TabMenu {
             })
         if tab.isCapturing {
             entries.append(.button("Stop Camera and Microphone", "video.slash") { tab.stopCapture() })
+        }
+        if tab.canHibernate {
+            entries.append(.button("Put Tab to Sleep", "moon.zzz") { tabManager.sleepNow([tab]) })
         }
         entries += [
             .divider,

@@ -191,7 +191,8 @@ final class MiniPlayer {
 
     private func open(_ tab: BrowserTab) {
         // a locked space shows none of its pages, and the panel floats over every app
-        guard panel == nil, tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) != true
+        guard panel == nil, tab.webView.fullscreenState == .notInFullscreen,
+            tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) != true
         else { return }
         let webView = tab.webView
         self.tab = tab

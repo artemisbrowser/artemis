@@ -536,13 +536,13 @@ struct ArtemisApp: App {
                 .disabled(strip == nil)
 
                 Button("Recent Tab") {
-                    strip?.tabSwitcher.begin()
+                    strip?.tabSwitcher.begin(controlDown: true)
                 }
                 .keyboardShortcut(.tab, modifiers: .control)
                 .disabled(strip == nil)
 
                 Button("Tab Before Last") {
-                    strip?.tabSwitcher.begin(offset: 2)
+                    strip?.tabSwitcher.begin(offset: 2, controlDown: true)
                 }
                 .keyboardShortcut(.tab, modifiers: [.control, .shift])
                 .disabled(strip == nil)

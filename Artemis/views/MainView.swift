@@ -1529,15 +1529,6 @@ private struct CardStack: View {
             }
         }
         .clipShape(shape)
-        .overlay {
-            if let shown, !shown.isPrivate,
-               let pid = shown.profileID, pid != tabManager.currentSpace.profileID,
-               let profile = tabManager.core.profile(pid) {
-                shape
-                    .strokeBorder(profile.displayColor, lineWidth: 2)
-                    .allowsHitTesting(false)
-            }
-        }
         // no shadow over an empty space, so the card melts into the backdrop
         .shadow(color: .black.opacity(isEmptySpace ? 0 : 0.35), radius: 12, y: 3)
     }

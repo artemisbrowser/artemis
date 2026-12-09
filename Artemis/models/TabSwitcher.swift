@@ -40,16 +40,20 @@ final class TabSwitcher {
     private var isControlDown: Bool { controlOverride ?? NSEvent.modifierFlags.contains(.control) }
 
     /// selects the `offset`th most recent other tab; unless ⌃ is still down and no other window
-    /// of the app is key, it switches there at once
-    func begin(offset: Int = 1) {
+    /// of the app is key, it switches there at once. `controlDown` is the shortcut's own ⌃, because
+    /// AppKit has already cleared `NSEvent.modifierFlags` by the time the menu action runs
+    func begin(offset: Int = 1, controlDown: Bool = false) {
         guard !isActive, let manager else { return }
         let recent = manager.recentTabs
         guard !recent.isEmpty else { return }
         let current = manager.selectedTab.map { [$0] } ?? []
         cards = Array((current + recent).prefix(Self.cap))
         selection = min(current.count + offset - 1, cards.count - 1)
-        guard isControlDown, let window = BrowserWindows.shared.window(of: manager),
-            !NSApp.windows.contains(where: { $0 !== window && $0.isKeyWindow })
+        guard controlDown || isControlDown, let window = BrowserWindows.shared.window(of: manager),
+            !NSApp.windows.contains(where: {
+                $0 !== window && $0.isKeyWindow
+                    && BrowserWindows.shared.manager(for: $0) != nil  // hanya window browser/Scout, bukan NSToolbarFullScreenWindow
+            })
         else {
             return commit()
         }
@@ -102,7 +106,10 @@ final class TabSwitcher {
         if isShown { announce(cards[selection].displayTitle) }
     }
 
-    private func commit() {
+    // shortcut: temporary diagnosis of the fullscreen instant-commit, remove once the guard is found
+    private func commit(_ why: String = #function, line: Int = #line) {
+        let keys = NSApp.windows.filter(\.isKeyWindow).map { "\(type(of: $0)) \($0.title)" }
+        print("[TabSwitcher] commit from \(why):\(line), key windows: \(keys)")
         let tab = cards.indices.contains(selection) ? cards[selection] : nil
         cancel()
         if let tab { manager?.focus(tab) }

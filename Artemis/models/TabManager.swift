@@ -2315,7 +2315,7 @@ final class TabManager {
         let reachable = core.allEssentials.filter { tab in spaces.contains { $0.profileID == tab.profileID } }
         let pool = kind == .main ? reachable + spaces.flatMap(\.tabs) : currentSpace.tabs
         return pool
-            .filter { $0.id != selectedTabID }
+            .filter { $0.id != selectedTabID && !$0.isHibernated }
             .sorted { $0.lastAccessed > $1.lastAccessed }
     }
 
@@ -3401,11 +3401,47 @@ final class TabManager {
 
     /// put the selection to sleep now, sparing whatever is on screen
     func hibernateSelection() {
-        let keep = visibleTabIDs
-        for tab in selectedTabs where !keep.contains(tab.id) && tab.canHibernate {
-            tab.hibernate()
-        }
+        sleepNow(selectedTabs)
         clearSelection()
+    }
+
+    /// manual sleep: unlike the idle sweep, it may take a tab a space only remembers.
+    /// what stays awake is what is truly on screen: another window's page, a shown
+    /// split, Peek, the mini-player. an active tab hands the screen to the newest
+    /// awake tab first, and stays if there is none
+    func sleepNow(_ tabs: [BrowserTab]) {
+        var spared: Set<BrowserTab.ID> = []
+        if let playing = miniPlayer.tab { spared.insert(playing.id) }
+        for manager in BrowserWindows.shared.allManagers where manager !== self {
+            spared.formUnion(manager.onScreenTabIDs)
+        }
+        if let group = displayedSplitGroup { spared.formUnion(group.tabIDs) }
+        if let peekTab { spared.insert(peekTab.id) }
+        var doomed = tabs.filter { $0.canHibernate && !spared.contains($0.id) }
+        guard !doomed.isEmpty else { return }
+
+        if let current = selectedTab, doomed.contains(where: { $0.id == current.id }) {
+            let going = Set(doomed.map(\.id))
+            if let next = awakeFallback(avoiding: going) {
+                focus(next)
+            } else {
+                doomed.removeAll { $0.id == current.id }  // no other awake tab to go to
+            }
+        }
+        // a short delay, so the window has let go of the page before its web view is swapped
+        Task { @MainActor [weak self, doomed] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let self else { return }
+            for tab in doomed where !self.onScreenTabIDs.contains(tab.id) { tab.hibernate() }
+        }
+    }
+
+    /// the previous tab: the most recently used that is still awake, preferring the
+    /// same space
+    private func awakeFallback(avoiding going: Set<BrowserTab.ID>) -> BrowserTab? {
+        let usable = recentTabs.filter { !going.contains($0.id) && $0.pendingURL == nil }
+        let here = Set(currentSpace.tabs.map(\.id))
+        return usable.first { here.contains($0.id) || $0.isEssential } ?? usable.first
     }
 
     func moveSelection(to space: Space) {

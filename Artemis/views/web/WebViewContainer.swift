@@ -75,6 +75,8 @@ final class WebHostView: NSView {
     /// the mini-player's panel isn't a browser window, so its claim is never deferred to
     private func canTakeLiveView(_ webView: WKWebView) -> Bool {
         guard let window else { return false }
+        // WebKit's element fullscreen has the page in a window of its own; leave it there
+        guard webView.fullscreenState == .notInFullscreen else { return false }
         guard let holder = webView.window, holder !== window else { return true }
         guard BrowserWindows.shared.manager(for: holder) != nil else { return true }
         guard window.isKeyWindow, let tab else { return false }

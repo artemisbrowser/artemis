@@ -30389,8 +30389,9 @@ extension SelfTest {
         }
 
         press("\t", .control)
+        letGo()
         record(
-            "switcher: the menu's ⌃⇥ with ⌃ already up flips to the last tab",
+            "switcher: the menu's ⌃⇥ let go before the cards show flips to the last tab",
             manager.selectedTabID == tabs[2].id && !switcher.isActive && !switcher.isShown,
             manager.selectedTab?.displayTitle ?? "nil")
         await reset()
