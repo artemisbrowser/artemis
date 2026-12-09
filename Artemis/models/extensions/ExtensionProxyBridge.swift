@@ -567,7 +567,7 @@ final class ExtensionProxyBridge {
 
         let session = URLSession(
             configuration: sessionConfiguration(in: profile),
-            delegate: BridgedFetchRedirects { context.hasAccess(to: $0) }, delegateQueue: nil)
+            delegate: BridgedFetchRedirects(profile: profile, crossOriginCookies: true) { context.hasAccess(to: $0) }, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, response) = try await session.data(for: request)
@@ -618,13 +618,21 @@ final class ExtensionProxyBridge {
     }
 }
 
-/// a cookie-carrying fetch's redirects: the cookie header it attached is for the first url's scheme
-/// and host only, and URLSession would carry it to wherever the server points; credentials keep to
-/// the first url's origin. a redirect off http(s), or to a url `reaches` refuses, cancels the task
+/// redirect guard for cookie-carrying fetches: restricts redirects to HTTP(S), strips auth headers
+/// on origin changes, clears cookies and recomputes them for the target URL from `profile`
 nonisolated final class BridgedFetchRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    private let profile: UUID?
+    private let persistCookies: Bool
+    private let crossOriginCookies: Bool
     private let reaches: (@MainActor @Sendable (URL) -> Bool)?
 
-    init(reaches: (@MainActor @Sendable (URL) -> Bool)? = nil) {
+    init(
+        profile: UUID? = nil, persistCookies: Bool = true, crossOriginCookies: Bool = false,
+        reaches: (@MainActor @Sendable (URL) -> Bool)? = nil
+    ) {
+        self.profile = profile
+        self.persistCookies = persistCookies
+        self.crossOriginCookies = crossOriginCookies
         self.reaches = reaches
     }
 
@@ -632,26 +640,54 @@ nonisolated final class BridgedFetchRedirects: NSObject, URLSessionTaskDelegate,
         _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        let from = task.originalRequest?.url, to = request.url
-        guard let scheme = to?.scheme?.lowercased(), scheme == "https" || scheme == "http" else {
+        guard let to = request.url, let scheme = to.scheme?.lowercased(), scheme == "https" || scheme == "http"
+        else {
             task.cancel()
             return completionHandler(nil)
         }
-        let port = { (url: URL?) in url?.port ?? (url?.scheme?.lowercased() == "https" ? 443 : 80) }
-        let sameHost = to?.host()?.lowercased() == from?.host()?.lowercased() && scheme == from?.scheme?.lowercased()
         var next = request
-        if !sameHost { next.setValue(nil, forHTTPHeaderField: "Cookie") }
-        if !sameHost || port(to) != port(from) {
+        let from = response.url ?? task.originalRequest?.url
+        let isSameOrigin = Self.sameOrigin(from, to)
+        if !isSameOrigin {
             next.setValue(nil, forHTTPHeaderField: "Authorization")
             next.setValue(nil, forHTTPHeaderField: "Proxy-Authorization")
         }
-        guard let reaches else { return completionHandler(next) }
+        next.setValue(nil, forHTTPHeaderField: "Cookie")
+        let profile = self.profile
+        let persistCookies = self.persistCookies
+        let reaches = self.reaches
+        let attachCookies = isSameOrigin || (self.crossOriginCookies && reaches != nil)
+        let fields = response.allHeaderFields as? [String: String]
+        let responseURL = response.url
+        if reaches == nil && profile == nil {
+            return completionHandler(next)
+        }
         Task { @MainActor [next] in
-            guard to.map(reaches) == true else {
+            if let reaches, !reaches(to) {
                 task.cancel()
                 return completionHandler(nil)
             }
-            completionHandler(next)
+            var updated = next
+            if let profile {
+                if persistCookies, let fields, let responseURL, reaches?(responseURL) ?? true {
+                    let store = ProfileStore.dataStore(for: profile).httpCookieStore
+                    for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: responseURL) {
+                        await store.setCookie(cookie)
+                    }
+                }
+                if attachCookies, let cookies = await ExtensionProxyBridge.cookieHeader(for: to, in: profile) {
+                    updated.setValue(cookies, forHTTPHeaderField: "Cookie")
+                }
+            }
+            completionHandler(updated)
         }
+    }
+
+    private static func sameOrigin(_ a: URL?, _ b: URL?) -> Bool {
+        guard let a, let b, let sa = a.scheme?.lowercased(), let sb = b.scheme?.lowercased(),
+            sa == sb, let ha = a.host()?.lowercased(), let hb = b.host()?.lowercased(), ha == hb
+        else { return false }
+        let port = { (url: URL, scheme: String) in url.port ?? (scheme == "https" ? 443 : 80) }
+        return port(a, sa) == port(b, sb)
     }
 }

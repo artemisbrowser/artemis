@@ -274,6 +274,8 @@ final class BrowserTab: NSObject, Identifiable {
     /// the cookie jar this tab's web view is bound to. `ProfileStore` caches one
     /// store per profile, so `===` tells a real profile move from a no-op
     @ObservationIgnored private(set) var dataStore: WKWebsiteDataStore
+    /// non-nil when the tab explicitly overrides its space's profile
+    var customProfileID: Profile.ID?
     /// bumps each time `webView` is rebuilt; the SwiftUI host's `.id`, so must stay observed
     private(set) var webViewGeneration = 0 {
         didSet { stillFrame = nil }
@@ -902,8 +904,15 @@ final class BrowserTab: NSObject, Identifiable {
     }
 
     /// the host, less a leading "www.": the title a page stands under until it gives one
-    private static func hostTitle(of url: URL) -> String? {
+    static func hostTitle(of url: URL) -> String? {
         url.host().map { $0.hasPrefix("www.") ? String($0.dropFirst(4)) : $0 }
+    }
+
+    /// stage `url` to load when the tab is first selected (lazy)
+    func deferLoad(_ url: URL) {
+        pendingURL = url
+        addressText = url.absoluteString
+        if let host = Self.hostTitle(of: url) { title = host }
     }
 
     /// restore a tab without loading it yet; the host name stands in as the
@@ -1011,6 +1020,9 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// asleep: the web view and its process are released until next selected
     private(set) var isHibernated = false
+
+    /// not in memory: hibernating, or a restored pin this session has not opened yet
+    var isAsleep: Bool { isHibernated || pendingURL != nil }
 
     /// WebKit's opaque session blob (scroll, forms, back/forward list), kept while asleep
     @ObservationIgnored private var savedInteractionState: Any?
@@ -1226,7 +1238,9 @@ final class BrowserTab: NSObject, Identifiable {
     /// of a restored pin at `pinnedURL`, with its session dropped
     func closeToPinned() {
         guard let anchor = pinnedURL ?? url ?? lastAttemptedURL ?? pendingURL else { return }
-        park(at: anchor)
+        // keep the title only while still on the pinned page; it belongs elsewhere after navigating away
+        let keptTitle = isOffPinnedURL || title.isEmpty || title == "New Tab" ? nil : title
+        park(at: anchor, title: keptTitle)
         url = anchor
     }
 
@@ -1575,6 +1589,7 @@ final class BrowserTab: NSObject, Identifiable {
         let clean = URLInput.withoutTrackingParameters(url).absoluteString
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(asMarkdown ? "[\(displayTitle)](\(clean))" : clean, forType: .string)
+        manager?.showCopyToast(asMarkdown: asMarkdown)
     }
 
     func goBack() { go(to: webView.backForwardList.backItem) }

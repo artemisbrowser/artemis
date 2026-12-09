@@ -112,6 +112,7 @@ struct CommandBar: View {
             ChanceAnswer.forget()
             if address { startOnAddress() }
             syncModifiers()
+            flagsMonitor.map(NSEvent.removeMonitor)
             // a pointer move carries the keys held now, so it unsticks a missed release
             flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .mouseMoved, .keyDown]) { event in
                 guard event.type == .keyDown else {

@@ -46,15 +46,14 @@ final class DownloadItem: NSObject, Identifiable {
         super.init()
         download.delegate = self
         // whole percents only: every view showing progress redraws per update
-        var sent = -1.0
         progressObservation = download.progress.observe(
             \.fractionCompleted, options: [.initial, .new]
         ) { [weak self] progress, _ in
             let fraction = progress.fractionCompleted
-            guard fraction - sent >= 0.01 || fraction >= 1 else { return }
-            sent = fraction
             DispatchQueue.main.async {
-                self?.fractionCompleted = fraction
+                guard let self, self.state == .downloading else { return }
+                guard fraction - self.fractionCompleted >= 0.01 || (fraction >= 1 && self.fractionCompleted < 1) else { return }
+                self.fractionCompleted = fraction
             }
         }
     }
@@ -84,11 +83,18 @@ final class DownloadItem: NSObject, Identifiable {
     }
 
     func cancel() {
+        let active = download
         state = .cancelled
-        download?.cancel()
-        // the path stays known, so a finish WebKit already had in flight is deleted too
-        if let partial { try? FileManager.default.removeItem(at: partial) }
+        finishLifecycle()
+        active?.cancel()
+        discardPartial()
         DownloadManager.shared.changed(self)
+    }
+
+    private func finishLifecycle() {
+        progressObservation?.invalidate()
+        progressObservation = nil
+        download = nil
     }
 
     func open() {
@@ -264,6 +270,7 @@ extension DownloadItem: WKDownloadDelegate {
             self.partial = nil
         }
         state = .finished
+        finishLifecycle()
         DownloadManager.shared.changed(self)
         debugLog("download finished: \(filename)")
     }
@@ -271,7 +278,9 @@ extension DownloadItem: WKDownloadDelegate {
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         debugLog("download FAILED: \(error as NSError) userInfo: \((error as NSError).userInfo)")
         discardPartial()
-        guard state != .cancelled else { return }
+        finishLifecycle()
+
+        if state == .cancelled { return }
 
         // a -999 we didn't ask for is WebKit dropping a duplicate of another download
         if (error as NSError).code == NSURLErrorCancelled {

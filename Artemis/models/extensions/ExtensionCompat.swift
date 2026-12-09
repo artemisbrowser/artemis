@@ -110,8 +110,9 @@ nonisolated enum ExtensionCompat {
     }
 
     /// WebKit serves a package's files through a link in it, and the patch would write through one
-    private static func holdsLink(_ dir: URL) -> Bool {
+    static func holdsLink(_ dir: URL) -> Bool {
         let key = URLResourceKey.isSymbolicLinkKey
+        if (try? dir.resourceValues(forKeys: [key]))?.isSymbolicLink == true { return true }
         let walker = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: [key])
         return walker?.contains { (try? ($0 as? URL)?.resourceValues(forKeys: [key]))?.isSymbolicLink == true }
             ?? true

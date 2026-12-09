@@ -748,6 +748,7 @@ struct MainView: View {
             }
             webCard
                 .overlay { LinkHoverCapsule() }
+                .overlay(alignment: .topTrailing) { BrowserToast().allowsHitTesting(false) }
                 // only the rim animates: the host's own resize, already glided by the shell, lands as is
                 .animation(Motion.sidebar) {
                     $0.padding(.top, showsToolbar ? toolbarGap : rim)

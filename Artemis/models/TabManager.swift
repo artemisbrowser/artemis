@@ -375,6 +375,62 @@ final class TabManager {
     var isFolderPeekOpen = false
     var isCardVaultOpen = false
 
+    struct ToastInfo: Equatable, Identifiable {
+        let id = UUID()
+        let icon: String
+        let message: String
+        var detail: String?
+        /// while `isRunning`: nil is an indeterminate spinner, a value is 0...1 done
+        var progress: Double?
+        var isRunning = false
+    }
+    /// floating toast in the top-right corner of the content
+    var currentToast: ToastInfo?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+
+    func showToast(icon: String, message: String, detail: String? = nil, duration: Double = 1.8) {
+        currentToast = ToastInfo(icon: icon, message: message, detail: detail)
+        toastTask?.cancel()
+        toastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(Int(duration * 1000)))
+            guard let self, !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+                self.currentToast = nil
+            }
+        }
+    }
+
+    /// a toast that stays until `finishToast` replaces it, for work running in the background;
+    /// returns its id, and updates through it stop applying once another toast replaces it
+    func showRunningToast(icon: String, message: String, detail: String? = nil) -> UUID {
+        let toast = ToastInfo(icon: icon, message: message, detail: detail, progress: nil, isRunning: true)
+        currentToast = toast
+        toastTask?.cancel()
+        return toast.id
+    }
+
+    func updateToast(_ id: UUID, progress: Double?, detail: String? = nil) {
+        guard var toast = currentToast, toast.id == id else { return }
+        toast.progress = progress
+        if let detail { toast.detail = detail }
+        currentToast = toast
+    }
+
+    /// replaces a running toast with its outcome; a no-op once another toast has taken its place
+    func finishToast(_ id: UUID, icon: String, message: String, detail: String? = nil) {
+        guard currentToast?.id == id else { return }
+        showToast(icon: icon, message: message, detail: detail)
+    }
+
+    func showBackgroundTabToast(for url: URL) {
+        let host = url.host() ?? LinkHoverCapsule.trimmed(url)
+        showToast(icon: "arrow.up.right.square.fill", message: "Opened in background", detail: host)
+    }
+
+    func showCopyToast(asMarkdown: Bool = false) {
+        showToast(icon: "link", message: asMarkdown ? "Markdown link copied" : "Clean URL copied")
+    }
+
     /// the menu, its key and the command bar open the card popover through this; a locked space shows no cards
     func toggleCardVault() {
         guard !isCardVaultOpen else { return isCardVaultOpen = false }
@@ -441,6 +497,9 @@ final class TabManager {
     static var pinnedLinksPeek: Bool { UserDefaults.standard.object(forKey: pinnedLinksPeekKey) as? Bool ?? true }
     static let newTabOpensPageKey = "newTabOpensPage"
     static var newTabOpensPage: Bool { UserDefaults.standard.bool(forKey: newTabOpensPageKey) }
+    /// background tabs wait for a click before loading, when this is on
+    static let lazyBackgroundTabsKey = "lazyBackgroundTabs"
+    static var lazyBackgroundTabs: Bool { UserDefaults.standard.bool(forKey: lazyBackgroundTabsKey) }
 
     static let defaultIcons = [
         "circle.fill", "star.fill", "bolt.fill", "leaf.fill",
@@ -1105,20 +1164,31 @@ final class TabManager {
         configuration: WKWebViewConfiguration? = nil,
         select: Bool = true,
         in space: Space? = nil,
-        opensBar: Bool = true
+        opensBar: Bool = true,
+        lazy: Bool = false,
+        profileID: Profile.ID? = nil
     ) -> BrowserTab {
         let space = space ?? currentSpace
+        let targetProfile = profileID ?? space.profileID
+        let targetStore = (targetProfile == space.profileID) ? dataStore(for: space) : ProfileStore.dataStore(for: targetProfile)
         // a passed-in configuration comes from window.open / target=_blank and
         // already inherits the opener's jar — keep it. otherwise bind the new tab
-        // to the space's
+        // to the space's (or requested profile's)
         let config = configuration
-            ?? BrowserTab.defaultConfiguration(dataStore: dataStore(for: space))
+            ?? BrowserTab.defaultConfiguration(dataStore: targetStore)
         let tab = BrowserTab(configuration: config)
+        if let profileID, profileID != space.profileID {
+            tab.customProfileID = profileID
+        }
         wire(tab)
         insert(tab, into: space, select: select)
         if let url {
-            // a page shown at once mounts first and loads after; a popup's load is WebKit's own
-            tab.load(url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow)
+            if lazy && !select {
+                tab.deferLoad(url)
+            } else {
+                // a page shown at once mounts first and loads after; a popup's load is WebKit's own
+                tab.load(url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow)
+            }
         } else if select, configuration == nil, opensBar {
             openNewTabBar()
         }
@@ -1906,9 +1976,12 @@ final class TabManager {
         case .split:
             openBeside(newTab(url: url, select: false))
         case .backgroundTab where kind == .scout:
-            BrowserWindows.shared.browserScope?.newTab(url: url, select: false)
+            let browser = BrowserWindows.shared.browserScope
+            browser?.newTab(url: url, select: false, lazy: Self.lazyBackgroundTabs)
+            browser?.showBackgroundTabToast(for: url)
         case .backgroundTab:
-            newTab(url: url, select: false)
+            newTab(url: url, select: false, lazy: Self.lazyBackgroundTabs)
+            showBackgroundTabToast(for: url)
         }
     }
 
@@ -2295,7 +2368,7 @@ final class TabManager {
         let reachable = core.allEssentials.filter { tab in spaces.contains { $0.profileID == tab.profileID } }
         let pool = kind == .main ? reachable + spaces.flatMap(\.tabs) : currentSpace.tabs
         return pool
-            .filter { $0.id != selectedTabID }
+            .filter { $0.id != selectedTabID && !$0.isHibernated }
             .sorted { $0.lastAccessed > $1.lastAccessed }
     }
 
@@ -2377,7 +2450,9 @@ final class TabManager {
             }
             // beside its opener, whose jar it carries; shown only where that space is
             let home = owner.space(of: tab) ?? owner.currentSpace
-            return owner.newTab(configuration: configuration, select: home === owner.currentSpace, in: home).webView
+            let child = owner.newTab(configuration: configuration, select: home === owner.currentSpace, in: home)
+            if let openerProfile = tab.customProfileID { child.customProfileID = openerProfile }
+            return child.webView
         }
         tab.onRequestClose = { [weak tab] in
             guard let tab, let owner = tab.manager else { return }
@@ -3073,6 +3148,16 @@ final class TabManager {
         themeStepStack.removeAllActions()
     }
 
+    /// move a tab to another profile, rebuilding its web view in that profile's jar
+    func setProfile(_ profileID: Profile.ID, for tab: BrowserTab) {
+        guard tab.profileID != profileID else { return }
+        let space = space(of: tab) ?? currentSpace
+        tab.customProfileID = (profileID == space.profileID ? nil : profileID)
+        let store = ProfileStore.dataStore(for: profileID)
+        tab.rebuildWebView(with: store)
+        scheduleSave()
+    }
+
     /// move a space to another profile, rebuilding its tabs' web views in that
     /// profile's jar. the pages reload signed in as the new profile
     func setProfile(_ profileID: Profile.ID, for space: Space) {
@@ -3102,8 +3187,8 @@ final class TabManager {
     // MARK: - Profiles
 
     @discardableResult
-    func createProfile(name: String, icon: String) -> Profile {
-        let profile = Profile(name: name, icon: icon)
+    func createProfile(name: String, icon: String, color: String? = nil) -> Profile {
+        let profile = Profile(name: name, icon: icon, color: color)
         profiles.append(profile)
         scheduleSave()
         return profile
@@ -3119,9 +3204,10 @@ final class TabManager {
         scheduleSave()
     }
 
-    func updateProfile(_ profile: Profile, name: String? = nil, icon: String? = nil) {
+    func updateProfile(_ profile: Profile, name: String? = nil, icon: String? = nil, color: String? = nil) {
         if let name { profile.name = name }
         if let icon { profile.icon = icon }
+        if let color { profile.color = color }
         scheduleSave()
     }
 
@@ -3137,6 +3223,11 @@ final class TabManager {
         }
         for space in spaces where space.profileID == profile.id {
             setProfile(Profile.defaultID, for: space)
+        }
+        for space in spaces {
+            for tab in space.tabs where tab.customProfileID == profile.id {
+                setProfile(space.profileID, for: tab)
+            }
         }
         forgetEssentials(profile.essentials)
         for tab in profile.essentials {
@@ -3360,11 +3451,47 @@ final class TabManager {
 
     /// put the selection to sleep now, sparing whatever is on screen
     func hibernateSelection() {
-        let keep = visibleTabIDs
-        for tab in selectedTabs where !keep.contains(tab.id) && tab.canHibernate {
-            tab.hibernate()
-        }
+        sleepNow(selectedTabs)
         clearSelection()
+    }
+
+    /// manual sleep: unlike the idle sweep, it may take a tab a space only remembers.
+    /// what stays awake is what is truly on screen: another window's page, a shown
+    /// split, Peek, the mini-player. an active tab hands the screen to the newest
+    /// awake tab first, and stays if there is none
+    func sleepNow(_ tabs: [BrowserTab]) {
+        var spared: Set<BrowserTab.ID> = []
+        if let playing = miniPlayer.tab { spared.insert(playing.id) }
+        for manager in BrowserWindows.shared.allManagers where manager !== self {
+            spared.formUnion(manager.onScreenTabIDs)
+        }
+        if let group = displayedSplitGroup { spared.formUnion(group.tabIDs) }
+        if let peekTab { spared.insert(peekTab.id) }
+        var doomed = tabs.filter { $0.canHibernate && !spared.contains($0.id) }
+        guard !doomed.isEmpty else { return }
+
+        if let current = selectedTab, doomed.contains(where: { $0.id == current.id }) {
+            let going = Set(doomed.map(\.id))
+            if let next = awakeFallback(avoiding: going) {
+                focus(next)
+            } else {
+                doomed.removeAll { $0.id == current.id }  // no other awake tab to go to
+            }
+        }
+        // a short delay, so the window has let go of the page before its web view is swapped
+        Task { @MainActor [weak self, doomed] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard let self else { return }
+            for tab in doomed where !self.onScreenTabIDs.contains(tab.id) { tab.hibernate() }
+        }
+    }
+
+    /// the previous tab: the most recently used that is still awake, preferring the
+    /// same space
+    private func awakeFallback(avoiding going: Set<BrowserTab.ID>) -> BrowserTab? {
+        let usable = recentTabs.filter { !going.contains($0.id) && $0.pendingURL == nil }
+        let here = Set(currentSpace.tabs.map(\.id))
+        return usable.first { here.contains($0.id) || $0.isEssential } ?? usable.first
     }
 
     func moveSelection(to space: Space) {
@@ -4294,7 +4421,9 @@ final class TabManager {
                 pinnedURL: tab.isPinned ? (tab.pinnedURL?.absoluteString ?? url) : nil,
                 landing: tab.isPinned ? tab.homeLanding?.absoluteString : nil,
                 isPinned: tab.isPinned, lastAccessed: tab.lastAccessed,
-                keepsLoaded: tab.keepsLoaded, name: tab.customName)
+                keepsLoaded: tab.keepsLoaded, name: tab.customName,
+                profileID: tab.customProfileID,
+                title: tab.isPrivate || tab.title.isEmpty || tab.title == "New Tab" ? nil : tab.title)
         }
         // splits store their tiling tree, with each pane as an index into the
         // same list; the flat fields are kept too for downgrade safety
@@ -4412,6 +4541,7 @@ final class TabManager {
             tab.homeLanding = record.landing.flatMap(URL.init(string:))
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
+            if let saved = record.title { tab.adopt(restoredTitle: saved) }
             return tab
         }
         return profile
@@ -4432,6 +4562,10 @@ final class TabManager {
             if record.isPinned { tab.homeLanding = record.landing.flatMap(URL.init(string:)) }
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
+            if let saved = record.title { tab.adopt(restoredTitle: saved) }
+            if let customID = record.profileID, customID != profileID {
+                tab.customProfileID = customID
+            }
             return tab
         }
         for tab in tabs { tab.adopt(interactionState: TabStateStore.load(tab.id)) }

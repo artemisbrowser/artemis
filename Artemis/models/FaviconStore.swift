@@ -329,16 +329,8 @@ final class FaviconStore {
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
-        defer { bytes.task.cancel() }
-        guard isServed(response), response.expectedContentLength <= maxBytes else { return nil }
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                guard data.count <= maxBytes else { return nil }
-            }
-        } catch { return nil }
+        guard case .data(let data) = await ChunkedDownload.load(request, via: session, cap: maxBytes, accept: { isServed($0) })
+        else { return nil }
         return data
     }
 

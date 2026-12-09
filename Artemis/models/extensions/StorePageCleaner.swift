@@ -13,6 +13,7 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
     private static let handlerName = "artemisStore"
 
     static func install(into controller: WKUserContentController) {
+        UserGesture.watch()
         controller.addUserScript(
             WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
         controller.add(shared, contentWorld: world, name: handlerName)
@@ -38,6 +39,7 @@ final class StorePageCleaner: NSObject, WKScriptMessageHandler {
             let added = !name.isEmpty && manager.installed.contains { $0.name.lowercased() == name }
             reply(added ? "added" : "ready", "")
         case "install":
+            guard UserGesture.recent(in: webView, within: 5) != nil else { return }
             if (webView.navigationDelegate as? BrowserTab)?.nativeInputUntil ?? .distantPast > Date() { return }
             reply("adding", "")
             Task {

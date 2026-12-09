@@ -128,6 +128,15 @@ nonisolated enum CardBrand: String, Codable, CaseIterable {
         }
         return sum % 10 == 0
     }
+
+    /// three or four digits, with optional surrounding whitespace
+    static func isValidSecurityCode(_ code: String) -> Bool {
+        let trimmed = code.trimmingCharacters(in: .whitespaces)
+        return (3...4).contains(trimmed.count) && trimmed.allSatisfy(\.isNumber)
+    }
+
+    /// standard security code digit count printed on this network's cards
+    var securityCodeLength: Int { self == .amex ? 4 : 3 }
 }
 
 /// a payment card's display details; its number, and a security code if one was added, are Keychain items of their own.
@@ -151,6 +160,9 @@ nonisolated struct SavedCard: Codable, Identifiable, Hashable {
 
     var profile: UUID { profileID ?? Profile.defaultID }
     var label: String { "\(nickname.isEmpty ? brand.name : nickname) •••• \(last4)" }
+    var maskedNumber: String {
+        brand == .amex ? "•••• •••••• •\(last4)" : "•••• •••• •••• \(last4)"
+    }
     var expiry: String { String(format: "%02d/%02d", expiryMonth, expiryYear % 100) }
     var isExpired: Bool {
         let now = Calendar.current.dateComponents([.year, .month], from: Date())

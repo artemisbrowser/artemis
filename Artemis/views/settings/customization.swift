@@ -304,6 +304,7 @@ struct TabsSettings: View {
     @AppStorage("showSplitDropGuides") private var showSplitDropGuides = true
     @AppStorage(TabPreviewCard.enabledKey) private var showsPreviews = true
     @AppStorage(TabManager.newTabOpensPageKey) private var newTabOpensPage = false
+    @AppStorage(TabManager.lazyBackgroundTabsKey) private var lazyBackgroundTabs = false
     @AppStorage(TabManager.hibernateAfterMinutesKey) private var hibernateAfterMinutes =
         TabManager.defaultHibernateAfterMinutes
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
@@ -339,6 +340,16 @@ struct TabsSettings: View {
                     info: "⌘T opens a blank page with the address ready to type, instead of the search bar. An extension's new tab page shows there when one is on.",
                     isOn: $newTabOpensPage.undoable("New Tab Page"))
                 .settingsAnchor(.newTabPage)
+
+                Picker(selection: $lazyBackgroundTabs.undoable("Background Tab Loading")) {
+                    Text("Load in background").tag(false)
+                    Text("Load when clicked").tag(true)
+                } label: {
+                    InfoLabel(
+                        "Background tabs",
+                        info: "Links opened in the background with middle-click or ⌘-click can load immediately or wait until clicked.")
+                }
+                .settingsAnchor(.backgroundTabLoading)
             }
 
             SettingsCard(title: "Pinned Tabs", info: "How long unpinned tabs stay before archiving is set per profile.") {

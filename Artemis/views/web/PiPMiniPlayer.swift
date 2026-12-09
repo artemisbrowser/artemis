@@ -665,11 +665,14 @@ final class MiniPlayer {
             [weak self, weak webView] result, _ in
             guard let self, let webView else { return }
             let d = result as? [String: Any] ?? [:]
-            self.micOn = d["mic"] as? Bool ?? (webView.microphoneCaptureState == .none
+            let mic = d["mic"] as? Bool ?? (webView.microphoneCaptureState == .none
                 ? nil : webView.microphoneCaptureState == .active)
-            self.cameraOn = d["cam"] as? Bool ?? (webView.cameraCaptureState == .none
+            let cam = d["cam"] as? Bool ?? (webView.cameraCaptureState == .none
                 ? nil : webView.cameraCaptureState == .active)
-            self.canLeave = d["leave"] as? Bool ?? false
+            let leave = d["leave"] as? Bool ?? false
+            if self.micOn != mic { self.micOn = mic }
+            if self.cameraOn != cam { self.cameraOn = cam }
+            if self.canLeave != leave { self.canLeave = leave }
         }
     }
 
@@ -787,7 +790,7 @@ final class MiniPlayer {
         captionTimer?.invalidate()
         captionTimer = nil
         guard wanted else {
-            captionText = ""
+            if !captionText.isEmpty { captionText = "" }
             return
         }
         let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollCaption() }
@@ -807,7 +810,9 @@ final class MiniPlayer {
     private func pollCaption() {
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.caption()") {
             [weak self] result, _ in
-            self?.captionText = (result as? String) ?? ""
+            guard let self else { return }
+            let text = (result as? String) ?? ""
+            if self.captionText != text { self.captionText = text }
         }
     }
 
@@ -833,19 +838,29 @@ final class MiniPlayer {
         webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
             [weak self] result, _ in
             guard let self, let d = result as? [String: Any] else { return }
-            self.isPlaying = (d["playing"] as? Bool) ?? false
-            self.duration = Self.seconds(d["duration"])
-            self.muted = (d["muted"] as? Bool) ?? false
-            if !self.isAdjustingVolume { self.volume = (d["volume"] as? Double) ?? self.volume }
-            self.activeCaptionID = (d["ccActive"] as? String) ?? ""
+            let playing = (d["playing"] as? Bool) ?? false
+            if self.isPlaying != playing { self.isPlaying = playing }
+            let duration = Self.seconds(d["duration"])
+            if self.duration != duration { self.duration = duration }
+            let muted = (d["muted"] as? Bool) ?? false
+            if self.muted != muted { self.muted = muted }
+            if !self.isAdjustingVolume, let volume = d["volume"] as? Double, self.volume != volume {
+                self.volume = volume
+            }
+            let ccActive = (d["ccActive"] as? String) ?? ""
+            if self.activeCaptionID != ccActive { self.activeCaptionID = ccActive }
             let captionSource = (d["capSource"] as? Bool) ?? false
             if captionSource != self.hasCaptionSource {
                 self.hasCaptionSource = captionSource
                 self.updateCaptionTimer()
             }
-            self.adActive = (d["ad"] as? Bool) ?? false
-            self.isSkippable = (d["skippable"] as? Bool) ?? false
-            if let label = d["skipLabel"] as? String, !label.isEmpty { self.skipLabel = label }
+            let ad = (d["ad"] as? Bool) ?? false
+            if self.adActive != ad { self.adActive = ad }
+            let skippable = (d["skippable"] as? Bool) ?? false
+            if self.isSkippable != skippable { self.isSkippable = skippable }
+            if let label = d["skipLabel"] as? String, !label.isEmpty, self.skipLabel != label {
+                self.skipLabel = label
+            }
             let current = Self.seconds(d["current"])
             // a short loops rather than ending: coming round is the cue to move on
             if self.isShortForm, self.autoScroll, !self.switchingShort, self.duration > 1,
@@ -857,7 +872,7 @@ final class MiniPlayer {
                 // still the pre-seek position
             } else if !self.isScrubbing {
                 self.seekTarget = nil
-                self.currentTime = current
+                if self.currentTime != current { self.currentTime = current }
             }
 
             if !self.aspectApplied, let (w, h) = Self.videoSize(d) {

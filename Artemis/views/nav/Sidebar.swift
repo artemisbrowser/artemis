@@ -370,6 +370,7 @@ struct Sidebar: View, Equatable {
                 scroll?.follow(point) { if let drag { drag.location = drag.location } }
             }
         }
+        .onDisappear { drag.onMove = nil }
         .onChange(of: tabManager.renamingTab) { _, tab in
             if let tab {
                 renameDraft = tab.displayTitle
@@ -2587,6 +2588,15 @@ struct TabRow: View {
         .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected))
         .animation(Motion.hover, value: isSelected)
         .overlay { if tab.isDevPage { HazardEdge() } }
+        .overlay {
+            if !tab.isPrivate, let pid = tab.profileID, pid != tabManager.currentSpace.profileID,
+               let profile = tabManager.core.profile(pid) {
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                    .strokeBorder(profile.displayColor.opacity(0.9), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+                    .help("Profile: \(profile.name)")
+            }
+        }
         // slash centred near the seam (favicon square is rowHeight wide). hovering
         // the favicon always hides it (the hint takes over); a focused tab keeps it
         // even while the text is hovered
@@ -2642,7 +2652,7 @@ struct TabRow: View {
     }
 
     @ViewBuilder
-    private var faviconView: some View {
+    private var faviconImage: some View {
         if let favicon = tab.favicon {
             Image(nsImage: favicon)
                 .resizable()
@@ -2657,6 +2667,24 @@ struct TabRow: View {
         }
     }
 
+    private var faviconView: some View {
+        ZStack(alignment: .bottomTrailing) {
+            faviconImage
+                .saturation(tab.isAsleep ? 0 : 1)
+            if tab.isAsleep {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.system(size: 7, weight: .bold))
+                    .foregroundStyle(ink)
+                    .padding(2)
+                    .background(.ultraThinMaterial, in: Circle())
+                    .offset(x: 4, y: 4)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: 16, height: 16)
+        .animation(Motion.hover, value: tab.isAsleep)
+    }
+
     /// what a sighted user reads off the row's own decoration — pin, sound,
     /// sleep — said out loud instead
     private var accessibilityState: String {
@@ -2667,7 +2695,7 @@ struct TabRow: View {
         if let folder { parts.append("in folder \(folder)") }
         if tab.isMuted { parts.append("muted") }
         else if tab.isPlayingMediaContent { parts.append("playing audio") }
-        if tab.isHibernated { parts.append("asleep") }
+        if tab.isAsleep { parts.append("asleep") }
         if let badge { parts.append(UnreadBadge.spoken(badge)) }
         if let host = (tab.url ?? tab.pendingURL)?.host() { parts.append(host) }
         return parts.joined(separator: ", ")
@@ -2946,6 +2974,18 @@ struct TabMenu {
                 kind: .submenu(
                     otherSpaces { tabManager.moveSelection(to: $0) }, spokenPrefix: "Move \(count) Tabs to")))
         }
+        if tabManager.kind != .incognito, tabManager.profiles.count > 1 {
+            entries.append(MenuEntry(
+                title: "Change Profile for \(count) Tabs", systemImage: "person.crop.circle",
+                kind: .submenu(
+                    tabManager.profiles.map { profile in
+                        MenuEntry.button(profile.name, profile.icon) {
+                            for tab in chosen {
+                                tabManager.setProfile(profile.id, for: tab)
+                            }
+                        }
+                    }, spokenPrefix: "Change Profile to")))
+        }
         entries += [.divider] + splitMenuEntries + [.divider]
         entries.append(.button("Close \(count) Tabs", "xmark") { tabManager.closeSelection() })
         return entries
@@ -2971,6 +3011,9 @@ struct TabMenu {
         if tab.isCapturing {
             entries.append(.button("Stop Camera and Microphone", "video.slash") { tab.stopCapture() })
         }
+        if tab.canHibernate {
+            entries.append(.button("Put Tab to Sleep", "moon.zzz") { tabManager.sleepNow([tab]) })
+        }
         entries += [
             .divider,
             .button("Copy Link", "link") { tab.copyLink() },
@@ -2980,6 +3023,20 @@ struct TabMenu {
             entries.append(MenuEntry(
                 title: "Move to Space", systemImage: "arrow.right.square",
                 kind: .submenu(otherSpaces { tabManager.moveTab(tab, toSpace: $0) }, spokenPrefix: "Move to")))
+        }
+        if !isIncognito, tabManager.profiles.count > 1 {
+            let currentTabProfile = tab.profileID ?? tabManager.currentSpace.profileID
+            entries.append(MenuEntry(
+                title: "Change Profile", systemImage: "person.crop.circle",
+                kind: .submenu(
+                    tabManager.profiles.map { profile in
+                        let isCurrent = (currentTabProfile == profile.id)
+                        let isSpaceDefault = (profile.id == tabManager.currentSpace.profileID)
+                        let suffix = isCurrent ? " (Current)" : (isSpaceDefault ? " (Space Default)" : "")
+                        return MenuEntry.button(profile.name + suffix, profile.icon) {
+                            tabManager.setProfile(profile.id, for: tab)
+                        }
+                    }, spokenPrefix: "Change Profile to")))
         }
         entries.append(.divider)
         // a name is remembered on disk, so incognito tabs keep the page's own

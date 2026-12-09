@@ -347,6 +347,7 @@ enum AutofillPage {
           case "cc-exp-month": return String(v.month).padStart(2, "0");
           case "cc-exp-year": return el.maxLength === 2 ? String(v.year % 100).padStart(2, "0") : String(v.year);
           case "cc-exp": return expiryText(el, v);
+          case "cc-csc": return v.csc || "";
           case "cc-type": return v.brand;
           // a code only beside a number box or where the page tags it, never into a field longer than a code
           case "cc-csc": return v.csc && (s?.types.has("cc-number") || s?.tagged) && !(el.maxLength > 4) ? v.csc : "";

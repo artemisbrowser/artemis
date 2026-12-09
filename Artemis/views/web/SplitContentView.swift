@@ -238,6 +238,13 @@ private struct SplitPane: View {
     /// the toolbar row's developer items act on the focused pane, so its ring stays
     private var ringed: Bool { flashing || isFocused && tab.isDevPage }
     private var ringWidth: CGFloat { ringed ? 2 : 1 }
+    /// the profile colour when this pane's tab overrides its space's profile
+    private var overrideColor: Color? {
+        guard !tab.isPrivate, let pid = tab.profileID,
+            pid != tabManager.currentSpace.profileID
+        else { return nil }
+        return tabManager.core.profile(pid)?.displayColor
+    }
     private var shape: UnevenRoundedRectangle { UnevenRoundedRectangle(cornerRadii: corners, style: .continuous) }
     private var isLinkSource: Bool { group.isLinked && group.linkSourceID == tab.id }
     private var isLinkTarget: Bool { group.isLinked && group.linkTargetID == tab.id }
@@ -265,7 +272,9 @@ private struct SplitPane: View {
         .clipShape(shape)
         .overlay {
             shape
-                .strokeBorder(ringed ? accent.opacity(0.9) : tabManager.currentSpace.appearance.chromeInk.opacity(0.08), lineWidth: ringWidth)
+                .strokeBorder(
+                    overrideColor ?? (ringed ? accent.opacity(0.9) : tabManager.currentSpace.appearance.chromeInk.opacity(0.08)),
+                    lineWidth: overrideColor != nil ? 2 : ringWidth)
                 .allowsHitTesting(false)
         }
         .overlay(alignment: .top) {

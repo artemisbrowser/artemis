@@ -113,6 +113,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case spaceSwitchSpeed
     case spaceHeader
     case newTabPage
+    case backgroundTabLoading
     case pinnedLinksPeek
     case pinnedSeparation
     case splitOffDestination
@@ -621,6 +622,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .tabs, title: "New tabs open a page", section: "New Tabs",
                 keywords: ["blank tab", "new tab page", "search bar", "command bar", "new tab extension", "homepage"])
+        case .backgroundTabLoading:
+            SettingsEntry(
+                pane: .tabs, title: "Background tab loading", section: "New Tabs",
+                keywords: ["background tab", "load in background", "lazy load", "cmd click", "middle click"])
         case .pinnedLinksPeek:
             SettingsEntry(
                 pane: .tabs, title: "Open other sites in Peek", section: "Pinned Tabs",

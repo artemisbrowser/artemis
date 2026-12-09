@@ -595,6 +595,9 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
             if navigationAction.targetFrame?.isMainFrame == true { finish(target.scheme?.lowercased() == "https" ? target : nil) }
             return (.cancel, preferences)
         }
+        let scheme = target?.scheme?.lowercased()
+        let isBlank = scheme == "about" && ["about:blank", "about:srcdoc"].contains(target?.absoluteString.lowercased() ?? "")
+        guard scheme == "https" || scheme == "http" || isBlank else { return (.cancel, preferences) }
         if navigationAction.targetFrame?.isMainFrame == true {
             ContentBlocker.shared.gate(preferences, for: target, ephemeral: !webView.configuration.websiteDataStore.isPersistent)
         }
