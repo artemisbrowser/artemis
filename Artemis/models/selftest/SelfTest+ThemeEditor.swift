@@ -106,6 +106,15 @@ extension SelfTest {
             "profiles: a new profile gets a persistent jar named by its id",
             work.dataStore.isPersistent && work.dataStore.identifier == work.id
                 && work.dataStore === ProfileStore.dataStore(for: work.id))
+        record(
+            "profiles: a colourless profile's default colour is stable across launches, not hash-seeded",
+            ProfileColor.stable(for: Profile.defaultID) == .teal
+                && ProfileColor.stable(for: UUID(uuidString: "A27E0000-0000-4000-8000-000000000002")!) == .green
+                && work.color == nil && work.preset == .stable(for: work.id),
+            "\(ProfileColor.stable(for: Profile.defaultID))")
+        work.color = "pink"
+        record("profiles: a chosen colour overrides the stable default", work.preset == .pink)
+        work.color = nil
 
         // moving a space rebuilds its pages in the new jar
         let tab = space.tabs[0]

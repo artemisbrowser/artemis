@@ -30,9 +30,11 @@ struct MainView: View {
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
-    /// a developer page brings the row with it
+    /// a developer page floats its bar over the card; a split keeps the row,
+    /// where the card-wide overlay would sit over the wrong pane
     private var showsToolbar: Bool {
-        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
+        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting)
+            || (tabManager.displayedSplitGroup != nil && tabManager.unlockedContentTab?.isDevPage == true)
     }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     /// ms the cursor dwells on the edge before the sidebar peeks
@@ -813,6 +815,18 @@ struct MainView: View {
         }
         .overlay { CommandBarPageShield() }
         .overlay(alignment: .topTrailing) { CardCornerControls() }
+        // a developer page with no toolbar row floats its bar over the card's
+        // corner, shown by the pointer there (see WebHostView's tracking)
+        .overlay(alignment: .topTrailing) {
+            if let tab = tabManager.unlockedContentTab, tab.isDevPage, !showsToolbar, tab.devBarShown {
+                DevBar(tab: tab)
+                    .id(tab.id)
+                    .padding(.top, 12)
+                    .padding(.trailing, 12)
+                    .transition(Motion.slide(.top))
+            }
+        }
+        .animation(Motion.pop, value: tabManager.unlockedContentTab?.devBarShown)
         // a site's camera, microphone or location request sits over its page
         .overlay(alignment: .topLeading) {
             if let request = tabManager.currentPermissionRequest {

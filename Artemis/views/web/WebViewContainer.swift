@@ -17,7 +17,20 @@ private final class DockSlot: NSView {
 /// a stable slot for a tab's `WKWebView` in a browser window; it sits empty while
 /// the mini-player borrows the view, so SwiftUI never tears the view down
 final class WebHostView: NSView {
-    weak var tab: BrowserTab?
+    weak var tab: BrowserTab? {
+        didSet {
+            devHoverWork?.cancel()
+            devInside = false
+            oldValue?.devBarHover = false
+        }
+    }
+
+    /// the floating developer bar's trailing edge is the card's leading one (sidebar on the right)
+    var devMirrored = false
+    /// the corner that floats the developer bar, and the pending show/hide after it
+    private var devTrackingArea: NSTrackingArea?
+    private var devHoverWork: DispatchWorkItem?
+    private var devInside = false
     /// the last frame of the page, shown while another window has the real thing or over it as it wakes
     private let still = Still()
     /// what WebKit resizes in the page's stead to make room for a docked Web Inspector, so the page's frame stays ours
@@ -37,6 +50,48 @@ final class WebHostView: NSView {
             self, selector: #selector(reclaim), name: BrowserWindows.didRegisterNotification, object: nil)
         center.addObserver(
             self, selector: #selector(windowDidResignKey), name: NSWindow.didResignKeyNotification, object: nil)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let devTrackingArea { removeTrackingArea(devTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds, options: [.mouseMoved, .inVisibleRect, .activeInKeyWindow], owner: self, userInfo: nil)
+        devTrackingArea = area
+        addTrackingArea(area)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard let tab, tab.isDevPage else { return super.mouseMoved(with: event) }
+        let point = convert(event.locationInWindow, from: nil)
+        // hysteresis: once shown, the whole top strip keeps it up, so reaching
+        // the bar's leftmost capsule never drops it mid-gesture
+        let wide = tab.devBarHover ? bounds.width : 560
+        let x = devMirrored ? bounds.minX : bounds.maxX - wide
+        let zone = CGRect(x: x, y: bounds.maxY - 56, width: wide, height: 56)
+        let inside = zone.contains(point)
+        guard inside != devInside else { return }
+        devInside = inside
+        devHover(inside)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard devInside else { return }
+        devInside = false
+        devHover(false)
+    }
+
+    /// dwell to show, a short grace to hide: a fast click on the page's own
+    /// corner button lands before the bar ever takes the hit
+    private func devHover(_ inside: Bool) {
+        devHoverWork?.cancel()
+        guard let tab else { return }
+        let work = DispatchWorkItem { [weak self, weak tab] in
+            guard let self, self.tab === tab else { return }
+            tab?.devBarHover = inside
+        }
+        devHoverWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + (inside ? 0.25 : 0.5), execute: work)
     }
 
     @available(*, unavailable)
@@ -301,6 +356,7 @@ struct WebViewContainer: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WebHostView {
         let container = WebHostView()
+        container.devMirrored = context.environment.layoutDirection == .rightToLeft
         container.tab = tab
         container.host(tab.webView, borrowed: tab.isMiniPlayerActive)
         container.isHidden = !isVisible && PerfFlags.hidesOffscreenPages
@@ -308,6 +364,7 @@ struct WebViewContainer: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: WebHostView, context: Context) {
+        nsView.devMirrored = context.environment.layoutDirection == .rightToLeft
         nsView.tab = tab
         if nsView.hostsLiveView { nsView.coverWake() } else { nsView.showStill() }
         // reading `isMiniPlayerActive` re-runs this when the mini-player hands the view back
@@ -334,12 +391,12 @@ struct PageStack: NSViewRepresentable {
 
     func makeNSView(context: Context) -> PageStackView {
         let view = PageStackView()
-        view.update(tabs: tabs, shownID: shownID)
+        view.update(tabs: tabs, shownID: shownID, mirrored: context.environment.layoutDirection == .rightToLeft)
         return view
     }
 
     func updateNSView(_ view: PageStackView, context: Context) {
-        view.update(tabs: tabs, shownID: shownID)
+        view.update(tabs: tabs, shownID: shownID, mirrored: context.environment.layoutDirection == .rightToLeft)
     }
 }
 
@@ -367,7 +424,7 @@ final class PageStackView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(tabs: [BrowserTab], shownID new: BrowserTab.ID?) {
+    func update(tabs: [BrowserTab], shownID new: BrowserTab.ID?, mirrored: Bool) {
         mounted = Set(tabs.map(\.id))
         let switched = new != shownID
         if switched {
@@ -382,6 +439,7 @@ final class PageStackView: NSView {
         }
         for tab in tabs {
             if let entry = hosts[tab.id], entry.generation == tab.webViewGeneration {
+                entry.host.devMirrored = mirrored
                 if entry.host.hostsLiveView { entry.host.coverWake() } else { entry.host.showStill() }
                 entry.host.host(tab.webView, borrowed: tab.isMiniPlayerActive)
                 continue
@@ -389,6 +447,7 @@ final class PageStackView: NSView {
             hosts[tab.id]?.host.removeFromSuperview()
             let host = WebHostView(frame: bounds)
             host.wantsLayer = true
+            host.devMirrored = mirrored
             host.tab = tab
             // hidden before it joins the window, so a warm page never starts out visible
             host.isHidden = isHidden(tab.id)

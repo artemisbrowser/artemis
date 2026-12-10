@@ -241,11 +241,7 @@ private struct ProfileDetail: View {
     private var spaces: [Space] { tabManager.spaces.filter { $0.profileID == profile.id } }
 
     /// the ring-selected swatch: the stored colour, or the deterministic default for this profile
-    private var selectedColorRaw: String {
-        if let color = profile.color { return color }
-        let all = ProfileColor.allCases
-        return all[abs(profile.id.hashValue) % all.count].rawValue
-    }
+    private var selectedColorRaw: String { profile.preset.rawValue }
 
     private var extensionSummary: String {
         let count = extensions.installed.filter { $0.profiles.contains(profile.id) }.count

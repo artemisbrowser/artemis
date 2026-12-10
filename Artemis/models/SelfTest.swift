@@ -1332,6 +1332,7 @@ enum SelfTest {
             ("shortcuts", { await testShortcuts(manager: manager) }),
             ("hibernation", { await testHibernation(manager: manager) }),
             ("tabsleep", { await testTabSleep(manager: manager) }),
+            ("lazybackground", { await testLazyBackground(manager: manager) }),
             ("tablifecycleguards", { await testTabLifecycleGuards() }),
             ("crashloop", { await testCrashLoop(manager: manager) }),
             ("storebutton", { await testStoreButton() }),

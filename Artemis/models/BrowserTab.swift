@@ -302,6 +302,10 @@ final class BrowserTab: NSObject, Identifiable {
     var devToast: DevMode.Entry?
     /// developer mode's open popover
     var devOpen: DevMode.Panel?
+    /// cursor in the card's top-trailing corner: the developer bar floats there
+    var devBarHover = false
+    /// the floating bar shows for the pointer, an open panel, or a fresh error
+    var devBarShown: Bool { devBarHover || devOpen != nil || devToast != nil }
     /// the scale the host drew `devViewport` at
     var devScale: CGFloat = 1
     /// the colour scheme the page is told, over the system's
@@ -323,6 +327,7 @@ final class BrowserTab: NSObject, Identifiable {
         if devViewport != nil { devViewport = nil }
         if devDark != nil { devDark = nil }
         if devPrint { devPrint = false }
+        devBarHover = false
         if !devLog.isEmpty { devLog = [] }
         if devKeepsLog { devKeepsLog = false }
     }

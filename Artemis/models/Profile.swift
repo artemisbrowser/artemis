@@ -23,6 +23,13 @@ enum ProfileColor: String, CaseIterable, Identifiable, Codable {
         case .purple: Color(red: 0.56, green: 0.35, blue: 1.0)
         }
     }
+
+    /// the colour for a profile that never picked one, derived from the id's bytes:
+    /// `hashValue` is seeded per process, so it changed colour on every relaunch
+    static func stable(for id: UUID) -> ProfileColor {
+        let sum = withUnsafeBytes(of: id.uuid) { Array($0) }.reduce(0) { $0 &+ Int($1) }
+        return allCases[sum % allCases.count]
+    }
 }
 
 /// a browsing identity: its own cookies and site data, favourites, history,
@@ -42,14 +49,15 @@ final class Profile: Identifiable {
     /// the favourites grid shown above every space in this profile
     var essentials: [BrowserTab] = []
 
-    var displayColor: Color {
-        if let color, let preset = ProfileColor(rawValue: color) {
-            return preset.color
+    /// the chosen colour, or the stable default when none is chosen (or it no longer parses)
+    var preset: ProfileColor {
+        if let color, let chosen = ProfileColor(rawValue: color) {
+            return chosen
         }
-        let colors = ProfileColor.allCases
-        let index = abs(id.hashValue) % colors.count
-        return colors[index].color
+        return .stable(for: id)
     }
+
+    var displayColor: Color { preset.color }
 
     // the default profile also writes its choices to the app-wide keys, which
     // backups and older builds read

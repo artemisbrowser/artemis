@@ -195,10 +195,27 @@ extension SelfTest {
         func headroom() -> CGFloat {
             tab.webHost.flatMap { host in host.window?.contentView.map { $0.bounds.height - host.convert(host.bounds, to: nil).maxY } } ?? 0
         }
-        await settle(.seconds(4)) { headroom() >= BrowserToolbar.height }
+        await settle(.seconds(4)) { tab.isDevPage && headroom() < BrowserToolbar.height }
         record(
-            "devmode: with Show Toolbar off, a developer page's card starts below the toolbar row",
-            tab.isDevPage && !BrowserToolbar.isShown && headroom() >= BrowserToolbar.height, "\(headroom()) pt above the card")
+            "devmode: with Show Toolbar off, a developer page's card keeps its rim and no toolbar row is inserted",
+            tab.isDevPage && !BrowserToolbar.isShown && headroom() < BrowserToolbar.height, "\(headroom()) pt above the card")
+        tab.devBarHover = false
+        tab.devOpen = nil
+        tab.devToast = nil
+        let floating = tab.devBarShown
+        tab.devBarHover = true
+        let hovered = tab.devBarShown
+        tab.devBarHover = false
+        tab.devOpen = .console
+        let panelled = tab.devBarShown
+        tab.devOpen = nil
+        tab.devToast = DevMode.Entry(id: 99, isError: true, isRequest: false, text: "x", source: "")
+        let toastedShown = tab.devBarShown
+        tab.devToast = nil
+        record(
+            "devmode: the floating bar shows for the pointer, an open panel, or a toast, and otherwise not",
+            !floating && hovered && panelled && toastedShown && !tab.devBarShown,
+            "idle \(floating), hover \(hovered), panel \(panelled), toast \(toastedShown)")
         manager.selectedTabID = before
 
         let host = WebHostView(frame: NSRect(x: 0, y: 0, width: 1000, height: 600))

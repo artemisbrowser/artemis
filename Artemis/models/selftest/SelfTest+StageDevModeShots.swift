@@ -62,11 +62,13 @@ extension SelfTest {
         let area = (window.screen ?? NSScreen.screens[0]).visibleFrame
         window.setFrame(NSRect(x: (area.midX - 600).rounded(), y: (area.midY - 380).rounded(), width: 1200, height: 760), display: true)
         manager.isCommandBarVisible = false
-        func shot(_ name: String, _ tab: BrowserTab, viewport: CGSize? = nil, dark: Bool? = nil, toast: Bool = false) async {
+        func shot(_ name: String, _ tab: BrowserTab, viewport: CGSize? = nil, dark: Bool? = nil, toast: Bool = false, hover: Bool? = nil) async {
             await yieldScreen(emit)
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             manager.selectedTabID = tab.id
+            // with no toolbar row the bar floats over the card, and only the pointer brings it
+            tab.devBarHover = hover ?? !BrowserToolbar.isShown
             (tab.devViewport, tab.devDark) = (viewport, dark)
             await settle(.seconds(8)) { !tab.isLoading && tab.isDevPage }
             if toast { tab.devToast = tab.devLog.last(where: \.isError) }
@@ -79,6 +81,7 @@ extension SelfTest {
         await shot("bar-error-toast", tabs[0], toast: true)
         tabs[0].devToast = nil
         await shot("bar-clean", tabs[1])
+        await shot("bar-hidden", tabs[1], hover: false)
         await shot("marker-dark", tabs[1])
         await shot("viewport-phone", tabs[0], viewport: CGSize(width: 390, height: 844))
         await shot("viewport-tablet-landscape", tabs[1], viewport: CGSize(width: 1180, height: 820))
@@ -147,6 +150,18 @@ extension SelfTest {
             await settle(.seconds(5)) { NSApp.windows.contains { !before.contains($0.windowNumber) && $0.isVisible } }
             try? await Task.sleep(for: .seconds(1))
             let popover = NSApp.windows.first { !before.contains($0.windowNumber) && $0.isVisible }
+            if name == "site-settings", let popover {
+                // the Developer Mode row sits in the Site Settings subpage
+                let link = popover.contentView.map { elements($0) }?.first {
+                    (ax($0, "accessibilityLabel") as? String)?.contains("Site Settings") == true
+                }
+                link?.perform(#selector(NSAccessibilityProtocol.accessibilityPerformPress))
+                await settle(.seconds(5)) {
+                    (popover.contentView.map { elements($0) }?.compactMap { ax($0, "accessibilityLabel") as? String } ?? [])
+                        .contains("Developer Mode")
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
             // a popover imaged alone has nothing behind its glass: the window server composites it over its own window
             typealias CreateFromArray = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
             let image = popover.flatMap { popover -> CGImage? in

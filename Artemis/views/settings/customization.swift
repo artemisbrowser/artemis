@@ -341,14 +341,11 @@ struct TabsSettings: View {
                     isOn: $newTabOpensPage.undoable("New Tab Page"))
                 .settingsAnchor(.newTabPage)
 
-                Picker(selection: $lazyBackgroundTabs.undoable("Background Tab Loading")) {
-                    Text("Load in background").tag(false)
-                    Text("Load when clicked").tag(true)
-                } label: {
-                    InfoLabel(
-                        "Background tabs",
-                        info: "Links opened in the background with middle-click or ⌘-click can load immediately or wait until clicked.")
-                }
+                SettingsPopUp(
+                    title: "Background tabs",
+                    info: "Links opened in the background with middle-click or ⌘-click can load immediately or wait until clicked.",
+                    selection: $lazyBackgroundTabs.undoable("Background Tab Loading"),
+                    options: [(false, "Load in background"), (true, "Load when clicked")])
                 .settingsAnchor(.backgroundTabLoading)
             }
 
