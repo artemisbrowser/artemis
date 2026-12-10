@@ -563,12 +563,10 @@ struct Sidebar: View, Equatable {
         let selectedID = live ? tabManager.selectedTabID : tabManager.shownPage(in: space)?.id
         return ScrollView {
             VStack(spacing: metrics.tabSpacing) {
-                if !space.pinnedCollapsed {
-                    ForEach(space.rows(in: .pinned)) { row in
-                        liveRow(row, in: space, selectedID: selectedID)
-                            .zIndex(-Double(row.depth))
-                            .transition(row.depth > 0 ? .folderUnfurl : .identity)
-                    }
+                ForEach(space.shownPinnedRows) { row in
+                    liveRow(row, in: space, selectedID: selectedID)
+                        .zIndex(-Double(row.depth))
+                        .transition(row.depth > 0 ? .folderUnfurl : .identity)
                 }
 
                 if !space.pinnedTabs.isEmpty {
@@ -2099,7 +2097,7 @@ private struct SpaceHeader: View {
         // its buttons only appear on hover, so they're offered as actions instead
         .accessibilityElement(children: isRenaming ? .contain : .ignore)
         .accessibilityLabel(space.name)
-        .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
+        .accessibilityValue(space.pinnedCollapsed ? "asleep pinned tabs hidden" : "")
         .accessibilityAddTraits(.isHeader)
         .accessibilityActions {
             if tabManager.kind == .main {
@@ -2152,7 +2150,7 @@ private struct SpaceHeader: View {
             .onHover { isHovering = $0 }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(space.name)
-            .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
+            .accessibilityValue(space.pinnedCollapsed ? "asleep pinned tabs hidden" : "")
             .accessibilityAddTraits(.isHeader)
     }
 

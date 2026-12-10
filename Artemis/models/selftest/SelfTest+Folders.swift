@@ -89,6 +89,31 @@ extension SelfTest {
             !space.visibleRows.flatMap(\.tabs).contains { $0.id == a.id })
         manager.setExpanded(folder, true)
 
+        // a folded pinned section keeps the awake pins and hides the asleep ones
+        let wasPinnedCollapsed = space.pinnedCollapsed
+        let awakePin = BrowserTab()
+        awakePin.isPinned = true
+        awakePin.pinnedURL = URL(string: "https://selftest.example.com/folder/awake")!
+        awakePin.load(awakePin.pinnedURL!)
+        let dormantPin = BrowserTab(
+            restoring: URL(string: "https://selftest.example.com/folder/dormant")!, pinned: true)
+        space.tabs.append(awakePin)
+        space.tabs.append(dormantPin)
+        space.normalizeTree()
+        manager.setPinnedCollapsed(space, true)
+        let foldedPins = space.visibleRows.flatMap { $0.tabs.map(\.id) }
+        record(
+            "folders: a folded pinned section keeps awake pins and hides asleep ones",
+            !awakePin.isAsleep && dormantPin.isAsleep
+                && foldedPins.contains(awakePin.id) && !foldedPins.contains(dormantPin.id),
+            "awake asleep=\(awakePin.isAsleep), dormant asleep=\(dormantPin.isAsleep)")
+        manager.setPinnedCollapsed(space, false)
+        let unfoldedPins = space.visibleRows.flatMap { $0.tabs.map(\.id) }
+        record(
+            "folders: unfolding the pinned section brings the asleep pins back",
+            unfoldedPins.contains(awakePin.id) && unfoldedPins.contains(dormantPin.id))
+        manager.setPinnedCollapsed(space, wasPinnedCollapsed)
+
         // nesting, and the one move that would make a cycle
         guard let inner = manager.newFolder(named: "Deep", in: .folder(folder.id), at: 0) else {
             record("folders: a folder nests in a folder", false)

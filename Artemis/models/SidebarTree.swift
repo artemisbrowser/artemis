@@ -392,9 +392,17 @@ extension Space {
         return out
     }
 
+    /// the pinned rows as drawn: every pinned row, or while the section is folded
+    /// under the header only the awake ones — asleep pins are the clutter folding
+    /// clears, and a split shows whole while any pane is awake
+    var shownPinnedRows: [SidebarRow] {
+        guard pinnedCollapsed else { return rows(in: .pinned) }
+        return rows(in: .pinned).filter { $0.tabs.contains { !$0.isAsleep } }
+    }
+
     /// every visible row, pinned above today — the order ⌘1–⌘8 and ⇧-click
     /// ranges count in, which is the order on screen and not the order in `tabs`
     var visibleRows: [SidebarRow] {
-        (pinnedCollapsed ? [] : rows(in: .pinned)) + rows(in: .today)
+        shownPinnedRows + rows(in: .today)
     }
 }
