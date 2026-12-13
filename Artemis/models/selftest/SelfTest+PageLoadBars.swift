@@ -32,6 +32,38 @@ extension SelfTest {
                 && PageLoadBar.target(isLoading: false, progress: 0.4, isFinishing: true) == 1
                 && PageLoadBar.target(isLoading: true, progress: 0, isFinishing: false) ?? 0 > 0)
 
+        record(
+            "tab border: an unseen finish wears the full border, a shown tab wears nothing",
+            TabLoadBorder.state(isLoading: false, finishing: false, unseen: true, isSelected: false, hasError: false) == .finished
+                && TabLoadBorder.state(isLoading: false, finishing: false, unseen: true, isSelected: true, hasError: false) == .hidden
+                && TabLoadBorder.state(isLoading: true, finishing: false, unseen: false, isSelected: false, hasError: false) == .loading
+                && TabLoadBorder.state(isLoading: false, finishing: false, unseen: true, isSelected: false, hasError: true) == .hidden)
+
+        let wrapped = TabLoadBorder.segments(phase: 0.8, length: 0.5)
+        record(
+            "tab border: the snake wraps past the start",
+            wrapped.count == 2 && abs(wrapped[0].from - 0.8) < 0.001 && abs(wrapped[1].to - 0.3) < 0.001,
+            "\(wrapped)")
+
+        // a tab that loads behind the shown one settles into the full border;
+        // showing it clears the border
+        let borderPrevious = manager.selectedTabID
+        let borderSource = manager.newTab(select: true)
+        let borderTab = manager.newTab(select: false)
+        defer {
+            manager.close(borderTab)
+            manager.close(borderSource)
+        }
+        await load(borderTab, html: "<html><body>behind</body></html>")
+        await settle(.seconds(8)) { !borderTab.isLoading && borderTab.loadFinishedUnseen }
+        record(
+            "tab border: finishing unseen sets the flag",
+            borderTab.loadFinishedUnseen && !borderTab.isLoading,
+            "loading=\(borderTab.isLoading) unseen=\(borderTab.loadFinishedUnseen)")
+        manager.selectedTabID = borderTab.id
+        record("tab border: showing the tab clears it", !borderTab.loadFinishedUnseen)
+        if let borderPrevious { manager.selectedTabID = borderPrevious }
+
         // an image whose request never answers holds the page in its load
         let configuration = WKWebViewConfiguration()
         configuration.setURLSchemeHandler(StallScheme(), forURLScheme: "artemis-stall")

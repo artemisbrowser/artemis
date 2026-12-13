@@ -22,6 +22,8 @@ final class Space: Identifiable {
             shown.removeAll { $0 == selectedTabID }
             shown.append(selectedTabID)
             if shown.count > 64 { shown.removeFirst() }
+            // the tab is on screen now: a finish nobody saw has been seen
+            tabs.first { $0.id == selectedTabID }?.clearLoadFinishedUnseen()
         }
     }
     /// tabs this space has selected, most recent last

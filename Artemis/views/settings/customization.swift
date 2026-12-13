@@ -305,6 +305,7 @@ struct TabsSettings: View {
     @AppStorage(TabPreviewCard.enabledKey) private var showsPreviews = true
     @AppStorage(TabManager.newTabOpensPageKey) private var newTabOpensPage = false
     @AppStorage(TabManager.lazyBackgroundTabsKey) private var lazyBackgroundTabs = false
+    @AppStorage(TabManager.tabLoadingBorderKey) private var tabLoadingBorder = false
     @AppStorage(TabManager.hibernateAfterMinutesKey) private var hibernateAfterMinutes =
         TabManager.defaultHibernateAfterMinutes
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
@@ -347,6 +348,12 @@ struct TabsSettings: View {
                     selection: $lazyBackgroundTabs.undoable("Background Tab Loading"),
                     options: [(false, "Load in background"), (true, "Load when clicked")])
                 .settingsAnchor(.backgroundTabLoading)
+
+                SettingsToggle(
+                    title: "Tab loading border",
+                    info: "A tab loading behind the current one wears a border that travels around it and fills as the page loads. When the load finishes unseen, the full border stays until you open the tab.",
+                    isOn: $tabLoadingBorder.undoable("Tab Loading Border"))
+                .settingsAnchor(.tabLoadingBorder)
             }
 
             SettingsCard(title: "Pinned Tabs", info: "How long unpinned tabs stay before archiving is set per profile.") {

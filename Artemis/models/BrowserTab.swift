@@ -80,6 +80,10 @@ final class BrowserTab: NSObject, Identifiable {
     private(set) var progress: Double = 0
     /// true briefly after a load completes so the progress bar can run to 100%
     private(set) var isFinishingLoad = false
+    /// finished loading while nobody was looking; the row wears a full border until it is shown
+    private(set) var loadFinishedUnseen = false
+
+    func clearLoadFinishedUnseen() { loadFinishedUnseen = false }
     /// a stopped load ends without the run to 100%
     @ObservationIgnored private var stopRequested = false
     /// Fin's build only
@@ -1461,6 +1465,7 @@ final class BrowserTab: NSObject, Identifiable {
         requestedURL = url
         requestReopens = reopening
         loadError = nil
+        loadFinishedUnseen = false
         lastAccessed = Date()
         addressText = url.absoluteString
         if url.isFileURL, url.pathExtension.lowercased() == "webarchive" { return openArchive(url) }
@@ -1662,6 +1667,11 @@ final class BrowserTab: NSObject, Identifiable {
         if isLoading && !loading && !stopRequested && !heldForDownload {
             // finished: let the bar animate to the end before hiding
             isFinishingLoad = true
+            if loadError == nil, manager?.selectedTab?.id != id,
+               manager?.space(of: self)?.splitGroup(containing: id) == nil
+            {
+                loadFinishedUnseen = true
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
                 guard let self else { return }
                 traceLoad(isLoading ? "tail kept" : "tail ends")

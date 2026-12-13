@@ -500,6 +500,8 @@ final class TabManager {
     /// background tabs wait for a click before loading, when this is on
     static let lazyBackgroundTabsKey = "lazyBackgroundTabs"
     static var lazyBackgroundTabs: Bool { UserDefaults.standard.bool(forKey: lazyBackgroundTabsKey) }
+    /// a travelling border on tab rows loading unseen, off unless turned on
+    static let tabLoadingBorderKey = "tabLoadingBorder"
 
     static let defaultIcons = [
         "circle.fill", "star.fill", "bolt.fill", "leaf.fill",

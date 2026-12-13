@@ -2335,6 +2335,7 @@ struct TabRow: View {
     var folder: String?
     /// the live folder holding the row's tab, which marks it while it's new
     var liveFolder: LiveFolder?
+    @AppStorage(TabManager.tabLoadingBorderKey) private var showsLoadingBorder = false
     @State private var isHovering = false
     @State private var iconHovering = false
     @State private var textHovering = false
@@ -2413,6 +2414,12 @@ struct TabRow: View {
             if squareFocused { tabManager.returnToPinnedURL(tab) } else { select() }
             return .handled
         }
+        // under the staging and profile borders below: a mark the user made wins
+        .overlay {
+            if showsLoadingBorder {
+                TabLoadBorder(tab: tab, isSelected: isSelected, accent: accent)
+            }
+        }
         // ⌘-click stages this tab for a split; ⇧-click extends the range; a plain
         // click selects it (and clears any staging)
         .overlay {
@@ -2450,6 +2457,8 @@ struct TabRow: View {
         // a tab you've navigated away from is no longer the one you were naming
         .onChange(of: isSelected) { _, selected in
             if !selected { isEditing = false }
+            // a space switch can show this tab without its id changing in the space
+            if selected { tab.clearLoadFinishedUnseen() }
         }
         // the off-pinned layout leaves under the pointer, so it never sees the hover end
         .onChange(of: offPinned) { _, off in
@@ -2700,6 +2709,8 @@ struct TabRow: View {
         if tab.isMuted { parts.append("muted") }
         else if tab.isPlayingMediaContent { parts.append("playing audio") }
         if tab.isAsleep { parts.append("asleep") }
+        if showsLoadingBorder && tab.isLoading { parts.append("loading") }
+        if showsLoadingBorder && tab.loadFinishedUnseen && !isSelected { parts.append("load finished") }
         if let badge { parts.append(UnreadBadge.spoken(badge)) }
         if let host = (tab.url ?? tab.pendingURL)?.host() { parts.append(host) }
         return parts.joined(separator: ", ")
@@ -2803,6 +2814,92 @@ struct TabRow: View {
 
     /// only while it plays, muted or not; a muted tab's speaker returns the moment it plays again
     private var showsAudioControl: Bool { tab.isPlayingMediaContent }
+}
+
+/// the snake travelling a row that is loading unseen; when the load finishes
+/// off-screen it settles into a full border until the tab is shown. the shown
+/// tab wears none: its page already wears `PageLoadBar`
+struct TabLoadBorder: View {
+    let tab: BrowserTab
+    let isSelected: Bool
+    let accent: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var pulse = false
+
+    enum State: Equatable { case hidden, loading, finished }
+
+    static func state(isLoading: Bool, finishing: Bool, unseen: Bool, isSelected: Bool, hasError: Bool) -> State {
+        if isSelected || hasError { return .hidden }
+        if isLoading || finishing { return .loading }
+        return unseen ? .finished : .hidden
+    }
+
+    /// the visible stretches of the perimeter, from `phase` for `length`, wrapped at 1
+    static func segments(phase: Double, length: Double) -> [(from: Double, to: Double)] {
+        let start = phase - floor(phase)
+        let end = start + min(length, 1)
+        return end <= 1 ? [(start, end)] : [(start, 1), (0, end - 1)]
+    }
+
+    /// how much of the perimeter the snake covers: a stub at first, most of the
+    /// row by the end; the finishing tail runs it to the whole border
+    private var length: Double {
+        tab.isFinishingLoad ? 1 : min(0.15 + 0.75 * tab.progress, 0.9)
+    }
+
+    private var state: State {
+        Self.state(isLoading: tab.isLoading, finishing: tab.isFinishingLoad,
+                   unseen: tab.loadFinishedUnseen, isSelected: isSelected,
+                   hasError: tab.loadError != nil)
+    }
+
+    var body: some View {
+        Group {
+            switch state {
+            case .hidden:
+                EmptyView()
+            case .finished:
+                strokes([(0, 1)])
+                    .opacity(reduceMotion || pulse ? 1 : 0.6)
+            case .loading where tab.isFinishingLoad:
+                strokes([(0, 1)])
+            case .loading:
+                if reduceMotion {
+                    strokes(Self.segments(phase: 0, length: length))
+                } else {
+                    // the length rides the progress ticks themselves; an implicit
+                    // animation here would fight the timeline's per-frame phase
+                    TimelineView(.animation) { context in
+                        strokes(Self.segments(
+                            phase: context.date.timeIntervalSinceReferenceDate / 2.8,
+                            length: length))
+                    }
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
+        .animation(Motion.fade, value: state)
+        .onChange(of: state) { _, new in
+            if new == .finished, !reduceMotion {
+                withAnimation(.easeInOut(duration: 1.2).repeatForever(autoreverses: true)) { pulse = true }
+            } else {
+                pulse = false
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func strokes(_ stretches: [(from: Double, to: Double)]) -> some View {
+        ZStack {
+            ForEach(stretches.indices, id: \.self) { i in
+                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                    .inset(by: 1)
+                    .trim(from: stretches[i].from, to: stretches[i].to)
+                    .stroke(accent.opacity(0.9), lineWidth: 2)
+            }
+        }
+    }
 }
 
 /// a pinned tab's mark beside its favicon while it is off its home: a slim
