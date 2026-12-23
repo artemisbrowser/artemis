@@ -80,6 +80,8 @@ final class StripView: NSView {
 
     deinit {
         edgeTimer?.invalidate()
+        dwell?.cancel()
+        thaw?.cancel()
         resign.map(NotificationCenter.default.removeObserver)
     }
 
@@ -381,6 +383,8 @@ final class StripView: NSView {
             return
         }
         self.drag = nil
+        edgeTimer?.invalidate()
+        edgeTimer = nil
         dwell?.cancel()
         drop?.target = nil
         cells[drag.id]?.layer?.zPosition = 0
