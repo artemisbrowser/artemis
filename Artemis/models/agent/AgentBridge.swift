@@ -1683,7 +1683,7 @@ final class AgentBridge {
         _ tab: BrowserTab, _ call: String, _ arguments: [String: Any] = [:], in frame: WKFrameInfo? = nil,
         world: WKContentWorld = AgentPage.current
     ) async throws -> String {
-        let source = world == .page ? call : AgentPage.library + call
+        let fastSource = world == .page ? call : "const A = globalThis.__artemisAgent; if (!A) return { __artemisNeedLibrary: true };\n" + call
         let latch = Latch()
         return try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
             func finish(_ result: Result<String, Error>) {
@@ -1693,7 +1693,10 @@ final class AgentBridge {
             }
             Task { @MainActor in
                 do {
-                    let value = try await tab.webView.callAsyncJavaScript(source, arguments: arguments, in: frame, contentWorld: world)
+                    var value = try await tab.webView.callAsyncJavaScript(fastSource, arguments: arguments, in: frame, contentWorld: world)
+                    if world != .page, let marker = value as? [String: Any], marker["__artemisNeedLibrary"] as? Bool == true {
+                        value = try await tab.webView.callAsyncJavaScript(AgentPage.library + call, arguments: arguments, in: frame, contentWorld: world)
+                    }
                     finish(.success(value as? String ?? "\(value ?? "null")"))
                 } catch {
                     let message = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
@@ -1761,9 +1764,19 @@ final class AgentBridge {
         guard fd >= 0 else {
             throw AgentFailure(errno == EEXIST ? "“\(name)” is already in the agent files folder; pick another name." : "Artemis couldn't write “\(name)”.")
         }
-        let written = data.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        let wroteAll = data.withUnsafeBytes { raw -> Bool in
+            guard raw.count > 0, let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < raw.count {
+                let n = write(fd, base.advanced(by: offset), raw.count - offset)
+                if n < 0, errno == EINTR { continue }
+                guard n > 0 else { return false }
+                offset += n
+            }
+            return true
+        }
         close(fd)
-        guard written == data.count else {
+        guard wroteAll else {
             unlink(file.path)
             throw AgentFailure("Artemis couldn't write “\(name)”.")
         }
