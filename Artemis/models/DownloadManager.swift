@@ -27,9 +27,11 @@ final class DownloadItem: NSObject, Identifiable {
     let isBlocked: Bool
 
     @ObservationIgnored private var download: WKDownload?
+    /// kept weakly so `isFrom(_:)` still matches finished or failed downloads after `download` is released
+    @ObservationIgnored private weak var sourceWebView: WKWebView?
     /// an agent's download, saved here without a panel
     @ObservationIgnored let agentFolder: URL?
-    func isFrom(_ webView: WKWebView) -> Bool { download?.webView === webView }
+    func isFrom(_ webView: WKWebView) -> Bool { sourceWebView === webView }
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
     @ObservationIgnored private var bytesObservation: NSKeyValueObservation?
     /// the name the requester chose, over the one the response suggests
@@ -42,6 +44,7 @@ final class DownloadItem: NSObject, Identifiable {
 
     init(download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
         self.download = download
+        sourceWebView = download.webView
         preferredFilename = filename
         self.agentFolder = agentFolder
         isPrivate = download.webView.map { !$0.configuration.websiteDataStore.isPersistent } ?? false
@@ -49,24 +52,25 @@ final class DownloadItem: NSObject, Identifiable {
         super.init()
         download.delegate = self
         // whole percents only: every view showing progress redraws per update
-        var sent = -1.0
         progressObservation = download.progress.observe(
             \.fractionCompleted, options: [.initial, .new]
         ) { [weak self] progress, _ in
             let fraction = progress.fractionCompleted
-            guard fraction - sent >= 0.01 || fraction >= 1 else { return }
-            sent = fraction
             DispatchQueue.main.async {
-                self?.fractionCompleted = fraction
+                guard let self, self.state == .downloading else { return }
+                guard fraction - self.fractionCompleted >= 0.01 || (fraction >= 1 && self.fractionCompleted < 1) else { return }
+                self.fractionCompleted = fraction
             }
         }
         // whole MB only, for the same reason
-        var counted: Int64 = -(1 << 20)
         bytesObservation = download.progress.observe(\.completedUnitCount) { [weak self] progress, _ in
             let bytes = progress.completedUnitCount
-            guard progress.totalUnitCount < 0, bytes - counted >= 1 << 20 else { return }
-            counted = bytes
-            DispatchQueue.main.async { self?.unsizedBytes = bytes }
+            guard progress.totalUnitCount < 0 else { return }
+            DispatchQueue.main.async {
+                guard let self, self.state == .downloading else { return }
+                guard bytes - (self.unsizedBytes ?? -(1 << 20)) >= 1 << 20 else { return }
+                self.unsizedBytes = bytes
+            }
         }
     }
 
@@ -100,11 +104,21 @@ final class DownloadItem: NSObject, Identifiable {
     }
 
     func cancel() {
+        let active = download
         state = .cancelled
-        download?.cancel()
+        finishLifecycle()
+        active?.cancel()
         // the path stays known, so a finish WebKit already had in flight is deleted too
         if let partial { try? FileManager.default.removeItem(at: partial) }
         DownloadManager.shared.changed(self)
+    }
+
+    private func finishLifecycle() {
+        progressObservation?.invalidate()
+        progressObservation = nil
+        bytesObservation?.invalidate()
+        bytesObservation = nil
+        download = nil
     }
 
     func open() {
@@ -271,7 +285,10 @@ extension DownloadItem: WKDownloadDelegate {
     }
 
     func downloadDidFinish(_ download: WKDownload) {
-        guard state != .cancelled else { return discardPartial() }
+        guard state != .cancelled else {
+            finishLifecycle()
+            return discardPartial()
+        }
         if let partial, let destination {
             do {
                 let target = try agentFolder.map { try Self.place(partial, into: $0, as: destination.lastPathComponent) }
@@ -289,6 +306,7 @@ extension DownloadItem: WKDownloadDelegate {
             self.partial = nil
         }
         state = .finished
+        finishLifecycle()
         DownloadManager.shared.changed(self)
         debugLog("download finished: \(filename)")
     }
@@ -296,6 +314,7 @@ extension DownloadItem: WKDownloadDelegate {
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         debugLog("download FAILED: \(error as NSError) userInfo: \((error as NSError).userInfo)")
         discardPartial()
+        finishLifecycle()
         guard state != .cancelled else { return }
 
         // a -999 we didn't ask for is WebKit dropping a duplicate of another download
