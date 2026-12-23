@@ -7,13 +7,13 @@ struct MainView: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(TooltipState.self) private var tooltipState
     @Environment(\.openSettings) private var openSettings
-    @AppStorage("sidebarWidth") private var storedSidebarWidth = 250.0
+    @AppStorage(WindowChrome.sidebarWidthKey) private var storedSidebarWidth = WindowChrome.sidebarDefaultWidth
     @AppStorage("agentPanelWidth") private var storedAgentPanelWidth = 360.0
-    /// whole points whatever is stored: a fractional width puts the page's host on a half point
-    private var sidebarWidth: Double { storedSidebarWidth.rounded() }
+    /// snapped to discrete 32pt steps (`160...448pt`) on whole points
+    private var sidebarWidth: Double { WindowChrome.snappedSidebarWidth(storedSidebarWidth) }
     private var agentPanelWidth: Double { storedAgentPanelWidth.rounded() }
 
-    private static let sidebarWidthRange = 160.0...450.0
+    private static let sidebarWidthRange = WindowChrome.sidebarWidthRange
     private static let agentPanelWidthRange = 300.0...560.0
     /// a page narrower than this beside the agent panel keeps its width, and the panel floats over it
     private static let narrowestPageBesidePanel: CGFloat = 500
@@ -46,7 +46,7 @@ struct MainView: View {
     /// the overlay's panel: mounted while collapsed, but not while the pinned sidebar slides away
     @State private var isOverlayPanelUp = false
     @State private var overlayPanelMount: Task<Void, Never>?
-    @State private var isOverlayHovered = false
+    @State private var overlayTransient = OverlayTransientState()
     /// `isLibraryOpen` a commit late, so the Library's panel mounts at the sidebar's width before it widens
     @State private var isLibraryWide = false
     /// the Library's panel is mounted: from its open until its slide out comes to rest
@@ -55,13 +55,10 @@ struct MainView: View {
     /// unless a peek or glance asked for with the Library shut takes it over first
     @State private var isLibraryPeek = false
     @State private var librarySlides = 0
+    @State private var libraryCancelTick = 0
     /// the shell's mask draws the Library's page-side edge from its open or close until rest, with the
     /// frame held at the Library's width; never set for a floating glass lens, which slides in SwiftUI
     @State private var isLibraryEdgeInLayer = false
-    /// a context menu takes the cursor's hover for as long as it is open
-    @State private var isMenuOpen = false
-    /// the overlay is springing in; its overshoot uncovering the edge strip is not "mouse left"
-    @State private var overlayEntering = false
     @State private var overlayEnterTask: Task<Void, Never>?
     /// waits out the spring of a sidebar pinned from off the window before it counts as settled
     @State private var pinSlide: Task<Void, Never>?
@@ -71,6 +68,17 @@ struct MainView: View {
     @State private var edgeHoverTask: Task<Void, Never>?
     @State private var overlayDismissTask: Task<Void, Never>?
     @State private var collapseDismissTask: Task<Void, Never>?
+    /// isolated discrete stepped width, chrome threshold booleans, and resize callbacks for `BrowserShell`
+    @State private var liveSidebarWidth: SidebarLiveWidth = {
+        let initial = WindowChrome.snappedSidebarWidth(
+            UserDefaults.standard.object(forKey: WindowChrome.sidebarWidthKey) as? Double ?? WindowChrome.sidebarDefaultWidth)
+        return SidebarLiveWidth(
+            CGFloat(initial),
+            hidesTrafficLights: initial < 240,
+            hideForward: initial < 190,
+            hasLeadingDockedSeam: true,
+            hasTrailingDockedSeam: false)
+    }()
 
     /// owned here, not by Sidebar, so a tab dragged out of the list can drop onto the page
     @State private var drag = SidebarDragState()
@@ -99,6 +107,20 @@ struct MainView: View {
             let _ = Bench.tick("MainView")
             let _ = Bench.markOnce("MainView: first body")
         #endif
+        let contentSig = ShellContentSignature(
+            isModalOverlayUp: isModalOverlayUp,
+            sidebarOnRight: sidebarOnRight,
+            tabsOnTop: tabsOnTop,
+            showsToolbarSetting: showsToolbarSetting,
+            edgeInset: edgeInset,
+            isFullScreen: isFullScreen,
+            isAgentPanelDocked: isAgentPanelDocked)
+        let panelSig = ShellPanelSignature(
+            isModalOverlayUp: isModalOverlayUp,
+            sidebarOnRight: sidebarOnRight,
+            isFloating: isAgentPanelFloating,
+            width: agentPanelWidth,
+            floatingWindowWidth: isAgentPanelFloating ? windowSize.width : 0)
         // the sidebar floats over the card; both are AppKit-placed hosts. the
         // traffic lights live inside the sidebar, so they move with its view
         BrowserShell(
@@ -109,10 +131,19 @@ struct MainView: View {
                 windowWidth: windowSize.width, sidebarOnRight: sidebarOnRight)),
             placement: shellPlacement,
             cause: .init(
-                collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
-                panelOpen: isPanelVisible),
-            revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll,
-            onMiddleClick: { [weak tabManager] in tabManager?.closeHoveredRow() })
+                collapsed: isSidebarCollapsed,
+                overlayVisible: isSidebarOverlayVisible,
+                panelOpen: isPanelVisible,
+                panelFloating: isAgentPanelFloating,
+                libraryWide: isLibraryWide,
+                libraryFloating: isLibraryWide && (isSidebarCollapsed || isLibraryEdgeInLayer),
+                sidebarWidth: CGFloat(sidebarWidth)),
+            revealDuration: sidebarRevealDuration,
+            sidebarScroll: tabManager.sidebarScroll,
+            liveSidebarWidth: liveSidebarWidth,
+            onMiddleClick: { [weak tabManager] in tabManager?.closeHoveredRow() },
+            contentSignature: contentSig,
+            panelSignature: panelSig)
         .onChange(of: tabsOnTop) { _, onTop in tabManager.tabsOnTop = onTop }
         .onChange(of: drag.isDragging) { _, dragging in
             if dragging { startContentDragMonitor() } else { stopContentDragMonitor() }
@@ -138,17 +169,24 @@ struct MainView: View {
         // the sidebar's overlay or the sidebar's side of the seam loses its clicks
         .overlay(alignment: .leading) {
             if !isSidebarCollapsed, edgeInset < WindowChrome.minGrabWidth, !tabManager.isLibraryOpen {
-                resizeHandle(width: Self.seamGrabWidth)
-                    // padding, not .offset: offset is render-only and leaves the AppKit hit area behind
-                    .padding(.leading, pinnedFootprint - Self.seamGrabWidth / 2)
+                SeamResizeHandleOverlay(
+                    liveSidebarWidth: liveSidebarWidth,
+                    rigGripWidth: rigGripWidth,
+                    grabWidth: Self.seamGrabWidth,
+                    handle: resizeHandle(width: Self.seamGrabWidth))
             }
         }
-        .animation(Motion.panel, value: tabManager.isLibraryOpen)
         // the panel's edge, gripped as the sidebar's is: the whole rim when it is wide enough, else astride the seam
         .overlay(alignment: .trailing) {
             if isPanelVisible {
                 let inRim = isAgentPanelDocked && rim >= WindowChrome.minGrabWidth
-                SidebarResizeHandle(width: $storedAgentPanelWidth, range: Self.agentPanelWidthRange)
+                SidebarResizeHandle(
+                    width: $storedAgentPanelWidth,
+                    range: Self.agentPanelWidthRange,
+                    onHoverChanged: { liveSidebarWidth.isHoveringPanelHandle = $0 },
+                    onInteractiveStart: { liveSidebarWidth.onBeginInteractivePanelResize?(CGFloat($0)) },
+                    onInteractiveChange: { liveSidebarWidth.onUpdateInteractivePanelResize?(CGFloat($0)) },
+                    onInteractiveCommit: { liveSidebarWidth.onEndInteractivePanelResize?(CGFloat($0)) })
                     // a drag away from the window's edge widens the panel
                     .environment(\.layoutDirection, direction == .leftToRight ? .rightToLeft : .leftToRight)
                     .frame(width: inRim ? rim : Self.seamGrabWidth)
@@ -175,7 +213,7 @@ struct MainView: View {
         .onChange(of: isSidebarCollapsed) { _, collapsed in
             // collapsing under the pointer hands over to the overlay in place until the mouse leaves;
             // from the keyboard or a menu, with the pointer elsewhere, it slides away now
-            let handOver = collapsed && (isOverlayHovered || pointerInsideRig)
+            let handOver = collapsed && (overlayTransient.isOverlayHovered || pointerInsideRig)
             // an address grown from the sidebar's pill closes into it as the sidebar goes;
             // handed over to the overlay, it stays open on the pill
             if collapsed, !handOver, let origin = tabManager.addressBarOrigin, !origin.isEmpty {
@@ -195,14 +233,14 @@ struct MainView: View {
             if handOver {
                 collapseDismissTask = Task {
                     try? await Task.sleep(for: .seconds(2))
-                    if !Task.isCancelled, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen {
+                    if !Task.isCancelled, !overlayHeld, !overlayTransient.isMenuOpen, !tabManager.isSidebarPopoverOpen {
                         isSidebarOverlayVisible = false
                     }
                 }
             }
         }
         // a window drag begun on the overlay holds it open; released with the
-        // cursor off it, it goes — the same rule as the resize handle
+        // cursor off it, it goes, matching the resize handle
         .onChange(of: tabManager.isDraggingWindow) { _, dragging in
             if !dragging, isSidebarCollapsed, isSidebarOverlayVisible, !overlayHeld {
                 isSidebarOverlayVisible = false
@@ -212,20 +250,27 @@ struct MainView: View {
             if visible, isSidebarCollapsed { isOverlayPanelUp = true }
             overlayEnterTask?.cancel()
             if visible {
-                overlayEntering = true
+                overlayTransient.overlayEntering = true
                 overlayEnterTask = Task {
                     try? await Task.sleep(for: .milliseconds(500))
-                    if !Task.isCancelled { overlayEntering = false }
+                    if !Task.isCancelled { overlayTransient.overlayEntering = false }
                 }
             } else {
-                overlayEntering = false
+                overlayTransient.overlayEntering = false
                 isLibraryPeek = false
             }
+            syncSidebarSettled()
         }
         .onChange(of: tabManager.isLibraryOpen, initial: true) { _, open in
             if open { isLibraryPanelUp = true }
-            isLibraryEdgeInLayer = open != isLibraryWide && !(isSidebarCollapsed && glassShare(tabManager) > 0)
-            DispatchQueue.main.async(execute: slideLibrary)
+            let needsEdge = open != isLibraryWide && !(isSidebarCollapsed && glassShare(tabManager) > 0)
+            isLibraryEdgeInLayer = needsEdge
+            if open, !isSidebarCollapsed, let prewarm = liveSidebarWidth.onPrewarmLibraryBlur {
+                // Commit 0 pre-warms the 1-shot blurred snapshot before Commit 1 launches `librarySpring`.
+                prewarm { slideLibrary() }
+            } else {
+                DispatchQueue.main.async(execute: slideLibrary)
+            }
         }
         // the Library lives only in the sidebar, so a collapsed one peeks to show it
         .onChange(of: tabManager.libraryRequests, initial: true) {
@@ -245,7 +290,7 @@ struct MainView: View {
             collapseDismissTask?.cancel()
             collapseDismissTask = Task {
                 try? await Task.sleep(for: .seconds(2))
-                if !Task.isCancelled, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen {
+                if !Task.isCancelled, !overlayHeld, !overlayTransient.isMenuOpen, !tabManager.isSidebarPopoverOpen {
                     isSidebarOverlayVisible = false
                 }
             }
@@ -260,25 +305,18 @@ struct MainView: View {
         .onChange(of: isSidebarRevealed, initial: true) { _, revealed in
             tabManager.isSidebarInSight = revealed
             overlayPanelMount?.cancel()
+            syncSidebarSettled()
             guard !revealed else { return }
             overlayPanelMount = Task {
                 try? await Task.sleep(for: .seconds(Motion.sidebarSpring.settlingDuration))
                 if !Task.isCancelled, isSidebarCollapsed { isOverlayPanelUp = true }
             }
         }
-        .onChange(of: isSidebarRevealed && !overlayEntering, initial: true) { was, settled in
-            pinSlide?.cancel()
-            guard settled, !was, !isSidebarCollapsed else { return tabManager.isSidebarSettled = settled }
-            pinSlide = Task {
-                try? await Task.sleep(for: .seconds(Motion.sidebarSpring.settlingDuration))
-                if !Task.isCancelled { tabManager.isSidebarSettled = true }
-            }
-        }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
-            isMenuOpen = true
+            overlayTransient.isMenuOpen = true
         }
         .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
-            isMenuOpen = false
+            overlayTransient.isMenuOpen = false
             releaseOverlayHold()
         }
         // each overlay animates only its own subtree: a root-level animation
@@ -529,9 +567,25 @@ struct MainView: View {
         guard isSidebarCollapsed, isSidebarOverlayVisible else { return }
         Task {
             try? await Task.sleep(for: .milliseconds(150))
-            if !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen {
+            if !overlayHeld, !overlayTransient.isMenuOpen, !tabManager.isSidebarPopoverOpen {
                 isSidebarOverlayVisible = false
             }
+        }
+    }
+
+    private func syncSidebarSettled() {
+        let settled = isSidebarRevealed && !overlayTransient.overlayEntering
+        let was = overlayTransient.lastSettledFlag ?? false
+        guard overlayTransient.lastSettledFlag != settled else { return }
+        overlayTransient.lastSettledFlag = settled
+        pinSlide?.cancel()
+        guard settled, !was, !isSidebarCollapsed else {
+            tabManager.isSidebarSettled = settled
+            return
+        }
+        pinSlide = Task {
+            try? await Task.sleep(for: .seconds(Motion.sidebarSpring.settlingDuration))
+            if !Task.isCancelled { tabManager.isSidebarSettled = true }
         }
     }
 
@@ -543,12 +597,15 @@ struct MainView: View {
             isLibraryWide = tabManager.isLibraryOpen
         }
         let slide = librarySlides
-        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.panelSpring.settlingDuration) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.librarySpring.settlingDuration) {
             guard slide == librarySlides else { return }
             isLibraryEdgeInLayer = false
             guard !tabManager.isLibraryOpen else { return }
             isLibraryPanelUp = false
-            if isLibraryPeek, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen { isSidebarOverlayVisible = false }
+            libraryCancelTick &+= 1
+            if isLibraryPeek, !overlayHeld, !overlayTransient.isMenuOpen, !tabManager.isSidebarPopoverOpen {
+                isSidebarOverlayVisible = false
+            }
         }
     }
 
@@ -577,7 +634,7 @@ struct MainView: View {
                     try? await Task.sleep(for: .milliseconds(150))
                 } while !Task.isCancelled
                     && (EdgeOverhang.contains(window) || pointerInsideRig)
-                guard !Task.isCancelled, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen else { return }
+                guard !Task.isCancelled, !overlayHeld, !overlayTransient.isMenuOpen, !tabManager.isSidebarPopoverOpen else { return }
                 isSidebarOverlayVisible = false
             }
         }
@@ -585,7 +642,7 @@ struct MainView: View {
 
     // MARK: - The sidebar rig
 
-    /// the sidebar is on screen — pinned, or peeking as the overlay
+    /// the sidebar is on screen: pinned, or peeking as the overlay
     private var isSidebarRevealed: Bool { !isSidebarCollapsed || isSidebarOverlayVisible }
 
     /// the pointer is over the overlay rig, measured in this window whether or
@@ -600,7 +657,7 @@ struct MainView: View {
 
     /// what every dismiss path asks before letting the overlay go
     private var overlayHeld: Bool {
-        isOverlayHovered || pointerInsideRig || isEditingPillAddress || (isLibraryPeek && isLibraryPanelUp)
+        overlayTransient.isOverlayHovered || pointerInsideRig || isEditingPillAddress || (isLibraryPeek && isLibraryPanelUp)
     }
     /// the address bar grown out of the overlay's pill keeps the overlay up until it closes
     private var isEditingPillAddress: Bool { tabManager.addressBarOrigin.map { !$0.isEmpty } ?? false }
@@ -631,25 +688,22 @@ struct MainView: View {
     /// BrowserShell slides its host
     private var sidebarRig: some View {
         HStack(spacing: 0) {
-            Sidebar(width: sidebarWidth, edgeWidth: isLibraryEdgeInLayer ? libraryEdgeWidth : nil)
-                .equatable()
-                .frame(width: shownSidebarWidth)
-                .frame(maxHeight: .infinity)
-                // empty sidebar areas over the page must not click through to it
-                .background(alignment: .trailing) {
-                    if isPanelUp {
-                        Color.black.opacity(0.001).frame(width: max(shownSidebarWidth - panelCut, 0))
-                    }
-                }
-                // one panel across the Library's whole width, so the card's shadow beside a pinned sidebar is covered too
-                .background(alignment: .leading) {
-                    if isPanelUp {
-                        OverlayPanelBackground(
-                            width: shownSidebarWidth + Sidebar.rimContribution(rim: edgeInset, collapsed: isSidebarCollapsed),
-                            pinned: !isSidebarCollapsed, windowWidth: windowSize.width)
-                    }
-                }
-                .transaction(value: shownSidebarWidth) { if isLibraryEdgeInLayer { $0.animation = nil } }
+            SidebarRigContent(
+                sidebarWidth: sidebarWidth,
+                liveSidebarWidth: liveSidebarWidth,
+                isLibraryWide: isLibraryWide,
+                libraryCancelTick: libraryCancelTick,
+                isLibraryEdgeInLayer: isLibraryEdgeInLayer,
+                isLibraryDockedSliding: isLibraryEdgeInLayer && !isSidebarCollapsed,
+                libraryEdgeWidth: libraryEdgeWidth,
+                isPanelUp: isPanelUp,
+                animatePanelFadeOut: !isSidebarCollapsed && !isLibraryPanelUp,
+                isLibraryPanelUp: isLibraryPanelUp,
+                panelCut: panelCut,
+                edgeInset: edgeInset,
+                isSidebarCollapsed: isSidebarCollapsed,
+                windowWidth: windowSize.width,
+                onLibraryCloseRest: { isLibraryPanelUp = false })
 
             if tabManager.isLibraryOpen {
                 Color.clear.frame(width: rigGripWidth).contentShape(Rectangle())
@@ -671,7 +725,7 @@ struct MainView: View {
         }
         .onHover { hovering in
             guard isSidebarCollapsed else { return }
-            isOverlayHovered = hovering
+            overlayTransient.isOverlayHovered = hovering
             overlayDismissTask?.cancel()
             guard !hovering else { return }
             // a context menu or brief overshoot steals hover for a moment
@@ -681,8 +735,8 @@ struct MainView: View {
                     try? await Task.sleep(for: .milliseconds(150))
                     if Task.isCancelled { return }
                 }
-                guard !Task.isCancelled, !isOverlayHovered, !isEditingPillAddress, !isResizingSidebar,
-                    !tabManager.isDraggingWindow, !overlayEntering, !isMenuOpen,
+                guard !Task.isCancelled, !overlayTransient.isOverlayHovered, !isEditingPillAddress, !isResizingSidebar,
+                    !tabManager.isDraggingWindow, !overlayTransient.overlayEntering, !overlayTransient.isMenuOpen,
                     !tabManager.isSidebarPopoverOpen
                 else { return }
                 isSidebarOverlayVisible = false
@@ -692,9 +746,9 @@ struct MainView: View {
         // pinning or unpinning snaps the rig, which keeps its pinned look while it slides;
         // only the overlay wears the panel
         .animation(nil, value: isSidebarCollapsed)
-        .animation(Motion.panel, value: tabManager.isLibraryOpen)
+        .animation(Motion.library, value: tabManager.isLibraryOpen)
         // the rig is in its own host, which no `withAnimation` here reaches
-        .animation(Motion.panel, value: isLibraryWide)
+        .animation(Motion.library, value: isLibraryWide)
     }
 
     /// where the shell puts the sidebar and the card. the sidebar host is as wide
@@ -707,13 +761,27 @@ struct MainView: View {
         let hostWidth =
             slack + max(sidebarWidth, LibrarySidebar.sidebarWidth) + max(Self.overlayGripWidth, edgeInset)
             + Self.overlayBufferWidth + peek
+        let collapsedX: CGFloat = isEdgeToEdge ? 0 : edgeInset
+        let floating = isSidebarCollapsed || (isLibraryWide && isSidebarCollapsed) || tabManager.isFolderPeekOpen
         return .init(
             sidebarX: isSidebarRevealed ? -slack : -hostWidth,
+            sidebarParkedX: -slack,
+            sidebarOverlayHiddenX: -(slack + rig + rigGripWidth + OverlayPanel.shadowRadius + OverlayPanel.shadowX + 8),
+            isSidebarRevealed: isSidebarRevealed,
             sidebarWidth: hostWidth,
+            sidebarRigWidth: CGFloat(sidebarWidth),
+            rigGripWidth: rigGripWidth,
+            isSidebarCollapsed: isSidebarCollapsed,
+            isSidebarFloatingOverContent: floating,
+            collapsedContentX: collapsedX,
+            isLibraryDockedSliding: isLibraryEdgeInLayer && !isSidebarCollapsed,
+            canHideTrafficLights: !showsToolbar && !tabsOnTop,
+            hasFolderPeek: peek > 0,
             sidebarPassLeading: slack,
             sidebarPassTrailing: peek > 0 ? 0 : hostWidth - (slack + rig + rigGripWidth),
             contentX: contentX,
             contentTrailing: isAgentPanelDocked ? agentPanelWidth : 0,
+            isAgentPanelDocked: isAgentPanelDocked,
             panelInset: isPanelVisible ? agentPanelWidth : 0,
             panelWidth: agentPanelWidth,
             edge: isLibraryEdgeInLayer
@@ -766,32 +834,16 @@ struct MainView: View {
 
     /// the web card with its rim, as the shell's content host shows it
     private var cardArea: some View {
-        VStack(spacing: 0) {
-            if tabsOnTop, !tabManager.isTabBarHidden {
-                TabBar().padding(.top, BrowserToolbar.top / 2)
-            }
-            if showsToolbar {
-                BrowserToolbar()
-                    .animation(Motion.sidebar) {
-                        $0.padding(.top, BrowserToolbar.top)
-                            .padding(.leading, rim == 0 && isSidebarCollapsed ? BrowserToolbar.top : 0)
-                            .padding(.trailing, toolbarGap)
-                    }
-            }
-            webCard
-                .overlay { LinkHoverCapsule() }
-                // only the rim animates: the host's own resize, already glided by the shell, lands as is
-                .animation(Motion.sidebar) {
-                    $0.padding(.top, showsToolbar ? toolbarGap : rim)
-                        .padding([.trailing, .bottom], rim)
-                }
-                // the visible card frame, for drag-to-split
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
-                    frames.contentFrame = $0
-                }
-        }
-        // behind everything: the rim, the toolbar row's gaps and an empty space's card
-        .background(WindowDragStrip())
+        CardAreaView(
+            edgeInset: edgeInset,
+            isFullScreen: isFullScreen,
+            showsToolbarSetting: showsToolbarSetting,
+            tabsOnTop: tabsOnTop,
+            sidebarOnRight: sidebarOnRight,
+            isAgentPanelDocked: isAgentPanelDocked,
+            liveSidebarWidth: liveSidebarWidth,
+            frames: frames,
+            rearrange: rearrange)
     }
 
     /// invisible grab strip between sidebar and web card
@@ -799,6 +851,7 @@ struct MainView: View {
         SidebarResizeHandle(
             width: $storedSidebarWidth,
             range: Self.sidebarWidthRange,
+            step: WindowChrome.sidebarStepWidth,
             scrollerThumb: { [drag] in drag.scrollerThumb },
             scroll: tabManager.sidebarScroll,
             onDraggingChanged: { dragging in
@@ -806,55 +859,17 @@ struct MainView: View {
                 if !dragging, !overlayHeld {
                     isSidebarOverlayVisible = false
                 }
-            }
+            },
+            onHoverChanged: { liveSidebarWidth.isHoveringHandle = $0 },
+            onInteractiveStart: { liveSidebarWidth.onBeginInteractiveResize?(CGFloat($0)) },
+            onInteractiveChange: { liveSidebarWidth.onUpdateInteractiveResize?(CGFloat($0)) },
+            onInteractiveCommit: { liveSidebarWidth.onEndInteractiveResize?(CGFloat($0)) }
         )
         .frame(width: width)
     }
 
     /// the grab strip's width when it straddles the seam rather than sitting in a rim
     private static let seamGrabWidth: CGFloat = 16
-
-    /// flush to a pinned sidebar, the card rounds its sidebar side so the sidebar reads as tucked behind it
-    private var cardShape: UnevenRoundedRectangle {
-        let radius = isEdgeToEdge ? 0 : WindowChrome.cardRadius(inset: edgeInset)
-        let near = radius == 0 && !isSidebarCollapsed ? WindowChrome.outerWindowRadius : radius
-        let far = radius == 0 && isAgentPanelDocked ? WindowChrome.outerWindowRadius : radius
-        return UnevenRoundedRectangle(
-            topLeadingRadius: near, bottomLeadingRadius: near,
-            bottomTrailingRadius: far, topTrailingRadius: far, style: .continuous)
-    }
-
-    @ViewBuilder
-    private var webCard: some View {
-        GeometryReader { geo in
-            CardStack(
-                shape: cardShape,
-                loadBarCorner: isEdgeToEdge ? 0 : WindowChrome.visibleRadius(inset: edgeInset))
-            // GeometryReader places content at its natural size
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            // the rearrange gesture, the panes' frames and this overlay all share
-            // one space, anchored to the card's top-left
-            .coordinateSpace(.named(splitRearrangeSpace))
-            .onAppear {
-                rearrange.containerSize = geo.size
-                frames.cardFrame = geo.frame(in: .global)
-            }
-            .onChange(of: geo.size) { _, s in rearrange.containerSize = s }
-            .onChange(of: geo.frame(in: .global)) { _, f in frames.cardFrame = f }
-        }
-        .overlay { CommandBarPageShield() }
-        .overlay(alignment: .topTrailing) { CardCornerControls() }
-        // a site's camera, microphone or location request sits over its page
-        .overlay(alignment: .topLeading) {
-            if let request = tabManager.currentPermissionRequest {
-                PermissionPrompt(request: request)
-                    .environment(\.layoutDirection, .leftToRight)
-                    .padding(14)
-                    .transition(Motion.slide(.top))
-            }
-        }
-        .animation(Motion.panel, value: tabManager.currentPermissionRequest?.id)
-    }
 
     // MARK: - Drag-to-split
 
@@ -962,6 +977,308 @@ struct MainView: View {
             let action = rearrange.commitAction()
         else { return }
         withAnimation(Motion.pop) { tabManager.rearrangeSplit(group, action) }
+    }
+}
+
+/// value signatures for `BrowserShell` so sidebar toggles and overlay peeks never
+/// overwrite `contentHost.rootView` or `panelHost.rootView` needlessly
+private struct ShellContentSignature: Hashable {
+    let isModalOverlayUp: Bool
+    let sidebarOnRight: Bool
+    let tabsOnTop: Bool
+    let showsToolbarSetting: Bool
+    let edgeInset: Double
+    let isFullScreen: Bool
+    let isAgentPanelDocked: Bool
+}
+
+private struct ShellPanelSignature: Hashable {
+    let isModalOverlayUp: Bool
+    let sidebarOnRight: Bool
+    let isFloating: Bool
+    let width: Double
+    let floatingWindowWidth: CGFloat
+}
+
+/// the web card with its rim and optional top toolbar, isolated inside `contentHost`
+/// so sidebar toggles never replace `contentHost.rootView`
+private struct CardAreaView: View {
+    @Environment(TabManager.self) private var tabManager
+    let edgeInset: Double
+    let isFullScreen: Bool
+    let showsToolbarSetting: Bool
+    let tabsOnTop: Bool
+    let sidebarOnRight: Bool
+    let isAgentPanelDocked: Bool
+    let liveSidebarWidth: SidebarLiveWidth
+    let frames: CardFrames
+    let rearrange: RearrangeDragState
+
+    private var showsToolbar: Bool {
+        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
+    }
+    private var isEdgeToEdge: Bool { isFullScreen && tabManager.isSidebarCollapsed }
+    private var rim: CGFloat { isEdgeToEdge ? 0 : CGFloat(edgeInset) }
+    private var toolbarGap: CGFloat { max(rim, BrowserToolbar.top) }
+    private var seamHighlightRadius: CGFloat {
+        let radius = isEdgeToEdge ? 0 : WindowChrome.cardRadius(inset: edgeInset)
+        return CGFloat(radius == 0 ? WindowChrome.seamCornerRadius : radius)
+    }
+
+    var body: some View {
+        let toolbarVisible = showsToolbar
+        let currentRim = rim
+        let gap = toolbarGap
+        let edgeToEdge = isEdgeToEdge
+        VStack(spacing: 0) {
+            if tabsOnTop, !tabManager.isTabBarHidden {
+                TabBar().padding(.top, BrowserToolbar.top / 2)
+            }
+            if toolbarVisible {
+                BrowserToolbar()
+                    .animation(Motion.sidebar) {
+                        $0.padding(.top, BrowserToolbar.top)
+                            .padding(.leading, currentRim == 0 && tabManager.isSidebarCollapsed ? BrowserToolbar.top : 0)
+                            .padding(.trailing, gap)
+                    }
+            }
+            CardStack(
+                edgeInset: edgeInset,
+                isEdgeToEdge: edgeToEdge,
+                sidebarOnRight: sidebarOnRight,
+                isAgentPanelDocked: isAgentPanelDocked,
+                liveSidebarWidth: liveSidebarWidth,
+                loadBarCorner: edgeToEdge ? 0 : WindowChrome.visibleRadius(inset: edgeInset),
+                showsShadow: !edgeToEdge && edgeInset > 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .coordinateSpace(.named(splitRearrangeSpace))
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { f in
+                    rearrange.containerSize = f.size
+                    frames.cardFrame = f
+                }
+                .overlay(alignment: .leading) {
+                    DockedSeamHighlightOverlay(
+                        radius: seamHighlightRadius,
+                        liveSidebarWidth: liveSidebarWidth,
+                        isDocked: nil)
+                }
+                .overlay(alignment: .trailing) {
+                    DockedSeamHighlightOverlay(
+                        radius: seamHighlightRadius,
+                        liveSidebarWidth: liveSidebarWidth,
+                        isDocked: isAgentPanelDocked,
+                        isTrailingPanel: true)
+                }
+                .overlay { CommandBarPageShield() }
+                .overlay(alignment: .topTrailing) { CardCornerControls() }
+                .overlay(alignment: .topLeading) { PermissionPromptOverlay() }
+                .overlay { LinkHoverCapsule() }
+                // only the rim animates: the host's own resize, already glided by the shell, lands as is
+                .animation(Motion.sidebar) {
+                    $0.padding(.top, toolbarVisible ? gap : currentRim)
+                        .padding([.trailing, .bottom], currentRim)
+                }
+                // the visible card frame, for drag-to-split
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                    frames.contentFrame = $0
+                }
+        }
+        // behind everything: the rim, the toolbar row's gaps and an empty space's card
+        .background(WindowDragStrip())
+    }
+}
+
+private struct PermissionPromptOverlay: View {
+    @Environment(TabManager.self) private var tabManager
+
+    var body: some View {
+        Group {
+            if let request = tabManager.currentPermissionRequest {
+                PermissionPrompt(request: request)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .padding(14)
+                    .transition(Motion.slide(.top))
+            }
+        }
+        .animation(Motion.panel, value: tabManager.currentPermissionRequest?.id)
+    }
+}
+
+/// reads `liveSidebarWidth.width` inside an isolated leaf view so discrete stepped drags and
+/// programmatic width snaps update only the sidebar without re-evaluating `MainView.body`
+private struct SidebarRigContent: View {
+    let sidebarWidth: Double
+    let liveSidebarWidth: SidebarLiveWidth
+    let isLibraryWide: Bool
+    let libraryCancelTick: Int
+    let isLibraryEdgeInLayer: Bool
+    let isLibraryDockedSliding: Bool
+    let libraryEdgeWidth: CGFloat
+    let isPanelUp: Bool
+    let animatePanelFadeOut: Bool
+    let isLibraryPanelUp: Bool
+    let panelCut: CGFloat
+    let edgeInset: Double
+    let isSidebarCollapsed: Bool
+    let windowWidth: CGFloat
+    let onLibraryCloseRest: () -> Void
+
+    @State private var panelOpacity: Double = 0
+    @State private var keepPanelAlive = false
+    @State private var panelFadeOutTask: Task<Void, Never>?
+
+    var body: some View {
+        let spacesWidth = liveSidebarWidth.width
+        let libraryWidth = LibrarySidebar.width(over: Double(spacesWidth))
+        let usesEdgeMask = isLibraryEdgeInLayer || isLibraryDockedSliding
+        let containerWidth: CGFloat = (usesEdgeMask || isLibraryWide) ? libraryWidth : spacesWidth
+        let panelActive = isPanelUp || keepPanelAlive
+        let backdropWidth = (panelActive ? containerWidth : CGFloat(sidebarWidth))
+            + Sidebar.rimContribution(rim: edgeInset, collapsed: isSidebarCollapsed)
+        Sidebar(
+            width: sidebarWidth,
+            spacesWidth: spacesWidth,
+            isLibraryWide: isLibraryWide,
+            libraryCancelTick: libraryCancelTick,
+            edgeWidth: usesEdgeMask ? libraryEdgeWidth : nil,
+            liveSidebarWidth: liveSidebarWidth,
+            onLibraryCloseRest: onLibraryCloseRest)
+            .equatable()
+            .frame(width: containerWidth)
+            .frame(maxHeight: .infinity)
+            // empty sidebar areas over the page must not click through to it
+            .background(alignment: .trailing) {
+                if isPanelUp {
+                    Color.black.opacity(0.001).frame(width: max(containerWidth - panelCut, 0))
+                }
+            }
+            // keep the overlay backdrop warm (opacity-driven) so collapsing/peeking never cold-allocates
+            // NSVisualEffectView / NSGlassEffectView / per-space NSHostingViews
+            .background(alignment: .leading) {
+                OverlayPanelBackground(
+                    width: backdropWidth,
+                    pinned: isLibraryPanelUp && !isSidebarCollapsed,
+                    windowWidth: windowWidth,
+                    isVisible: panelActive)
+                    .opacity(panelOpacity)
+            }
+            .onChange(of: isPanelUp, initial: true) { _, up in
+                panelFadeOutTask?.cancel()
+                panelFadeOutTask = nil
+                if up {
+                    keepPanelAlive = true
+                    panelOpacity = 1
+                } else if animatePanelFadeOut, panelOpacity > 0.001 {
+                    keepPanelAlive = true
+                    let duration = Motion.reduceMotion ? 0.12 : 0.28
+                    withAnimation(.easeInOut(duration: duration)) {
+                        panelOpacity = 0
+                    }
+                    panelFadeOutTask = Task {
+                        try? await Task.sleep(for: .milliseconds(Int(duration * 1000) + 30))
+                        guard !Task.isCancelled, !isPanelUp else { return }
+                        keepPanelAlive = false
+                    }
+                } else {
+                    panelOpacity = 0
+                    keepPanelAlive = false
+                }
+            }
+            .onDisappear {
+                panelFadeOutTask?.cancel()
+                panelFadeOutTask = nil
+            }
+            .transaction(value: containerWidth) {
+                if usesEdgeMask {
+                    $0.animation = nil
+                } else if isLibraryPanelUp && isSidebarCollapsed {
+                    $0.animation = Motion.library
+                }
+            }
+    }
+}
+
+/// positions the thin-rim seam resize handle on `BrowserShell`'s stepped sidebar width
+/// so reading `liveSidebarWidth.width` invalidates only this overlay, never `MainView`
+private struct SeamResizeHandleOverlay<Handle: View>: View {
+    let liveSidebarWidth: SidebarLiveWidth
+    let rigGripWidth: CGFloat
+    let grabWidth: CGFloat
+    let handle: Handle
+
+    var body: some View {
+        handle
+            // padding, not .offset: offset is render-only and leaves the AppKit hit area behind
+            .padding(.leading, liveSidebarWidth.width + rigGripWidth - grabWidth / 2)
+    }
+}
+
+/// isolates seam visibility observation on `liveSidebarWidth` so discrete seam flips
+/// at slide end never invalidate `MainView.body`
+private struct DockedSeamHighlightOverlay: View {
+    @Environment(TabManager.self) private var tabManager
+    let radius: CGFloat
+    let liveSidebarWidth: SidebarLiveWidth
+    let isDocked: Bool?
+    var isTrailingPanel: Bool = false
+
+    var body: some View {
+        let docked = isDocked ?? !tabManager.isSidebarCollapsed
+        let seamActive = isTrailingPanel
+            ? (docked || liveSidebarWidth.hasTrailingDockedSeam)
+            : (docked || liveSidebarWidth.hasLeadingDockedSeam)
+        if seamActive {
+            SidebarSeamHighlight(
+                radius: radius,
+                liveSidebarWidth: liveSidebarWidth,
+                isTrailingPanel: isTrailingPanel)
+        }
+    }
+}
+
+/// curved 1pt seam along the page card's sidebar (or docked panel) edge, brightening on resize hover or drag.
+/// strokes the same continuous `UnevenRoundedRectangle` squircle used by `cardShape`
+private struct SidebarSeamHighlight: View {
+    @Environment(TabManager.self) private var tabManager
+    @Environment(\.layoutDirection) private var layoutDirection
+    let radius: CGFloat
+    let liveSidebarWidth: SidebarLiveWidth
+    var isTrailingPanel: Bool = false
+
+    var body: some View {
+        let ink = tabManager.blendedInk
+        let highlighted = isTrailingPanel
+            ? (liveSidebarWidth.isHoveringPanelHandle || liveSidebarWidth.isPanelResizing)
+            : (liveSidebarWidth.isHoveringHandle || liveSidebarWidth.isResizing)
+        let hasContent = tabManager.selectedTab != nil || tabManager.displayedSplitGroup != nil
+        let mirrored = layoutDirection == .rightToLeft
+        let startsRight = isTrailingPanel ? !mirrored : mirrored
+        let fadeSpan = max(radius, 8)
+        let stripWidth = max(ceil(fadeSpan * 3.4) + 8, 48)
+        let opacity: Double = highlighted ? 0.28 : (hasContent ? 0.08 : 0)
+        let solidEnd = min(max((fadeSpan * 0.85) / stripWidth, 0.01), 0.70)
+        let fadeEnd = min(max((fadeSpan * 1.65) / stripWidth, solidEnd + 0.05), 0.90)
+        let gradient = LinearGradient(
+            stops: [
+                .init(color: ink.opacity(opacity), location: 0),
+                .init(color: ink.opacity(opacity), location: solidEnd),
+                .init(color: ink.opacity(0), location: fadeEnd),
+                .init(color: ink.opacity(0), location: 1),
+            ],
+            startPoint: startsRight ? .trailing : .leading,
+            endPoint: startsRight ? .leading : .trailing)
+        UnevenRoundedRectangle(
+            topLeadingRadius: isTrailingPanel ? 0 : radius,
+            bottomLeadingRadius: isTrailingPanel ? 0 : radius,
+            bottomTrailingRadius: isTrailingPanel ? radius : 0,
+            topTrailingRadius: isTrailingPanel ? radius : 0,
+            style: .continuous)
+            .strokeBorder(gradient, lineWidth: 1)
+            .frame(width: stripWidth)
+            .frame(maxHeight: .infinity)
+            .animation(Motion.hover, value: highlighted)
+            .animation(Motion.fade, value: hasContent)
+            .allowsHitTesting(false)
     }
 }
 
@@ -1417,18 +1734,61 @@ private struct CardCornerControls: View {
 private struct CardStack: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(RearrangeDragState.self) private var rearrange
-    let shape: UnevenRoundedRectangle
+    let edgeInset: Double
+    let isEdgeToEdge: Bool
+    let sidebarOnRight: Bool
+    let isAgentPanelDocked: Bool
+    let liveSidebarWidth: SidebarLiveWidth
     /// the top corners the page shows, the window's own rounding included
     let loadBarCorner: CGFloat
+    /// only draw an explicit shadowPath when a window rim shows around the card
+    let showsShadow: Bool
     // the spaces whose pages are kept mounted (current ± 1), refreshed after a
     // switch settles so the set never changes mid-gesture
     @State private var warmSpaceIDs: Set<Space.ID> = []
 
-    /// a space with no tabs at all — the web card steps aside and lets the
+    /// a space with no tabs at all: the web card steps aside and lets the
     /// space's own backdrop (theme colour) fill the area, no start page
     private var isEmptySpace: Bool { tabManager.selectedTab == nil }
 
     private var accent: Color { tabManager.currentSpace.appearance.accent }
+
+    private var hasLeadingSeam: Bool {
+        !tabManager.isSidebarCollapsed || liveSidebarWidth.hasLeadingDockedSeam
+    }
+
+    private var hasTrailingSeam: Bool {
+        isAgentPanelDocked || liveSidebarWidth.hasTrailingDockedSeam
+    }
+
+    private var shape: UnevenRoundedRectangle {
+        let base = isEdgeToEdge ? 0 : CGFloat(WindowChrome.cardRadius(inset: edgeInset))
+        let seam = CGFloat(WindowChrome.seamCornerRadius)
+        let near = base == 0 && hasLeadingSeam ? seam : base
+        let far = base == 0 && hasTrailingSeam ? seam : base
+        return UnevenRoundedRectangle(
+            topLeadingRadius: near, bottomLeadingRadius: near,
+            bottomTrailingRadius: far, topTrailingRadius: far, style: .continuous)
+    }
+
+    /// physical corner radii for hardware layer clipping on `WebHostView`
+    private var cardClipRadii: (topLeft: CGFloat, topRight: CGFloat, bottomRight: CGFloat, bottomLeft: CGFloat) {
+        let base = isEdgeToEdge ? 0 : CGFloat(WindowChrome.cardRadius(inset: edgeInset))
+        let seam = CGFloat(WindowChrome.seamCornerRadius)
+        let near = base == 0 && hasLeadingSeam ? seam : base
+        let far = base == 0 && hasTrailingSeam ? seam : base
+        let left = sidebarOnRight ? far : near
+        let right = sidebarOnRight ? near : far
+        return (topLeft: left, topRight: right, bottomRight: right, bottomLeft: left)
+    }
+
+    private var physicalClipShape: UnevenRoundedRectangle {
+        let c = cardClipRadii
+        return UnevenRoundedRectangle(
+            topLeadingRadius: c.topLeft, bottomLeadingRadius: c.bottomLeft,
+            bottomTrailingRadius: c.bottomRight, topTrailingRadius: c.topRight,
+            style: .continuous)
+    }
 
     var body: some View {
         #if ARTEMIS_LAB
@@ -1446,7 +1806,10 @@ private struct CardStack: View {
             } else if let split = tabManager.displayedSplitGroup {
                 // panes carry their own base, rounding and shadow. keyed, so another split
                 // starts with no pane frames or link pick of this one's
-                SplitContentView(group: split)
+                SplitContentView(
+                    group: split,
+                    hasLeadingDockedSeam: hasLeadingSeam,
+                    hasTrailingDockedSeam: hasTrailingSeam)
                     .environment(\.layoutDirection, .leftToRight)
                     .id(split.id)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1504,33 +1867,45 @@ private struct CardStack: View {
     @ViewBuilder
     private var singleCard: some View {
         let shown = tabManager.displayedContentTab
+        let clip = cardClipRadii
         ZStack {
             let shownID = shown?.loadError == nil ? shown?.id : nil
             let tabs = mountedTabs
-            PageStack(tabs: tabs, shownID: shownID)
-            ForEach(tabs) { tab in
-                Color.clear
-                    .pageDialog(for: tab, isShown: tab.id == shownID)
-                    .translateSelection(for: tab)
-                    .opacity(tab.id == shownID ? 1 : 0)
-                    .allowsHitTesting(tab.id == shownID)
-            }
+            PageStack(
+                tabs: tabs,
+                shownID: shownID,
+                clipTopLeftRadius: clip.topLeft,
+                clipTopRightRadius: clip.topRight,
+                clipBottomRightRadius: clip.bottomRight,
+                clipBottomLeftRadius: clip.bottomLeft)
+            // clip only non-PageStack overlays in SwiftUI so WKWebView is never double-masked;
+            // WebHostView clips the live web view synchronously via hardware `maskedCorners`
+            ZStack {
+                ForEach(tabs) { tab in
+                    Color.clear
+                        .pageDialog(for: tab, isShown: tab.id == shownID)
+                        .translateSelection(for: tab)
+                        .opacity(tab.id == shownID ? 1 : 0)
+                        .allowsHitTesting(tab.id == shownID)
+                }
 
-            if let tab = shown, tab.isMiniPlayerActive {
-                MiniPlayerAway()
-            } else if let tab = shown, tab.loadError != nil {
-                ErrorPage(tab: tab)
-            } else if let tab = shown, tab.reader != nil {
-                SavedCopyLabel(tab: tab)
-            } else if shown?.url == nil {
-                // an empty space reveals the window's backdrop, with the mark's glass in the backdrop's scheme
-                if isEmptySpace {
-                    HeldMark(side: 176)
-                        .environment(\.colorScheme, tabManager.currentSpace.appearance.chromeInk == .white ? .dark : .light)
-                } else {
-                    StartPage()
+                if let tab = shown, tab.isMiniPlayerActive {
+                    MiniPlayerAway()
+                } else if let tab = shown, tab.loadError != nil {
+                    ErrorPage(tab: tab)
+                } else if let tab = shown, tab.reader != nil {
+                    SavedCopyLabel(tab: tab)
+                } else if shown?.url == nil {
+                    // an empty space reveals the window's backdrop, with the mark's glass in the backdrop's scheme
+                    if isEmptySpace {
+                        HeldMark(side: 176)
+                            .environment(\.colorScheme, tabManager.currentSpace.appearance.chromeInk == .white ? .dark : .light)
+                    } else {
+                        StartPage()
+                    }
                 }
             }
+            .clipShape(physicalClipShape)
         }
         // the page is never mirrored; its card's rounding and rim are
         .environment(\.layoutDirection, .leftToRight)
@@ -1538,7 +1913,7 @@ private struct CardStack: View {
         // a card with no page on it drags the window from the same top band
         .background(alignment: .top) { WindowDragStrip().frame(height: PageDragBand.height) }
         // the space's base under a page, so a loading card never flashes white
-        .background(isEmptySpace ? Color.clear : tabManager.currentSpace.appearance.cardBase)
+        .background { if !isEmptySpace { shape.fill(tabManager.currentSpace.appearance.cardBase) } }
         // the start and error pages take the card's ink, not the system appearance's
         .environment(\.chromeInk, tabManager.currentSpace.appearance.cardInk)
         .overlay(alignment: .top) {
@@ -1549,9 +1924,138 @@ private struct CardStack: View {
                     .id(shown.id)
             }
         }
-        .clipShape(shape)
-        // no shadow over an empty space, so the card melts into the backdrop
-        .shadow(color: .black.opacity(isEmptySpace ? 0 : 0.35), radius: 12, y: 3)
+        // explicit CALayer.shadowPath only when a rim shows around the card:
+        // avoids offscreen full-window alpha shadow rasterization on every slide frame
+        .background {
+            if showsShadow && !isEmptySpace {
+                CardShadowLayer(cornerRadius: loadBarCorner)
+            }
+        }
+    }
+}
+
+/// explicit `CALayer.shadowPath` behind the web card so Core Animation never
+/// rasterizes the live `WKWebView` subtree offscreen to compute a drop shadow
+private struct CardShadowLayer: NSViewRepresentable {
+    let cornerRadius: CGFloat
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ShadowView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
+
+    func makeNSView(context: Context) -> ShadowView {
+        let view = ShadowView()
+        view.cornerRadius = cornerRadius
+        return view
+    }
+
+    func updateNSView(_ view: ShadowView, context: Context) {
+        if view.cornerRadius != cornerRadius {
+            view.cornerRadius = cornerRadius
+            view.needsLayout = true
+        }
+    }
+
+    final class ShadowView: NSView {
+        var cornerRadius: CGFloat = 0
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = 0.35
+            layer?.shadowRadius = 12
+            layer?.shadowOffset = CGSize(width: 0, height: -3)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        nonisolated override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func layout() {
+            super.layout()
+            guard let layer else { return }
+            let r = min(cornerRadius, min(bounds.width, bounds.height) / 2)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.shadowPath = CGPath(roundedRect: bounds, cornerWidth: r, cornerHeight: r, transform: nil)
+            CATransaction.commit()
+        }
+    }
+}
+
+/// explicit `CALayer.shadowPath` placed behind floating glass overlays so Core Animation
+/// caches the vector drop shadow instead of re-rasterizing the live glass subtree every frame
+private struct GlassShadowLayer: NSViewRepresentable {
+    let corners: RectangleCornerRadii
+    let opacity: Double
+    let radius: CGFloat
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ShadowView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
+
+    func makeNSView(context: Context) -> ShadowView {
+        let view = ShadowView()
+        view.update(corners: corners, opacity: opacity, radius: radius, x: x, y: y)
+        return view
+    }
+
+    func updateNSView(_ view: ShadowView, context: Context) {
+        view.update(corners: corners, opacity: opacity, radius: radius, x: x, y: y)
+    }
+
+    final class ShadowView: NSView {
+        private var lastSize: CGSize = .zero
+        private var lastCorners = RectangleCornerRadii()
+
+        override init(frame: NSRect) {
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.shadowColor = NSColor.black.cgColor
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        nonisolated override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func update(corners: RectangleCornerRadii, opacity: Double, radius: CGFloat, x: CGFloat, y: CGFloat) {
+            guard let layer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.shadowOpacity = Float(opacity)
+            layer.shadowRadius = radius
+            layer.shadowOffset = CGSize(width: x, height: -y)
+            let cornersChanged = corners != lastCorners
+            if cornersChanged {
+                lastCorners = corners
+                updatePath()
+            }
+            CATransaction.commit()
+        }
+
+        override func layout() {
+            super.layout()
+            if bounds.size != lastSize {
+                lastSize = bounds.size
+                updatePath()
+            }
+        }
+
+        private func updatePath() {
+            guard let layer, bounds.width > 0, bounds.height > 0 else { return }
+            let shape = UnevenRoundedRectangle(
+                topLeadingRadius: lastCorners.bottomLeading,
+                bottomLeadingRadius: lastCorners.topLeading,
+                bottomTrailingRadius: lastCorners.topTrailing,
+                topTrailingRadius: lastCorners.bottomTrailing,
+                style: .continuous)
+            layer.shadowPath = shape.path(in: bounds).cgPath
+        }
     }
 }
 
@@ -1563,6 +2067,13 @@ enum OverlayPanel {
     static let shadowX: CGFloat = 6
 }
 
+/// unobserved snapshot held by `OverlayPanelBackground` while hidden so space switches
+/// never subscribe or re-evaluate hidden overlay backdrops
+private final class OverlayBackdropSnapshot {
+    var spaces: [Space] = []
+    var position: Double = 0
+}
+
 /// the overlay sidebar's backdrop: the window's position-driven SpaceBackdrop
 /// clipped to the panel, so space transitions stay in lockstep with the window.
 /// beside a pinned sidebar it is that sidebar's own backdrop. never hit-tests
@@ -1572,37 +2083,60 @@ private struct OverlayPanelBackground: View {
     let width: CGFloat
     var pinned = false
     let windowWidth: CGFloat
+    var isVisible = true
+    @State private var snapshot = OverlayBackdropSnapshot()
+
+    private func resolvedBackdrop() -> ([Space], Double, Double) {
+        if isVisible {
+            let liveSpaces = tabManager.stripSpaces
+            let livePosition = tabManager.backdropPosition
+            snapshot.spaces = liveSpaces
+            snapshot.position = livePosition
+            return (liveSpaces, livePosition, glassShare(spaces: liveSpaces, position: livePosition))
+        }
+        return (snapshot.spaces, snapshot.position, 0)
+    }
 
     var body: some View {
-        let glass = glassShare(tabManager)
+        let (spaces, position, glass) = resolvedBackdrop()
         let onRight = layoutDirection == .rightToLeft
         let edge: Alignment = onRight ? .trailing : .leading
         // laid out left to right with the page side picked by hand: a mirrored clip
         // leaves the frost's page-side corners square
         let r = OverlayPanel.corner
-        let shape = UnevenRoundedRectangle(
-            topLeadingRadius: onRight ? r : 0, bottomLeadingRadius: onRight ? r : 0,
-            bottomTrailingRadius: onRight ? 0 : r, topTrailingRadius: onRight ? 0 : r, style: .continuous)
+        let corners = RectangleCornerRadii(
+            topLeading: onRight ? r : 0,
+            bottomLeading: onRight ? r : 0,
+            bottomTrailing: onRight ? 0 : r,
+            topTrailing: onRight ? 0 : r
+        )
+        let shape = UnevenRoundedRectangle(cornerRadii: corners, style: .continuous)
         SpaceBackdrop(
-            spaces: tabManager.stripSpaces, position: tabManager.backdropPosition,
-            overPage: !pinned, sidebarPinned: pinned)
+            spaces: spaces, position: position,
+            overPage: !pinned, sidebarPinned: pinned, isVisible: isVisible)
             .frame(width: max(windowWidth, width), alignment: edge)
             .frame(width: width, alignment: edge)
             .clipShape(shape)
             // the clip crops the substrate's glass rim, so a floating panel re-adds the lens at its shape
             .overlay {
-                if glass > 0, !pinned {
+                if glass > 0, !pinned, isVisible {
                     Rectangle().fill(.clear)
                         .glassEffect(.clear, in: shape)
                         .opacity(glass)
                         .allowsHitTesting(false)
                 }
             }
-            // gated to clear rather than branched, so the substrate's VEV stays
-            // mounted and never grey-flashes mid-slide
-            .shadow(
-                color: .black.opacity(OverlayPanel.shadowOpacity * (1 - glass)), radius: OverlayPanel.shadowRadius,
-                x: onRight ? -OverlayPanel.shadowX : OverlayPanel.shadowX, y: 0)
+            // gated to zero rather than branched, so the substrate's VEV stays
+            // mounted and never grey-flashes mid-slide; vector shadow path avoids
+            // per-frame offscreen glass rasterization
+            .background {
+                GlassShadowLayer(
+                    corners: corners,
+                    opacity: isVisible ? OverlayPanel.shadowOpacity * (1 - glass) : 0,
+                    radius: (isVisible && glass < 0.999) ? OverlayPanel.shadowRadius : 0,
+                    x: onRight ? -OverlayPanel.shadowX : OverlayPanel.shadowX,
+                    y: 0)
+            }
             .allowsHitTesting(false)
             .environment(\.layoutDirection, .leftToRight)
     }
@@ -1610,8 +2144,11 @@ private struct OverlayPanelBackground: View {
 
 /// the shown backdrop's glass share, 0...1, as SpaceBackdrop fades the floor and incoming spaces
 @MainActor private func glassShare(_ tabManager: TabManager) -> Double {
-    let spaces = tabManager.stripSpaces
-    let p = min(max(tabManager.backdropPosition, 0), Double(max(spaces.count - 1, 0)))
+    glassShare(spaces: tabManager.stripSpaces, position: tabManager.backdropPosition)
+}
+
+private func glassShare(spaces: [Space], position: Double) -> Double {
+    let p = min(max(position, 0), Double(max(spaces.count - 1, 0)))
     let floor = Int(p.rounded(.down)), frac = p - Double(floor)
     func isGlass(_ i: Int) -> Bool { spaces.indices.contains(i) && spaces[i].appearance.fill == .glass }
     return (isGlass(floor) ? 1 - frac : 0) + (isGlass(floor + 1) ? frac : 0)
@@ -1623,6 +2160,15 @@ private final class CardFrames {
     var contentFrame: CGRect = .zero
     /// inside the padding: maps the cursor into the rearrange/drop space
     var cardFrame: CGRect = .zero
+}
+
+/// non-visual hover, menu, and reveal-settle flags kept outside SwiftUI `@State`
+/// so toggling them never rebuilds `MainView.body`
+private final class OverlayTransientState {
+    var isOverlayHovered = false
+    var isMenuOpen = false
+    var overlayEntering = false
+    var lastSettledFlag: Bool?
 }
 
 /// a page out in the mini-player leaves its card empty: this says where it went

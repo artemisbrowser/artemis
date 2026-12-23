@@ -114,11 +114,11 @@ final class SidebarDragState {
     }
 }
 
-/// the favourites grid's balanced-row geometry, computed rather than read back
+/// the favourites grid's geometry, computed rather than read back
 /// from the reflowing tile frames: one source for the layout and the drag math
 struct EssentialsGridMath {
     /// at most this many favourites share a row
-    private static let maxPerRow = 5
+    private static let maxPerRow = 4
 
     var width: CGFloat
     var origin: CGPoint
@@ -126,14 +126,34 @@ struct EssentialsGridMath {
     var tileHeight: CGFloat
     var minTileWidth: CGFloat
 
-    /// the tile count for each row, top to bottom, for a grid of `count` tiles
-    func rowCounts(_ count: Int) -> [Int] {
-        guard count > 0, width > 0 else { return count > 0 ? [count] : [] }
-        let fit = max(1, min(Self.maxPerRow, Int((width + spacing) / (minTileWidth + spacing))))
+    /// how many tiles fit per row for a given width
+    static func columns(for width: CGFloat, spacing: CGFloat, minTileWidth: CGFloat) -> Int {
+        guard width > 0 else { return 1 }
+        return max(1, min(maxPerRow, Int((width + spacing) / (minTileWidth + spacing))))
+    }
+
+    /// the tile count for each row, top to bottom, for `count` tiles at an explicit `columns` cap
+    static func rowCounts(_ count: Int, columns: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        let fit = max(1, min(maxPerRow, columns))
+        if count <= fit { return [count] }
+        // when wide enough for 4 columns, fill full rows of 4 before placing remainder tiles
+        if fit == maxPerRow {
+            let fullRows = count / fit
+            let remainder = count % fit
+            return Array(repeating: fit, count: fullRows) + (remainder > 0 ? [remainder] : [])
+        }
         let rows = Int(ceil(Double(count) / Double(fit)))
         let base = count / rows
         let extra = count % rows
         return (0 ..< rows).map { base + ($0 < extra ? 1 : 0) }
+    }
+
+    /// the tile count for each row, top to bottom, for a grid of `count` tiles
+    func rowCounts(_ count: Int) -> [Int] {
+        guard count > 0, width > 0 else { return count > 0 ? [count] : [] }
+        let fit = Self.columns(for: width, spacing: spacing, minTileWidth: minTileWidth)
+        return Self.rowCounts(count, columns: fit)
     }
 
     /// width of a tile in a row that holds `n` of them

@@ -49,17 +49,10 @@ struct FolderRow: View {
 
     private var showsHover: Bool { isHovering && !dragInProgress }
 
-    /// every tab under it, nested folders included — the count the row shows and
+    /// every tab under it, nested folders included: the count the row shows and
     /// the one "Close N Tabs" acts on
-    private var tabCount: Int {
-        space.tabIDs(under: .folder(folder.id)).count
-    }
-
-    /// folded, with the tab you are on filed somewhere inside — the state the
-    /// row draws that tab for
-    private var holdsCurrentTab: Bool {
-        guard !folder.isExpanded, let selectedID else { return false }
-        return space.tabIDs(under: .folder(folder.id)).contains(selectedID)
+    private func tabIDs() -> [BrowserTab.ID] {
+        space.tabIDs(under: .folder(folder.id))
     }
 
     /// the folder's name, or the field that is renaming it — the same gesture as
@@ -98,8 +91,6 @@ struct FolderRow: View {
         // the hover panel would take the keyboard the moment it appeared
         onHoverChanged?(false)
     }
-
-    private var unread: Int { folder.live?.foldedUnread(of: folder, in: space) ?? 0 }
 
     private func refresh() {
         Task { await tabManager.refreshLive(folder, in: space) }
@@ -164,9 +155,13 @@ struct FolderRow: View {
     }
 
     var body: some View {
+        let folderTabIDs = tabIDs()
+        let count = folderTabIDs.count
+        let holdsCurrent = !folder.isExpanded && selectedID.map { folderTabIDs.contains($0) } == true
+        let unreadCount = folder.live?.foldedUnread(of: folder, in: space) ?? 0
         HStack(spacing: 6) {
             FolderMark(
-                open: folder.isExpanded ? 1 : 0, color: accent, marked: holdsCurrentTab)
+                open: folder.isExpanded ? 1 : 0, color: accent, marked: holdsCurrent)
             name
             Spacer(minLength: 4)
             if let problem = folder.live?.problemText {
@@ -182,11 +177,11 @@ struct FolderRow: View {
                     .accessibilityAddTraits(.isButton)
                     .accessibilityAction(named: "Refresh") { refresh() }
             }
-            if unread > 0 {
-                UnreadBadge(badge: .count(unread))
+            if unreadCount > 0 {
+                UnreadBadge(badge: .count(unreadCount))
             }
-            if tabCount > 0, FolderTabCount(rawValue: countStyleRaw) != FolderTabCount.none {
-                Text("\(tabCount)")
+            if count > 0, FolderTabCount(rawValue: countStyleRaw) != FolderTabCount.none {
+                Text("\(count)")
                     .font(.system(size: metrics.fontSize - 2, weight: .medium))
                     .foregroundStyle(ink.opacity(0.45))
                     .monospacedDigit()
@@ -210,7 +205,7 @@ struct FolderRow: View {
         .accessibilityLabel(folder.name)
         .accessibilityValue(
             [
-                "\(tabCount) tabs", unread > 0 ? UnreadBadge.spoken(.count(unread)) : nil,
+                "\(count) tabs", unreadCount > 0 ? UnreadBadge.spoken(.count(unreadCount)) : nil,
                 folder.isExpanded ? "expanded" : "collapsed", folder.live?.problemText,
             ].compactMap { $0 }.joined(separator: ", "))
         .accessibilityAddTraits([.isButton, .isHeader])

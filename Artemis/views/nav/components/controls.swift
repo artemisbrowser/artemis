@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+import AppKit
+import QuartzCore
 import SwiftUI
 import WebKit
 
@@ -11,13 +13,15 @@ import WebKit
 struct NavigationControls: View {
     @Environment(TabManager.self) private var tabManager
     var isCompact = false
+    /// at the narrowest sidebar step (160pt), hides Forward so Toggle, Back, and Reload never collide
+    var hideForward = false
     var onToggleSidebar: (() -> Void)? = nil
     @State private var backMenu = HistoryMenu(forward: false)
     @State private var forwardMenu = HistoryMenu(forward: true)
 
     var body: some View {
         let tab = tabManager.unlockedContentTab
-        let canGoForward = tab?.canGoForward == true
+        let canGoForward = !hideForward && tab?.canGoForward == true
 
         // back and forward share one capsule; forward only exists while there
         // is somewhere to go, and grows out of back rather than popping in
@@ -28,6 +32,8 @@ struct NavigationControls: View {
                     .opacity(canGoForward ? 1 : 0)
                     .scaleEffect(canGoForward ? 1 : 0.4)
                     .frame(width: canGoForward ? SidebarMetrics.glassSide : 0)
+                    .allowsHitTesting(canGoForward)
+                    .accessibilityHidden(!canGoForward)
             }
             .clipShape(.capsule)
             .chromeGlass(in: .capsule, interactive: true)
@@ -97,10 +103,14 @@ struct NavigationControls: View {
     private func reloadButton(_ tab: BrowserTab?, standalone: Bool) -> some View {
         let loading = tab?.isLoading == true
         return HoverIconButton(
-            loading ? "xmark" : "arrow.clockwise", size: loading ? 12 : 14,
-            boxSize: standalone ? 28 : SidebarMetrics.glassSide, enabled: tab?.url != nil, standalone: standalone
+            size: 14,
+            weight: .bold,
+            boxSize: standalone ? 28 : SidebarMetrics.glassSide,
+            enabled: tab?.url != nil,
+            standalone: standalone,
+            action: { reloadOrStop(tab) }
         ) {
-            reloadOrStop(tab)
+            ReloadGlyph(isLoading: loading)
         }
         .tooltip(loading ? "Stop loading" : "Reload", keys: loading ? [] : ["⌘", "R"])
     }
@@ -168,6 +178,7 @@ struct HoverIconButton<Icon: View>: View {
         Button(action: action) {
             icon
                 .font(.system(size: size, weight: weight))
+                .environment(\.hoverIconGlyphOpacity, enabled ? (isHovering ? 1 : 0.8) : 0.3)
                 .modifier(ChromeButtonFace(
                     isHovering: isHovering, enabled: enabled, standalone: standalone, boxSize: boxSize, inRow: inRow))
         }
@@ -177,6 +188,11 @@ struct HoverIconButton<Icon: View>: View {
             isHovering = hovering && enabled
         }
     }
+}
+
+private extension EnvironmentValues {
+    /// mirrors `ChromeButtonFace` glyph opacity for render-server Core Animation icon hosts
+    @Entry var hoverIconGlyphOpacity: Double = 0.8
 }
 
 /// "–" and "✕" as two bars sized for a 13pt semibold glyph: stacked flat they
@@ -208,5 +224,303 @@ struct MinusCrossGlyph: View {
             }
             return path
         }
+    }
+}
+
+/// reload glyph: resting `arrow.clockwise` that blur-morphs clockwise into a
+/// continuous 8-spoke radial spinner (480 deg/s) while loading, and sweeps
+/// clockwise back to upright 0 deg with zero overshoot when done
+private struct ReloadGlyph: View {
+    private static let outerDiameter: CGFloat = 20
+    private static let spokeLength: CGFloat = 4.25
+    private static let spokeThickness: CGFloat = 1.9
+    private static let spokeOffset: CGFloat = 7.875 // (r_inner 5.75 + r_outer 10) / 2
+    private static let steadyDegreesPerSecond: Double = 480
+    private static let morphDuration: Double = 0.32
+    private static let springDuration: Double = 0.50
+    private static let stopTailMilliseconds: Int = 380
+
+    @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
+    @Environment(\.chromeInk) private var ink
+    @Environment(\.hoverIconGlyphOpacity) private var glyphOpacity
+
+    let isLoading: Bool
+
+    @State private var spinAngle: Double = 0
+    @State private var spinnerVisible: Bool
+    @State private var stopTask: Task<Void, Never>?
+
+    init(isLoading: Bool) {
+        self.isLoading = isLoading
+        _spinnerVisible = State(initialValue: isLoading && !Motion.reduceMotion)
+    }
+
+    private var reduceMotion: Bool {
+        Motion.reduceMotion || accessibilityReduceMotion
+    }
+
+    private var morphAnimation: Animation {
+        reduceMotion ? Motion.fade : .easeInOut(duration: Self.morphDuration)
+    }
+
+    var body: some View {
+        ZStack {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 14, weight: .bold))
+                .scaleEffect(reduceMotion ? 1 : (isLoading ? 0.82 : 1))
+                .blur(radius: reduceMotion ? 0 : (isLoading ? 3.5 : 0))
+                .opacity(isLoading ? 0 : 1)
+                .animation(morphAnimation, value: isLoading)
+
+            loadingWheel
+                .scaleEffect(reduceMotion ? 1 : (isLoading ? 1 : 0.82))
+                .blur(radius: reduceMotion ? 0 : (isLoading ? 0 : 3.5))
+                .opacity(isLoading ? 1 : 0)
+                .animation(morphAnimation, value: isLoading)
+        }
+        .frame(width: Self.outerDiameter, height: Self.outerDiameter)
+        .rotationEffect(.degrees(reduceMotion ? 0 : spinAngle))
+        .onChange(of: isLoading) { _, loading in
+            handleLoadingChange(loading)
+        }
+        .onChange(of: reduceMotion) { _, reduced in
+            if reduced {
+                stopTask?.cancel()
+                stopTask = nil
+                spinnerVisible = false
+            } else if isLoading {
+                spinnerVisible = true
+            }
+        }
+        .onAppear {
+            if isLoading && !reduceMotion {
+                spinnerVisible = true
+            }
+        }
+        .onDisappear {
+            stopTask?.cancel()
+            stopTask = nil
+            spinnerVisible = false
+        }
+    }
+
+    private var loadingWheel: some View {
+        ReloadWheelLayerView(
+            diameter: Self.outerDiameter,
+            spokeLength: Self.spokeLength,
+            spokeThickness: Self.spokeThickness,
+            spokeOffset: Self.spokeOffset,
+            revolutionDuration: 360.0 / Self.steadyDegreesPerSecond,
+            isSpinning: spinnerVisible && !reduceMotion,
+            color: ink.opacity(glyphOpacity)
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func handleLoadingChange(_ loading: Bool) {
+        stopTask?.cancel()
+        stopTask = nil
+
+        guard !reduceMotion else {
+            spinnerVisible = false
+            return
+        }
+
+        if loading {
+            if !spinnerVisible {
+                spinnerVisible = true
+            }
+        } else if spinnerVisible {
+            stopTask = Task {
+                try? await Task.sleep(for: .milliseconds(Self.stopTailMilliseconds))
+                guard !Task.isCancelled else { return }
+                spinnerVisible = false
+            }
+        }
+
+        withAnimation(.spring(duration: Self.springDuration, bounce: 0)) {
+            spinAngle += 360
+        }
+    }
+}
+
+/// zero-main-thread-tick Core Animation 8-spoke radial spinner for `ReloadGlyph`
+private struct ReloadWheelLayerView: NSViewRepresentable {
+    let diameter: CGFloat
+    let spokeLength: CGFloat
+    let spokeThickness: CGFloat
+    let spokeOffset: CGFloat
+    let revolutionDuration: CFTimeInterval
+    let isSpinning: Bool
+    let color: Color
+
+    func makeNSView(context: Context) -> ReloadWheelHostView {
+        let view = ReloadWheelHostView(
+            diameter: diameter,
+            spokeLength: spokeLength,
+            spokeThickness: spokeThickness,
+            spokeOffset: spokeOffset,
+            revolutionDuration: revolutionDuration)
+        view.update(isSpinning: isSpinning, color: color, in: context.environment)
+        return view
+    }
+
+    func updateNSView(_ view: ReloadWheelHostView, context: Context) {
+        view.update(isSpinning: isSpinning, color: color, in: context.environment)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ReloadWheelHostView, context: Context) -> CGSize? {
+        CGSize(width: diameter, height: diameter)
+    }
+}
+
+private final class ReloadWheelHostView: NSView {
+    private static let spinAnimationKey = "reloadWheelSpin"
+    private static let disabledActions: [String: CAAction] = [
+        "path": NSNull(),
+        "bounds": NSNull(),
+        "position": NSNull(),
+        "fillColor": NSNull(),
+        "transform": NSNull(),
+        "contentsScale": NSNull(),
+    ]
+
+    private let diameter: CGFloat
+    private let spokeLength: CGFloat
+    private let spokeThickness: CGFloat
+    private let spokeOffset: CGFloat
+    private let revolutionDuration: CFTimeInterval
+    private let spokesLayer = CAShapeLayer()
+
+    private var isSpinning = false
+    private var lastResolvedColor: Color.Resolved?
+
+    init(
+        diameter: CGFloat,
+        spokeLength: CGFloat,
+        spokeThickness: CGFloat,
+        spokeOffset: CGFloat,
+        revolutionDuration: CFTimeInterval
+    ) {
+        self.diameter = diameter
+        self.spokeLength = spokeLength
+        self.spokeThickness = spokeThickness
+        self.spokeOffset = spokeOffset
+        self.revolutionDuration = revolutionDuration
+        super.init(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        setupLayer()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    nonisolated override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    private func setupLayer() {
+        guard let root = layer else { return }
+        root.masksToBounds = false
+
+        spokesLayer.actions = Self.disabledActions
+        spokesLayer.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+        spokesLayer.position = CGPoint(x: diameter / 2, y: diameter / 2)
+        spokesLayer.strokeColor = nil
+        spokesLayer.path = Self.buildSpokesPath(
+            diameter: diameter,
+            spokeLength: spokeLength,
+            spokeThickness: spokeThickness,
+            spokeOffset: spokeOffset)
+
+        root.addSublayer(spokesLayer)
+        updateContentsScale()
+    }
+
+    private static func buildSpokesPath(
+        diameter: CGFloat,
+        spokeLength: CGFloat,
+        spokeThickness: CGFloat,
+        spokeOffset: CGFloat
+    ) -> CGPath {
+        let path = CGMutablePath()
+        let center = diameter / 2
+        let cornerRadius = spokeThickness / 2
+        let spokeRect = CGRect(
+            x: -spokeThickness / 2,
+            y: spokeOffset - spokeLength / 2,
+            width: spokeThickness,
+            height: spokeLength)
+        let capsule = CGPath(
+            roundedRect: spokeRect,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil)
+        for index in 0..<8 {
+            let angle = CGFloat(index) * (.pi / 4)
+            let transform = CGAffineTransform(translationX: center, y: center).rotated(by: angle)
+            path.addPath(capsule, transform: transform)
+        }
+        return path
+    }
+
+    override func layout() {
+        super.layout()
+        if spokesLayer.superlayer !== layer {
+            layer?.addSublayer(spokesLayer)
+        }
+        spokesLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateContentsScale()
+        syncSpinAnimation()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateContentsScale()
+    }
+
+    private func updateContentsScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        layer?.contentsScale = scale
+        spokesLayer.contentsScale = scale
+    }
+
+    func update(isSpinning: Bool, color: Color, in environment: EnvironmentValues) {
+        let resolved = color.resolve(in: environment)
+        if resolved != lastResolvedColor {
+            lastResolvedColor = resolved
+            spokesLayer.fillColor = CGColor(
+                srgbRed: CGFloat(resolved.red),
+                green: CGFloat(resolved.green),
+                blue: CGFloat(resolved.blue),
+                alpha: CGFloat(resolved.opacity))
+        }
+        if self.isSpinning != isSpinning {
+            self.isSpinning = isSpinning
+            syncSpinAnimation()
+        } else if isSpinning, window != nil, spokesLayer.animation(forKey: Self.spinAnimationKey) == nil {
+            syncSpinAnimation()
+        }
+    }
+
+    private func syncSpinAnimation() {
+        guard isSpinning, window != nil else {
+            spokesLayer.removeAnimation(forKey: Self.spinAnimationKey)
+            return
+        }
+        guard spokesLayer.animation(forKey: Self.spinAnimationKey) == nil else { return }
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = CGFloat(0)
+        spin.toValue = -2 * CGFloat.pi
+        spin.duration = revolutionDuration
+        spin.repeatCount = .infinity
+        spin.isRemovedOnCompletion = false
+        spin.timingFunction = CAMediaTimingFunction(name: .linear)
+        spokesLayer.add(spin, forKey: Self.spinAnimationKey)
     }
 }
