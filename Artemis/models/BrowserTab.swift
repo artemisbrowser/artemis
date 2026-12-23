@@ -890,6 +890,10 @@ final class BrowserTab: NSObject, Identifiable {
         endPageTranslation()
         dropAgentUploads()
         guard let webView = madeWebView else { return }
+        if let artemis = webView as? ArtemisWebView {
+            artemis.loginKeys?.teardown()
+            artemis.loginKeys = nil
+        }
         Self.retiredPages.setObject(self, forKey: webView)
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
