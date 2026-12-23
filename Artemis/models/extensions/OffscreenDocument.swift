@@ -11,6 +11,8 @@ final class OffscreenDocument: NSObject, WKNavigationDelegate {
     private let webView: WKWebView
     private var outcome: Bool?
     private var waiters: [CheckedContinuation<Bool, Never>] = []
+    private var timeoutTask: Task<Void, Never>?
+    private var isClosed = false
 
     init(url: URL, configuration: WKWebViewConfiguration) {
         self.url = url
@@ -18,7 +20,7 @@ final class OffscreenDocument: NSObject, WKNavigationDelegate {
         super.init()
         webView.navigationDelegate = self
         webView.load(URLRequest(url: url))
-        Task { [weak self] in
+        timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(10))
             self?.finish(false)
         }
@@ -30,7 +32,27 @@ final class OffscreenDocument: NSObject, WKNavigationDelegate {
         return await withCheckedContinuation { waiters.append($0) }
     }
 
+    /// stops loading, detaches delegates, closes the underlying WebContent process,
+    /// and resumes any pending `loaded()` waiters
+    func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.removeFromSuperview()
+        let closeSelector = Selector(("_close"))
+        if webView.responds(to: closeSelector) {
+            webView.perform(closeSelector)
+        }
+        finish(false)
+    }
+
     private func finish(_ ok: Bool) {
+        timeoutTask?.cancel()
+        timeoutTask = nil
         guard outcome == nil else { return }
         outcome = ok
         waiters.forEach { $0.resume(returning: ok) }

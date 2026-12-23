@@ -19,6 +19,7 @@ final class BoostEditorHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     let webView: WKWebView
     private let language: String
     private var isReady = false
+    private var isClosed = false
     /// what the editor holds, as it last said or was last told
     private(set) var text: String
     var changed: (String) -> Void = { _ in }
@@ -42,19 +43,30 @@ final class BoostEditorHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
         webView.loadHTMLString(Self.page, baseURL: nil)
     }
 
-    /// the controller holds its handler strongly: without this the host never goes away
+    /// detaches the script message handler and delegates, and closes the underlying WebContent process
     func close() {
+        guard !isClosed else { return }
+        isClosed = true
+        isReady = false
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.handler)
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.removeFromSuperview()
+        let closeSelector = Selector(("_close"))
+        if webView.responds(to: closeSelector) {
+            webView.perform(closeSelector)
+        }
     }
 
     func set(_ new: String) {
-        guard new != text || !isReady else { return }
+        guard !isClosed, new != text || !isReady else { return }
         text = new
         push()
     }
 
     private func push() {
-        guard isReady else { return }
+        guard isReady, !isClosed else { return }
         webView.evaluateJavaScript("BoostEditor.set(\(Self.literal(language)), \(Self.literal(text)))")
     }
 
@@ -63,6 +75,7 @@ final class BoostEditorHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !isClosed else { return }
         isReady = true
         push()
     }
