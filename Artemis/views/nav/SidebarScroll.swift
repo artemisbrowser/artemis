@@ -55,11 +55,15 @@ final class SidebarScroll {
         observers.forEach(NotificationCenter.default.removeObserver)
         scrollView = view
         view.contentView.postsBoundsChangedNotifications = true
+        view.contentView.postsFrameChangedNotifications = true
         view.documentView?.postsFrameChangedNotifications = true
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: NSView.boundsDidChangeNotification, object: view.contentView, queue: .main) {
                 [weak self] _ in MainActor.assumeIsolated { self?.measure(scrolled: true) }
+            },
+            center.addObserver(forName: NSView.frameDidChangeNotification, object: view.contentView, queue: .main) {
+                [weak self] _ in MainActor.assumeIsolated { self?.measure(scrolled: false) }
             },
             center.addObserver(forName: NSView.frameDidChangeNotification, object: view.documentView, queue: .main) {
                 [weak self] _ in MainActor.assumeIsolated { self?.measure(scrolled: false) }
@@ -180,7 +184,7 @@ struct ScrollViewProbe: NSViewRepresentable {
 
         required init?(coder: NSCoder) { nil }
 
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        nonisolated override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()

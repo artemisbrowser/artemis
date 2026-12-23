@@ -7,7 +7,7 @@ import SwiftUI
 
 /// a tab row's position within the drag coordinate space
 private struct SidebarRowFrame: Equatable {
-    /// the entry the row draws — a split reports one frame per pane, all naming
+    /// the entry the row draws: a split reports one frame per pane, all naming
     /// their own tab, so the merge math still sees the panes individually
     let entry: SidebarEntry
     /// the folder (or section) the row is a child of, and how deep that sits
@@ -15,24 +15,11 @@ private struct SidebarRowFrame: Equatable {
     let section: SidebarSection
     let depth: Int
     let rect: CGRect
+    var token: UUID? = nil
 
     var tabID: BrowserTab.ID? {
         if case .tab(let id) = entry { return id }
         return nil
-    }
-}
-
-private struct SidebarRowFrameKey: PreferenceKey {
-    static let defaultValue: [SidebarRowFrame] = []
-    static func reduce(value: inout [SidebarRowFrame], nextValue: () -> [SidebarRowFrame]) {
-        value.append(contentsOf: nextValue())
-    }
-}
-
-private struct NewTabBoundaryKey: PreferenceKey {
-    static let defaultValue: CGFloat? = nil
-    static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
-        value = nextValue() ?? value
     }
 }
 
@@ -223,17 +210,42 @@ struct Sidebar: View, Equatable {
     @State private var pointerInTabs = false
     /// the space whose rule outlives its Tidy while the pointer stays over the tabs, so rows don't jump under it
     @State private var heldRule: Space.ID?
+    @State private var selectionBoxes = SpaceSelectionBoxes()
+    @State private var liveFlags = SpaceLiveFlags()
+    @State private var closeTracker = TabCloseTracker()
+    @State private var isAnimatingTabClose = false
+    @State private var closingShiftedIDs: Set<BrowserTab.ID> = []
+    @State private var closingSlidePitch: CGFloat = 0
+    @State private var closeSettleTask: Task<Void, Never>?
 
-    var width: Double = 250
+    var width: Double = WindowChrome.sidebarDefaultWidth
+    /// the discrete stepped Spaces sidebar width driven by `SidebarRigContent`
+    var spacesWidth: CGFloat? = nil
+    /// true when the Library side of the pager is active
+    var isLibraryWide: Bool = false
+    /// bumped when a cancelled docked Library close should finish unmounting
+    var libraryCancelTick: Int = 0
     /// the rig's width as its page-side edge heads, when a render-server mask draws that edge;
     /// the top row and bottom bar glide to it, while the frame stays as wide as the slide reaches
     var edgeWidth: CGFloat?
+    /// live discrete width & chrome thresholds driven by `BrowserShell`
+    var liveSidebarWidth: SidebarLiveWidth? = nil
+    /// notifies `MainView` once a Library close slide finishes resting in the render server
+    var onLibraryCloseRest: (() -> Void)? = nil
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.width == rhs.width && lhs.edgeWidth == rhs.edgeWidth }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.width == rhs.width
+            && lhs.spacesWidth == rhs.spacesWidth
+            && lhs.isLibraryWide == rhs.isLibraryWide
+            && lhs.libraryCancelTick == rhs.libraryCancelTick
+            && lhs.edgeWidth == rhs.edgeWidth
+            && lhs.liveSidebarWidth === rhs.liveSidebarWidth
+    }
 
-    /// below this width the toggle folds into the nav's … menu: where its box
-    /// would touch the nav group (lights 69 + gap + toggle + nav + 12 insets)
-    private var isCompact: Bool { width < 240 }
+    private var effectiveWidth: Double { Double(spacesWidth ?? CGFloat(width)) }
+
+    /// below this width traffic lights slide out and the toggle glides flush left
+    private var hidesTrafficLights: Bool { !showsToolbar && !tabsOnTop && effectiveWidth < 240 }
 
     /// the sidebar's own margin: how far its content sits from the panel edge.
     /// the leading side is exactly this; the trailing side is this *minus*
@@ -268,25 +280,46 @@ struct Sidebar: View, Equatable {
         #endif
         VStack(alignment: .leading, spacing: 10) {
             // top row sits on the traffic lights' line:
-            // sidebar toggle right of the lights, nav buttons right-aligned
-            HStack(spacing: 0) {
-                // the traffic lights, laid out here so they move with the
-                // sidebar (see TrafficLightMount); they sit 9pt into the mount,
-                // so −9 lands the close button at window x=12
-                TrafficLightMount()
-                    .frame(width: TrafficLightMount.width, height: TrafficLightMount.height)
-                    .padding(.leading, -9)
-                if !tabsOnTop, !isCompact || showsToolbar {
-                    // clears the zoom button by one light gap
-                    SidebarToggleButton()
-                        .padding(.leading, 9)
+            // traffic lights stay mounted for window/fullscreen plumbing and slide/fade out at narrow steps,
+            // letting the toggle glide flush left while Back and Reload remain visible
+            ZStack(alignment: .leading) {
+                Live {
+                    let hidesLights = !showsToolbar && !tabsOnTop && (liveSidebarWidth?.hidesTrafficLights ?? hidesTrafficLights)
+                    // the traffic lights, laid out here so they move with the
+                    // sidebar (see TrafficLightMount); they sit 9pt into the mount,
+                    // so leading 3pt inside the window-edge clip (-contentInset) lands
+                    // the close button at window x=12 and clips hidden lights cleanly at x=0
+                    TrafficLightMount(isHidden: hidesLights)
+                        .frame(width: TrafficLightMount.width, height: TrafficLightMount.height)
+                        .padding(.leading, 12 - 9)
+                        .offset(x: hidesLights ? -TrafficLightMount.slideDistance : 0)
+                        .opacity(hidesLights ? 0 : 1)
+                        .allowsHitTesting(!hidesLights)
+                        .animation(.spring(Motion.trafficLightSlideSpring), value: hidesLights)
                 }
-                Spacer(minLength: 0)
-                if !showsToolbar {
-                    NavigationControls(isCompact: isCompact) {
-                        tabManager.isSidebarCollapsed.toggle()
+                .frame(width: TrafficLightMount.width + 12, height: TrafficLightMount.height, alignment: .leading)
+                .clipped()
+                .padding(.leading, -Self.contentInset)
+
+                HStack(spacing: 0) {
+                    if !tabsOnTop {
+                        Live {
+                            let hidesLights = !showsToolbar && (liveSidebarWidth?.hidesTrafficLights ?? hidesTrafficLights)
+                            SidebarToggleButton()
+                                .offset(x: hidesLights ? 0 : TrafficLightMount.slideDistance)
+                                .animation(.spring(Motion.trafficLightSlideSpring), value: hidesLights)
+                        }
                     }
-                    .environment(\.layoutDirection, .leftToRight)
+                    Spacer(minLength: 0)
+                    if !showsToolbar {
+                        Live {
+                            let hideFwd = liveSidebarWidth?.hideForward ?? (effectiveWidth < 190)
+                            NavigationControls(isCompact: false, hideForward: hideFwd) {
+                                tabManager.isSidebarCollapsed.toggle()
+                            }
+                            .environment(\.layoutDirection, .leftToRight)
+                        }
+                    }
                 }
             }
             // glass buttons are url-bar tall, so their row is too, sitting
@@ -297,7 +330,7 @@ struct Sidebar: View, Equatable {
             // moves the window
             .background(WindowDragStrip().padding(.top, -BrowserToolbar.top).padding(.bottom, -Self.dragBarOverhang))
             .modifier(BlendedInk())
-            .modifier(EdgeRow(width: rowWidth, out: (edgeWidth ?? 0) > width))
+            .modifier(EdgeRow(width: rowWidth, out: (edgeWidth ?? 0) > effectiveWidth))
 
             // library and spaces as a two-page strip in its own host, slid in the render server
             // like the space pager. content widths are fixed, so as the sidebar widens to the
@@ -321,7 +354,10 @@ struct Sidebar: View, Equatable {
                 .environment(\.spaceAccent, tabManager.currentSpace.appearance.accent)
                 PagerHost(page: page, count: 2, width: geo.size.width, pitch: lib + Self.libraryGutter, followsSpaces: false, content: strip) {
                     isLibrarySliding = false
-                    if $0 == 1, !tabManager.isLibraryOpen { isLibraryMounted = false }
+                    if $0 == 1, !tabManager.isLibraryOpen {
+                        isLibraryMounted = false
+                        onLibraryCloseRest?()
+                    }
                 }
                 .frame(width: geo.size.width + 2 * bleed, height: geo.size.height + bleed)
                 .padding(.horizontal, -bleed)
@@ -330,6 +366,12 @@ struct Sidebar: View, Equatable {
             .onChange(of: tabManager.isLibraryOpen, initial: true) { _, open in
                 if open { isLibraryMounted = true }
                 DispatchQueue.main.async(execute: slideLibrary)
+            }
+            .onChange(of: libraryCancelTick) { _, _ in
+                if !tabManager.isLibraryOpen, !isLibraryWide, !isLibrarySliding {
+                    isLibraryMounted = false
+                    onLibraryCloseRest?()
+                }
             }
             .frame(maxHeight: .infinity)
             .overlay { folderPeekOverlay.environment(\.layoutDirection, .leftToRight) }
@@ -352,7 +394,7 @@ struct Sidebar: View, Equatable {
                 bottomBar
             }
             .modifier(BlendedInk())
-            .modifier(EdgeRow(width: rowWidth, out: (edgeWidth ?? 0) > width))
+            .modifier(EdgeRow(width: rowWidth, out: (edgeWidth ?? 0) > effectiveWidth))
         }
         // one coordinate space over favourites, tabs and the space icons: every
         // drag frame is reported into it, and the ghost and insertion line draw in it.
@@ -372,6 +414,11 @@ struct Sidebar: View, Equatable {
             drag.onMove = { [weak scroll, weak drag] point in
                 scroll?.follow(point) { if let drag { drag.location = drag.location } }
             }
+        }
+        .onDisappear {
+            drag.onMove = nil
+            closeSettleTask?.cancel()
+            closeSettleTask = nil
         }
         .onChange(of: tabManager.renamingTab) { _, tab in
             if let tab {
@@ -397,12 +444,9 @@ struct Sidebar: View, Equatable {
         .padding(.top, BrowserToolbar.top)
         .padding(.bottom, 10)
         .background {
-            GeometryReader { proxy in
+            if liveSidebarWidth?.isResizing != true {
                 Color.clear
-                    .onAppear {
-                        drag.sidebarFrame = proxy.frame(in: .global)
-                    }
-                    .onChange(of: proxy.frame(in: .global)) { _, f in
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { f in
                         drag.sidebarFrame = f
                     }
             }
@@ -560,29 +604,74 @@ struct Sidebar: View, Equatable {
 
     /// the full tab area: pinned section, divider, New Tab, today section. a
     /// neighbour's panel is the same view, so it becomes live without a rebuild;
-    /// only the live one reports frames and pointer to the shared state
-    private func tabArea(_ space: Space, live: Bool) -> some View {
-        let selectedID = live ? tabManager.selectedTabID : tabManager.shownPage(in: space)?.id
+    /// only the live one reports frames and pointer to the shared state.
+    /// Per-row selection flags keep tab switches scoped to the two changed rows.
+    private func tabArea(_ space: Space, liveFlag: PanelLiveFlag) -> some View {
+        let selectionBox = selectionBoxes.box(for: space.id)
+        let pinnedRows = space.pinnedCollapsed ? [] : space.rows(in: .pinned)
+        let todayRows = space.rows(in: .today)
         let tidies = tabManager.kind == .main && space.looseTodayCount >= TabManager.sortOfferCount
+        let closeUpdate: TabCloseTracker.StepResult
+        if let cached = closeTracker.fastMatch(
+            spaceID: space.id,
+            pinnedRows: pinnedRows,
+            todayRows: todayRows,
+            pinnedCollapsed: space.pinnedCollapsed,
+            folders: space.folders,
+            rowHeight: metrics.rowHeight
+        ) {
+            closeUpdate = cached
+            if selectionBox.tabFlagCount > space.tabs.count
+                || selectionBox.splitFlagCount > space.splitGroups.count
+            {
+                selectionBox.prune(
+                    liveTabIDs: Set(space.tabs.map(\.id)),
+                    liveSplitIDs: Set(space.splitGroups.map(\.id))
+                )
+            }
+        } else {
+            let allSpaceTabIDs = Set(space.tabs.map(\.id))
+            selectionBox.prune(
+                liveTabIDs: allSpaceTabIDs,
+                liveSplitIDs: Set(space.splitGroups.map(\.id))
+            )
+            closeUpdate = closeTracker.observe(
+                spaceID: space.id,
+                live: liveFlag.isLiveSnapshot,
+                pinned: pinnedRows.map { rowSnapshot(for: $0) },
+                today: todayRows.map { rowSnapshot(for: $0) },
+                allSpaceTabIDs: allSpaceTabIDs,
+                allSpaceFolderIDs: Set(space.folders.map(\.id)),
+                pinnedCollapsed: space.pinnedCollapsed,
+                expandedFolders: Set(space.folders.filter(\.isExpanded).map(\.id)),
+                isDragging: drag.isDragging,
+                tabSpacing: metrics.tabSpacing
+            )
+        }
         return ScrollView {
             VStack(spacing: metrics.tabSpacing) {
                 if !space.pinnedCollapsed {
-                    ForEach(space.rows(in: .pinned)) { row in
-                        liveRow(row, in: space, selectedID: selectedID)
+                    ForEach(pinnedRows) { row in
+                        liveRow(row, in: space, selectionBox: selectionBox, liveFlag: liveFlag)
                             .zIndex(-Double(row.depth))
-                            .transition(row.depth > 0 ? .folderUnfurl : .identity)
+                            .transition(.tabRowRemoval(
+                                fullHeight: metrics.rowHeight,
+                                spacing: metrics.tabSpacing,
+                                insertion: row.depth > 0 ? .folderUnfurl : .identity,
+                                baseZIndex: -Double(row.depth)
+                            ))
                     }
                 }
 
                 // with no pinned tabs the rule is there only to carry Tidy, which a Line header carries instead
-                if !space.pinnedTabs.isEmpty || headerStyle != .line && (tidies || live && heldRule == space.id) {
+                if !space.pinnedTabs.isEmpty || headerStyle != .line && (tidies || liveFlag.isLiveSnapshot && heldRule == space.id) {
                     HStack(spacing: 0) {
                         SectionRule()
                             // the only mark between pinned and today tabs, so VoiceOver hears it as a heading
                             .accessibilityElement()
                             .accessibilityLabel("Today")
                             .accessibilityAddTraits(.isHeader)
-                        if live, tidies {
+                        if liveFlag.isLiveSnapshot, tidies {
                             TidyOffer().transition(.opacity.combined(with: .scale(scale: 0.8)))
                         }
                     }
@@ -597,23 +686,32 @@ struct Sidebar: View, Equatable {
                 NewTabRow(suppressHover: drag.isDragging)
                     .background(boundaryReader)
 
-                ForEach(space.rows(in: .today)) { row in
-                    liveRow(row, in: space, selectedID: selectedID)
-                        .zIndex(-Double(row.depth))
-                        .transition(row.depth > 0 ? .folderUnfurl : .identity)
+                VStack(spacing: metrics.tabSpacing) {
+                    ForEach(todayRows) { row in
+                        liveRow(row, in: space, selectionBox: selectionBox, liveFlag: liveFlag)
+                            .zIndex(-Double(row.depth))
+                            .transition(.tabRowRemoval(
+                                fullHeight: metrics.rowHeight,
+                                spacing: metrics.tabSpacing,
+                                insertion: row.depth > 0 ? .folderUnfurl : .identity,
+                                baseZIndex: -Double(row.depth)
+                            ))
+                    }
                 }
+                .animation(Motion.tabRemove, value: closeUpdate.todayRemoveGen)
             }
+            .animation(Motion.tabRemove, value: closeUpdate.pinnedRemoveGen)
             .background {
-                if live { ScrollViewProbe(scroll: scroll) }
+                LivePanelOnly { ScrollViewProbe(scroll: scroll) }
             }
         }
         .onHover { inside in
-            guard live else { return }
+            guard liveFlag.isLiveSnapshot else { return }
             pointerInTabs = inside
             if !inside { heldRule = nil }
         }
         .onChange(of: tidies) { _, due in
-            if live, !due { heldRule = pointerInTabs ? space.id : nil }
+            if liveFlag.isLiveSnapshot, !due { heldRule = pointerInTabs ? space.id : nil }
         }
         // the scroll view clips too: it is wider than its rows by the glass's bleed
         .contentMargins(.horizontal, RowHighlight.glassBleed, for: .scrollContent)
@@ -633,7 +731,7 @@ struct Sidebar: View, Equatable {
         // menus still win
         .contentShape(Rectangle())
         .onContinuousHover(coordinateSpace: .named(Self.contentSpace)) { phase in
-            if live, case .active(let point) = phase { menuPoint.value = point }
+            if liveFlag.isLiveSnapshot, case .active(let point) = phase { menuPoint.value = point }
         }
         .contextMenu { sidebarMenu }
         // a link dragged in from a page or another app becomes a tab where it
@@ -661,18 +759,12 @@ struct Sidebar: View, Equatable {
         // the tab list's bounds in the shared space, so the insertion line spans
         // the right width when a favourite (with no row frame) is dragged in
         .background {
-            if live {
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear {
-                            measured.tabContentRect = proxy.frame(in: .named(Self.contentSpace))
-                            scroll.track = measured.tabContentRect
-                        }
-                        .onChange(of: proxy.frame(in: .named(Self.contentSpace))) { _, f in
-                            measured.tabContentRect = f
-                            scroll.track = measured.tabContentRect
-                        }
-                }
+            LivePanelOnly {
+                Color.clear
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: { f in
+                        measured.tabContentRect = f
+                        scroll.track = f
+                    }
             }
         }
         // a hairline under the header, fading in once tabs scroll beneath it; a line header is one already
@@ -680,7 +772,78 @@ struct Sidebar: View, Equatable {
             SectionRule()
                 .opacity(scrolledSpaces.contains(space.id) && !(headerStyle == .line && tabManager.kind == .main) ? 1 : 0)
         }
-        .environment(\.isLivePanel, live)
+        .background {
+            SelectionSyncDriver(space: space, liveFlag: liveFlag, box: selectionBox)
+        }
+        .onChange(of: closeUpdate.totalGen) { _, _ in
+            guard liveFlag.isLiveSnapshot else { return }
+            syncCloseAnimationState(
+                shiftedIDs: closeTracker.activeShiftedIDs,
+                pitch: closeTracker.activeMaxPitch
+            )
+        }
+        .environment(\.panelLiveFlag, liveFlag)
+    }
+
+    private func rowSnapshot(for row: SidebarRow) -> TabCloseTracker.RowSnapshot {
+        let folderID: TabFolder.ID? =
+            if case .folder(let folder) = row.kind { folder.id } else { nil }
+        return TabCloseTracker.RowSnapshot(
+            id: row.id,
+            tabIDs: row.tabs.map(\.id),
+            folderID: folderID,
+            height: metrics.rowHeight
+        )
+    }
+
+    private func initialSlideY(for tabID: BrowserTab.ID, liveFlag: PanelLiveFlag) -> CGFloat {
+        guard liveFlag.isLiveSnapshot else { return 0 }
+        return closeTracker.activeSlide(for: tabID)
+    }
+
+    private func closeTab(_ tab: BrowserTab, in space: Space) {
+        let willRemoveRow = !(tab.isPinned && tab.pendingURL == nil)
+        if willRemoveRow && !drag.isDragging {
+            let section: SidebarSection = tab.isPinned ? .pinned : .today
+            let rows = section == .pinned ? (space.pinnedCollapsed ? [] : space.rows(in: .pinned)) : space.rows(in: .today)
+            var foundTarget = false
+            var slides: [BrowserTab.ID: CGFloat] = [:]
+            let pitch = metrics.rowHeight + metrics.tabSpacing
+            for row in rows {
+                if row.tabs.contains(where: { $0.id == tab.id }) {
+                    foundTarget = true
+                    continue
+                }
+                if foundTarget {
+                    for rowTab in row.tabs {
+                        slides[rowTab.id] = pitch
+                    }
+                }
+            }
+            if !slides.isEmpty {
+                closeTracker.armManualClose(shiftedIDs: Set(slides.keys), pitch: pitch, slideByTabID: slides)
+                syncCloseAnimationState(shiftedIDs: Set(slides.keys), pitch: pitch)
+            }
+        }
+        withAnimation(Motion.tabRemove) {
+            tabManager.closeRow(tab)
+        }
+    }
+
+    private func syncCloseAnimationState(shiftedIDs: Set<BrowserTab.ID>, pitch: CGFloat) {
+        isAnimatingTabClose = true
+        closingShiftedIDs = shiftedIDs
+        closingSlidePitch = pitch
+        closeSettleTask?.cancel()
+        let settleMS = Int(Motion.tabRemoveSpring.settlingDuration * 1000) + 40
+        closeSettleTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(settleMS))
+            guard !Task.isCancelled else { return }
+            closeTracker.clearExpired(force: true)
+            isAnimatingTabClose = false
+            closingShiftedIDs.removeAll()
+            closingSlidePitch = 0
+        }
     }
 
     /// right-clicking the sidebar where no row is: the other way a folder is
@@ -748,13 +911,18 @@ struct Sidebar: View, Equatable {
     private func indent(_ depth: Int) -> CGFloat { CGFloat(depth) * Self.folderIndent }
 
     private func draggableRow(
-        _ tab: BrowserTab, in row: SidebarRow, selectedID: BrowserTab.ID?
+        _ tab: BrowserTab, in row: SidebarRow, in space: Space, selectionBox: TabSelectionBox, liveFlag: PanelLiveFlag
     ) -> some View {
         let folder: TabFolder? =
-            if case .folder(let id) = row.container { tabManager.currentSpace.folder(id) } else { nil }
-        return TabRow(
-            tab: tab, isSelected: tab.id == selectedID,
-            dragInProgress: drag.isDragging, folder: folder?.name, liveFolder: folder?.live
+            if case .folder(let id) = row.container { space.folder(id) } else { nil }
+        return ObservedTabRow(
+            flag: selectionBox.tabFlag(for: tab.id),
+            tab: tab,
+            dragInProgress: drag.isDragging,
+            folder: folder?.name,
+            liveFolder: folder?.live,
+            initialSlideY: initialSlideY(for: tab.id, liveFlag: liveFlag),
+            onClose: { target in closeTab(target, in: space) }
         )
         // source slot stays in place, dimmed, while it's being dragged
         .opacity(drag.tab?.id == tab.id ? 0.6 : 1)
@@ -765,40 +933,43 @@ struct Sidebar: View, Equatable {
 
     private func rowFrameReporter(_ entry: SidebarEntry, in row: SidebarRow) -> some View {
         LivePanelOnly {
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: SidebarRowFrameKey.self,
-                    value: [
-                        SidebarRowFrame(
-                            entry: entry, container: row.container, section: row.section,
-                            depth: row.depth, rect: proxy.frame(in: .named(Self.contentSpace)))
-                    ])
-            }
+            RowFrameReporterView(
+                entry: entry,
+                container: row.container,
+                section: row.section,
+                depth: row.depth,
+                isGated: isAnimatingTabClose || closeTracker.isGatingFrames || liveSidebarWidth?.isResizing == true,
+                measured: measured
+            )
         }
     }
 
     /// a live tab-list entry: a folder header, a draggable row, a split's merged
-    /// segment row, or — while a dragged tab dwells over a single tab — the merge
+    /// segment row, or, while a dragged tab dwells over a single tab, the merge
     /// preview (the tab shrunk to one half, a grey drop highlight on the other)
     @ViewBuilder
-    private func liveRow(_ row: SidebarRow, in space: Space, selectedID: BrowserTab.ID?) -> some View {
+    private func liveRow(_ row: SidebarRow, in space: Space, selectionBox: TabSelectionBox, liveFlag: PanelLiveFlag) -> some View {
         switch row.kind {
         case .folder(let folder):
-            FolderRow(
-                space: space, selectedID: selectedID, folder: folder, isDropTarget: folderTarget == folder.id,
+            ObservedFolderRow(
+                space: space,
+                selectionBox: selectionBox,
+                folder: folder,
+                isDropTarget: folderTarget == folder.id,
                 dragInProgress: drag.isDragging,
-                onHoverChanged: { setFolderPeek(folder, visible: $0) })
-                .opacity(drag.folder?.id == folder.id ? 0.6 : 1)
-                .background { rowFrameReporter(.folder(folder.id), in: row) }
-                .padding(.leading, indent(row.depth))
-                .gesture(folderDragGesture(folder))
+                onHoverChanged: { setFolderPeek(folder, visible: $0) }
+            )
+            .opacity(drag.folder?.id == folder.id ? 0.6 : 1)
+            .background { rowFrameReporter(.folder(folder.id), in: row) }
+            .padding(.leading, indent(row.depth))
+            .gesture(folderDragGesture(folder))
         case .tab(let tab):
             if let merge, merge.targetID == tab.id,
                 tabManager.currentSpace.splitGroup(containing: tab.id) == nil
             {
                 mergePreviewRow(tab, in: row, side: merge.side)
             } else {
-                draggableRow(tab, in: row, selectedID: selectedID)
+                draggableRow(tab, in: row, in: space, selectionBox: selectionBox, liveFlag: liveFlag)
             }
         case .group(let group, let members):
             // the grey gap is a merge (another tab coming in) or a lift (a pane of
@@ -808,7 +979,9 @@ struct Sidebar: View, Equatable {
             let gap = liftedHere != nil
                 ? liftSlot
                 : merge.flatMap { group.contains($0.targetID) ? $0.insertIndex : nil }
-            liveSplitRow(group: group, members: members, insertIndex: gap, in: row)
+            ObservedSplitRow(flag: selectionBox.splitFlag(for: group.id)) { isShown in
+                liveSplitRow(group: group, members: members, insertIndex: gap, isShown: isShown, in: row)
+            }
         }
     }
 
@@ -816,12 +989,11 @@ struct Sidebar: View, Equatable {
     /// flush with hairline dividers. a quick drag moves the whole split, a
     /// press-and-hold lifts one pane out, a click re-opens it
     private func liveSplitRow(
-        group: SplitGroup, members allMembers: [BrowserTab], insertIndex: Int?, in row: SidebarRow
+        group: SplitGroup, members allMembers: [BrowserTab], insertIndex: Int?, isShown: Bool, in row: SidebarRow
     ) -> some View {
         // a lifted pane leaves the row (it floats as the ghost); the segments
         // still slide, their identities being tab ids
         let members = allMembers.filter { $0.id != liftedPaneID }
-        let isShown = tabManager.displayedSplitGroup?.id == group.id
         let pills = isShown || insertIndex != nil
         let groupDragging = drag.group?.id == group.id
         let control = splitControl(group, members: allMembers)
@@ -1208,11 +1380,7 @@ struct Sidebar: View, Equatable {
 
     private var boundaryReader: some View {
         LivePanelOnly {
-            GeometryReader { proxy in
-                Color.clear.preference(
-                    key: NewTabBoundaryKey.self,
-                    value: proxy.frame(in: .named(Self.contentSpace)).midY)
-            }
+            BoundaryReporterView(measured: measured)
         }
     }
 
@@ -1622,7 +1790,7 @@ struct Sidebar: View, Equatable {
     /// the content column's fixed width with the library closed: exactly what the
     /// margins leave, so rows don't re-truncate while the sidebar animates
     private var baseContentWidth: CGFloat {
-        Self.contentWidth(sidebarWidth: width, rim: edgeInset, collapsed: isSidebarCollapsed)
+        Self.contentWidth(sidebarWidth: effectiveWidth, rim: edgeInset, collapsed: isSidebarCollapsed)
     }
 
     /// static so the suite can check the content fits between the margins
@@ -1631,7 +1799,7 @@ struct Sidebar: View, Equatable {
     }
     /// fixed, so the list doesn't reflow while the sidebar animates to the Library's width
     private var libraryContentWidth: CGFloat {
-        Self.contentWidth(sidebarWidth: LibrarySidebar.width(over: width), rim: edgeInset, collapsed: isSidebarCollapsed)
+        Self.contentWidth(sidebarWidth: LibrarySidebar.width(over: effectiveWidth), rim: edgeInset, collapsed: isSidebarCollapsed)
     }
 
     /// the normal sidebar contents — url field, fixed favourites, and the space
@@ -1659,18 +1827,25 @@ struct Sidebar: View, Equatable {
     }
 
     private func favouritesGrid(_ tabs: [BrowserTab]) -> some View {
-        EssentialsGrid(
+        let gridWidth = baseContentWidth
+        let targetCols = EssentialsGridMath.columns(
+            for: gridWidth, spacing: metrics.tabSpacing, minTileWidth: metrics.essentialTileMin)
+        return EssentialsGrid(
             tabs: tabs,
             previewIndex: essentialZoneActive ? essentialDropIndex : nil,
             hiddenID: drag.fromEssentials ? drag.tab?.id : nil,
-            dragActive: drag.isDragging)
+            dragActive: drag.isDragging,
+            availableWidth: gridWidth,
+            targetColumns: targetCols,
+            liveSidebarWidth: liveSidebarWidth)
             .modifier(BlendedInk())
             .environment(\.layoutDirection, .leftToRight)
             .background {
-                GeometryReader { proxy in
+                if liveSidebarWidth?.isResizing != true {
                     Color.clear
-                        .onAppear { measured.essentialsFrame = proxy.frame(in: .named(Self.contentSpace)) }
-                        .onChange(of: proxy.frame(in: .named(Self.contentSpace))) { _, f in measured.essentialsFrame = f }
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.contentSpace)) } action: { f in
+                            measured.essentialsFrame = f
+                        }
                 }
             }
     }
@@ -1686,35 +1861,20 @@ struct Sidebar: View, Equatable {
     /// a space's header and tab list. The current space's is live (drag to
     /// reorder, selection, rename, edit); a neighbour's is the same tab list,
     /// parked, so switching only changes which one is interactive
-    private func panel(_ space: Space, live: Bool) -> some View {
+    private func panel(_ space: Space, liveFlag: PanelLiveFlag) -> some View {
         VStack(alignment: .leading, spacing: metrics.headerToTabsGap) {
-            if live {
-                SpaceHeader(space: space)
-                    // track the header's position so a drag pulled up past it can open
-                    // the (empty) favourites drop zone
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear
-                                .onAppear { measured.spaceHeaderRect = proxy.frame(in: .named(Self.contentSpace)) }
-                                .onChange(of: proxy.frame(in: .named(Self.contentSpace))) { _, f in
-                                    measured.spaceHeaderRect = f
-                                }
-                        }
-                    }
-            } else {
-                ParkedSpaceHeader(space: space)
-            }
+            PanelSpaceHeaderSlot(space: space, liveFlag: liveFlag, measured: measured)
             if SpaceLock.shared.isLocked(space) {
                 LockedTabsNote(space: space)
             } else {
-                tabArea(space, live: live)
+                tabArea(space, liveFlag: liveFlag)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .environment(\.chromeInk, live ? ink : space.appearance.chromeInk)
-        .environment(\.spaceAccent, live ? tabManager.currentSpace.appearance.accent : space.appearance.accent)
+        .environment(\.chromeInk, space.appearance.chromeInk)
+        .environment(\.spaceAccent, space.appearance.accent)
         .environment(\.layoutDirection, .leftToRight)
-        .accessibilityHidden(!live)
+        .modifier(PanelLiveInteractionModifier(liveFlag: liveFlag))
     }
 
     /// space switching as a filmstrip: every built space side by side, scrolled
@@ -1727,20 +1887,28 @@ struct Sidebar: View, Equatable {
             let slots = tabManager.stripSpaces.enumerated().filter {
                 !PerfFlags.windowsFilmstripPanels || built.contains($0.offset)
             }
+            let selectedID = tabManager.selectedSpaceID
             let strip = ZStack(alignment: .topLeading) {
                 ForEach(slots, id: \.element.id) { i, space in
-                    let live = space.id == tabManager.selectedSpaceID
-                    PanelSlot(space: space, live: live) { panel(space, live: live) }
+                    let flag = liveFlags.flag(for: space.id, initiallyLive: space.id == selectedID)
+                    PanelSlot(
+                        space: space,
+                        liveFlag: flag,
+                        headerStyle: headerStyle,
+                        folderTarget: folderTarget,
+                        merge: merge,
+                        liftedPaneID: liftedPaneID,
+                        liftSlot: liftSlot,
+                        hoveredSplitID: hoveredSplitID,
+                        isAnimatingTabClose: isAnimatingTabClose,
+                        closingShiftedIDs: closingShiftedIDs,
+                        closingSlidePitch: closingSlidePitch
+                    ) { panel(space, liveFlag: flag) }
                         .equatable()
                         .frame(width: w)
                         .offset(x: CGFloat(i) * pitch)
-                        .allowsHitTesting(live)
                 }
             }
-            // parked panels report nothing, so this is the live panel's geometry, and
-            // an empty or locked space clears what the last one left
-            .onPreferenceChange(SidebarRowFrameKey.self) { measured.rowFrames = $0 }
-            .onPreferenceChange(NewTabBoundaryKey.self) { measured.newTabBoundaryY = $0 }
             Group {
                 if PerfFlags.slidesPagerInLayer {
                     PagerHost(page: currentIndex, count: tabManager.stripSpaces.count, width: w, pitch: pitch, followsSpaces: true, content: strip)
@@ -1752,6 +1920,13 @@ struct Sidebar: View, Equatable {
                         .frame(width: w, height: geo.size.height, alignment: .topLeading)
                         .clippedPastSides()
                 }
+            }
+            .onChange(of: selectedID, initial: true) { _, next in
+                liveFlags.update(selectedSpaceID: next)
+                let liveSpaceIDs = Set(tabManager.stripSpaces.map(\.id))
+                liveFlags.prune(liveSpaceIDs: liveSpaceIDs)
+                selectionBoxes.prune(liveSpaceIDs: liveSpaceIDs)
+                closeTracker.prune(liveSpaceIDs: liveSpaceIDs)
             }
             .onAppear {
                 panelWidth = w
@@ -1953,11 +2128,14 @@ struct Sidebar: View, Equatable {
     /// an open undone before this ran starts no slide, so a strip at rest unmounts here
     private func slideLibrary() {
         guard isLibrarySlidIn != tabManager.isLibraryOpen else {
-            if !isLibrarySlidIn, !isLibrarySliding { isLibraryMounted = false }
+            if !isLibrarySlidIn, !isLibrarySliding {
+                isLibraryMounted = false
+                onLibraryCloseRest?()
+            }
             return
         }
         isLibrarySliding = true
-        withAnimation(Motion.panel) { isLibrarySlidIn = tabManager.isLibraryOpen }
+        withAnimation(Motion.library) { isLibrarySlidIn = tabManager.isLibraryOpen }
     }
 
     private var bottomBar: some View {
@@ -2425,6 +2603,10 @@ struct TabRow: View {
     var folder: String?
     /// the live folder holding the row's tab, which marks it while it's new
     var liveFolder: LiveFolder?
+    /// upward slide offset applied to a newly mounted `LitPane` after a tab close above it
+    var initialSlideY: CGFloat = 0
+    /// optional close callback wired by `Sidebar` for animated row removal
+    var onClose: ((BrowserTab) -> Void)? = nil
     @State private var isHovering = false
     @State private var iconHovering = false
     @State private var textHovering = false
@@ -2617,7 +2799,7 @@ struct TabRow: View {
         // the column taller while it's showing, and the row must not grow with
         // it (the same reason the off-pinned row is a fixed height)
         .frame(height: metrics.rowHeight)
-        .background(RowHighlight(opacity: highlightOpacity, isSelected: isSelected))
+        .background(RowHighlight(opacity: highlightOpacity, isSelected: isSelected, initialSlideY: initialSlideY))
         .overlay { if tab.isDevPage { HazardEdge() } }
         // hover, selection and multi-select all land in one number, so one
         // animation covers them; the split row already eases its own
@@ -2685,7 +2867,7 @@ struct TabRow: View {
         }
         // focused: a single continuous highlight across the whole row, like a
         // normal tab — sits behind the (now transparent) per-zone highlights
-        .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected))
+        .background(RowHighlight(opacity: isSelected ? 0.22 : 0, isSelected: isSelected, initialSlideY: initialSlideY))
         .animation(Motion.hover, value: isSelected)
         .overlay { if tab.isDevPage { HazardEdge() } }
         // slash centred near the seam (favicon square is rowHeight wide). hovering
@@ -2858,7 +3040,7 @@ struct TabRow: View {
                 let keepsPin = tab.isPinned && tab.pendingURL == nil
                 // one button for both, so the – can turn into the ✕ in place
                 HoverIconButton(boxSize: metrics.closeBoxSize, inRow: true) {
-                    tabManager.closeRow(tab)
+                    if let onClose { onClose(tab) } else { tabManager.closeRow(tab) }
                 } icon: {
                     MinusCrossGlyph(isCross: !keepsPin)
                 }
@@ -3197,11 +3379,350 @@ private struct RowAnchor: NSViewRepresentable {
 }
 
 private final class SidebarGeometry {
-    var rowFrames: [SidebarRowFrame] = []
+    var rowFramesByKey: [SidebarEntry: SidebarRowFrame] = [:]
+    var rowFrames: [SidebarRowFrame] { Array(rowFramesByKey.values) }
     var essentialsFrame: CGRect = .zero
     var tabContentRect: CGRect = .zero
     var spaceHeaderRect: CGRect = .zero
     var newTabBoundaryY: CGFloat?
+    var newTabBoundaryToken: UUID?
+}
+
+/// O(1) row-frame updater replacing permanent GeometryReader + PreferenceKey reductions
+private struct RowFrameReporterView: View {
+    let entry: SidebarEntry
+    let container: SidebarContainer
+    let section: SidebarSection
+    let depth: Int
+    let isGated: Bool
+    let measured: SidebarGeometry
+    @State private var token = UUID()
+
+    private struct Metadata: Equatable {
+        let container: SidebarContainer
+        let section: SidebarSection
+        let depth: Int
+    }
+
+    var body: some View {
+        let meta = Metadata(container: container, section: section, depth: depth)
+        if !isGated {
+            Color.clear
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named(SidebarDragState.contentSpace))
+                } action: { rect in
+                    measured.rowFramesByKey[entry] = SidebarRowFrame(
+                        entry: entry, container: container, section: section,
+                        depth: depth, rect: rect, token: token)
+                }
+                .onChange(of: meta) { _, next in
+                    if let existing = measured.rowFramesByKey[entry], existing.token == token {
+                        measured.rowFramesByKey[entry] = SidebarRowFrame(
+                            entry: entry, container: next.container, section: next.section,
+                            depth: next.depth, rect: existing.rect, token: token)
+                    }
+                }
+                .onDisappear {
+                    if measured.rowFramesByKey[entry]?.token == token {
+                        measured.rowFramesByKey.removeValue(forKey: entry)
+                    }
+                }
+        }
+    }
+}
+
+private struct BoundaryReporterView: View {
+    let measured: SidebarGeometry
+    @State private var token = UUID()
+
+    var body: some View {
+        Color.clear
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.frame(in: .named(SidebarDragState.contentSpace)).midY
+            } action: { midY in
+                measured.newTabBoundaryY = midY
+                measured.newTabBoundaryToken = token
+            }
+            .onDisappear {
+                if measured.newTabBoundaryToken == token {
+                    measured.newTabBoundaryY = nil
+                    measured.newTabBoundaryToken = nil
+                }
+            }
+    }
+}
+
+@MainActor
+@Observable
+private final class RowSelectionFlag {
+    var isSelected: Bool
+    init(_ isSelected: Bool) { self.isSelected = isSelected }
+}
+
+@MainActor
+@Observable
+private final class SelectedIDCell {
+    var value: BrowserTab.ID?
+}
+
+@MainActor
+private final class TabSelectionBox {
+    private var tabFlags: [BrowserTab.ID: RowSelectionFlag] = [:]
+    private var splitFlags: [SplitGroup.ID: RowSelectionFlag] = [:]
+    private var activeTabID: BrowserTab.ID?
+    private var activeSplitID: SplitGroup.ID?
+    let foldedSelectedID = SelectedIDCell()
+
+    func tabFlag(for id: BrowserTab.ID) -> RowSelectionFlag {
+        if let existing = tabFlags[id] { return existing }
+        let created = RowSelectionFlag(activeTabID == id)
+        tabFlags[id] = created
+        return created
+    }
+
+    func splitFlag(for id: SplitGroup.ID) -> RowSelectionFlag {
+        if let existing = splitFlags[id] { return existing }
+        let created = RowSelectionFlag(activeSplitID == id)
+        splitFlags[id] = created
+        return created
+    }
+
+    func update(selectedID: BrowserTab.ID?) {
+        guard activeTabID != selectedID else { return }
+        if let old = activeTabID {
+            tabFlags[old]?.isSelected = false
+        }
+        activeTabID = selectedID
+        if let new = selectedID {
+            tabFlags[new]?.isSelected = true
+        }
+        if foldedSelectedID.value != selectedID {
+            foldedSelectedID.value = selectedID
+        }
+    }
+
+    var tabFlagCount: Int { tabFlags.count }
+    var splitFlagCount: Int { splitFlags.count }
+
+    func update(displayedSplitID: SplitGroup.ID?) {
+        guard activeSplitID != displayedSplitID else { return }
+        if let old = activeSplitID {
+            splitFlags[old]?.isSelected = false
+        }
+        activeSplitID = displayedSplitID
+        if let new = displayedSplitID {
+            splitFlags[new]?.isSelected = true
+        }
+    }
+
+    func prune(liveTabIDs: Set<BrowserTab.ID>, liveSplitIDs: Set<SplitGroup.ID>) {
+        if !tabFlags.isEmpty {
+            var staleTabs: [BrowserTab.ID]?
+            for id in tabFlags.keys where !liveTabIDs.contains(id) {
+                if staleTabs == nil { staleTabs = [] }
+                staleTabs?.append(id)
+            }
+            if let staleTabs {
+                for id in staleTabs {
+                    tabFlags.removeValue(forKey: id)
+                }
+            }
+        }
+        if !splitFlags.isEmpty {
+            var staleSplits: [SplitGroup.ID]?
+            for id in splitFlags.keys where !liveSplitIDs.contains(id) {
+                if staleSplits == nil { staleSplits = [] }
+                staleSplits?.append(id)
+            }
+            if let staleSplits {
+                for id in staleSplits {
+                    splitFlags.removeValue(forKey: id)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private final class SpaceSelectionBoxes {
+    private var boxes: [Space.ID: TabSelectionBox] = [:]
+
+    func box(for spaceID: Space.ID) -> TabSelectionBox {
+        if let existing = boxes[spaceID] { return existing }
+        let created = TabSelectionBox()
+        boxes[spaceID] = created
+        return created
+    }
+
+    func prune(liveSpaceIDs: Set<Space.ID>) {
+        var stale: [Space.ID]?
+        for id in boxes.keys where !liveSpaceIDs.contains(id) {
+            if stale == nil { stale = [] }
+            stale?.append(id)
+        }
+        guard let stale else { return }
+        for id in stale {
+            boxes.removeValue(forKey: id)
+        }
+    }
+}
+
+@MainActor
+@Observable
+fileprivate final class PanelLiveFlag {
+    var isLive: Bool {
+        didSet { isLiveSnapshot = isLive }
+    }
+    /// Untracked mirror read inside closures and close-tracker snapshots without subscribing `tabArea`
+    @ObservationIgnored var isLiveSnapshot: Bool
+
+    init(_ isLive: Bool) {
+        self.isLive = isLive
+        self.isLiveSnapshot = isLive
+    }
+}
+
+@MainActor
+private final class SpaceLiveFlags {
+    private var flags: [Space.ID: PanelLiveFlag] = [:]
+    private var activeSpaceID: Space.ID?
+
+    func flag(for spaceID: Space.ID, initiallyLive: Bool) -> PanelLiveFlag {
+        if let existing = flags[spaceID] { return existing }
+        let live = activeSpaceID.map { $0 == spaceID } ?? initiallyLive
+        let created = PanelLiveFlag(live)
+        flags[spaceID] = created
+        return created
+    }
+
+    func update(selectedSpaceID: Space.ID) {
+        guard activeSpaceID != selectedSpaceID else { return }
+        if let old = activeSpaceID, let oldFlag = flags[old], oldFlag.isLive {
+            oldFlag.isLive = false
+        }
+        activeSpaceID = selectedSpaceID
+        if let nextFlag = flags[selectedSpaceID], !nextFlag.isLive {
+            nextFlag.isLive = true
+        }
+    }
+
+    func prune(liveSpaceIDs: Set<Space.ID>) {
+        var stale: [Space.ID]?
+        for id in flags.keys where !liveSpaceIDs.contains(id) {
+            if stale == nil { stale = [] }
+            stale?.append(id)
+        }
+        if let activeSpaceID, !liveSpaceIDs.contains(activeSpaceID) {
+            self.activeSpaceID = nil
+        }
+        guard let stale else { return }
+        for id in stale {
+            flags.removeValue(forKey: id)
+        }
+    }
+}
+
+private struct PanelSpaceHeaderSlot: View {
+    let space: Space
+    let liveFlag: PanelLiveFlag
+    let measured: SidebarGeometry
+
+    var body: some View {
+        if liveFlag.isLive {
+            SpaceHeader(space: space)
+                // track the header's position so a drag pulled up past it can open
+                // the (empty) favourites drop zone
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(SidebarDragState.contentSpace)) } action: { f in
+                    measured.spaceHeaderRect = f
+                }
+        } else {
+            ParkedSpaceHeader(space: space)
+        }
+    }
+}
+
+private struct PanelLiveInteractionModifier: ViewModifier {
+    let liveFlag: PanelLiveFlag
+
+    func body(content: Content) -> some View {
+        let live = liveFlag.isLive
+        content
+            .allowsHitTesting(live)
+            .accessibilityHidden(!live)
+    }
+}
+
+/// Observes selection changes outside `tabArea` so only the two rows whose boolean flipped re-evaluate
+private struct SelectionSyncDriver: View {
+    @Environment(TabManager.self) private var tabManager
+    let space: Space
+    let liveFlag: PanelLiveFlag
+    let box: TabSelectionBox
+
+    var body: some View {
+        let live = liveFlag.isLive
+        let selectedID = live ? tabManager.selectedTabID : tabManager.shownPage(in: space)?.id
+        let splitID = live ? tabManager.displayedSplitGroup?.id : nil
+        Color.clear
+            .onChange(of: selectedID, initial: true) { _, next in
+                box.update(selectedID: next)
+            }
+            .onChange(of: splitID, initial: true) { _, next in
+                box.update(displayedSplitID: next)
+            }
+    }
+}
+
+private struct ObservedTabRow: View {
+    let flag: RowSelectionFlag
+    let tab: BrowserTab
+    var dragInProgress = false
+    var folder: String? = nil
+    var liveFolder: LiveFolder? = nil
+    var initialSlideY: CGFloat = 0
+    var onClose: ((BrowserTab) -> Void)? = nil
+
+    var body: some View {
+        TabRow(
+            tab: tab,
+            isSelected: flag.isSelected,
+            dragInProgress: dragInProgress,
+            folder: folder,
+            liveFolder: liveFolder,
+            initialSlideY: initialSlideY,
+            onClose: onClose
+        )
+    }
+}
+
+private struct ObservedFolderRow: View {
+    let space: Space
+    let selectionBox: TabSelectionBox
+    let folder: TabFolder
+    let isDropTarget: Bool
+    let dragInProgress: Bool
+    let onHoverChanged: (Bool) -> Void
+
+    var body: some View {
+        let selectedID = folder.isExpanded ? nil : selectionBox.foldedSelectedID.value
+        FolderRow(
+            space: space,
+            selectedID: selectedID,
+            folder: folder,
+            isDropTarget: isDropTarget,
+            dragInProgress: dragInProgress,
+            onHoverChanged: onHoverChanged
+        )
+    }
+}
+
+private struct ObservedSplitRow<Content: View>: View {
+    let flag: RowSelectionFlag
+    @ViewBuilder let content: (Bool) -> Content
+
+    var body: some View {
+        content(flag.isSelected)
+    }
 }
 
 /// a parked panel's header: the space header's look without its hover, rename
@@ -3238,19 +3759,26 @@ private struct ParkedSpaceHeader: View {
     }
 }
 
+private struct PanelLiveFlagKey: EnvironmentKey {
+    static let defaultValue: PanelLiveFlag? = nil
+}
+
 extension EnvironmentValues {
-    /// false inside a parked neighbour's panel, whose rows must not report frames
-    @Entry var isLivePanel = true
+    /// per-space live flag reference (stable across space switches so panel environments never churn)
+    fileprivate var panelLiveFlag: PanelLiveFlag? {
+        get { self[PanelLiveFlagKey.self] }
+        set { self[PanelLiveFlagKey.self] = newValue }
+    }
 }
 
 /// content that exists only in the live panel, so a parked one feeds nothing
 /// into the shared drag geometry
 private struct LivePanelOnly<Content: View>: View {
-    @Environment(\.isLivePanel) private var live
+    @Environment(\.panelLiveFlag) private var liveFlag
     @ViewBuilder let content: Content
 
     var body: some View {
-        if live { content }
+        if liveFlag?.isLive ?? true { content }
     }
 }
 
@@ -3270,13 +3798,34 @@ private struct PillMotion: ViewModifier {
     }
 }
 
-/// a row as wide as the masked edge, gliding with it only as it moves out or back
+/// a row as wide as the sidebar's live content edge, smoothly interpolating width on
+/// `Motion.library` during Library slides while inheriting parent resize transactions
 private struct EdgeRow: ViewModifier {
     let width: CGFloat?
     let out: Bool
 
     func body(content: Content) -> some View {
-        content.frame(width: width, alignment: .leading).animation(Motion.panel, value: out)
+        Group {
+            if let width {
+                content.modifier(AnimatableEdgeWidth(width: width))
+            } else {
+                content
+            }
+        }
+        .animation(Motion.library, value: out)
+    }
+}
+
+private struct AnimatableEdgeWidth: ViewModifier, Animatable {
+    var width: CGFloat
+
+    var animatableData: CGFloat {
+        get { width }
+        set { width = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.frame(width: max(0, width), alignment: .leading)
     }
 }
 
@@ -3326,9 +3875,16 @@ private struct PagerHost<Content: View>: View {
             .environment(drag)
             .environment(rearrange)
         PagerHostRepresentable(
-            box: box, root: AnyView(root), page: page, count: count, pitch: pitch, mirrored: mirrored, followsSpaces: followsSpaces,
+            box: box, root: AnyView(root), page: page, count: count, width: width, pitch: pitch, mirrored: mirrored, followsSpaces: followsSpaces,
             onRest: onRest)
-            .background(PagerSlideDriver(box: box, page: page, pitch: pitch, followsSpaces: followsSpaces))
+            .background {
+                if followsSpaces {
+                    PagerSlideDriver(box: box, page: page, pitch: pitch, followsSpaces: true)
+                } else {
+                    PagerSlideDriver(box: box, page: page, pitch: pitch, followsSpaces: false)
+                        .animation(Motion.library, value: page)
+                }
+            }
             .onGeometryChange(for: CGPoint.self) {
                 let f = $0.frame(in: .named(SidebarDragState.contentSpace))
                 return CGPoint(x: f.minX + RowHighlight.glassBleed, y: f.minY)
@@ -3362,6 +3918,7 @@ private struct PagerHostRepresentable: NSViewRepresentable {
     let root: AnyView
     let page: Int
     let count: Int
+    let width: CGFloat
     let pitch: CGFloat
     let mirrored: Bool
     let followsSpaces: Bool
@@ -3382,7 +3939,8 @@ private struct PagerHostRepresentable: NSViewRepresentable {
 
     func updateNSView(_ view: PagerHostView, context: Context) {
         view.onRest = onRest
-        view.arrange(page: page, count: count, pitch: pitch, mirrored: mirrored)
+        view.arrange(
+            page: page, count: count, width: width, pitch: pitch, mirrored: mirrored, followsSpaces: followsSpaces)
         view.show(root, page: page)
     }
 }
@@ -3419,7 +3977,9 @@ private final class PagerHostView: NSView {
     let hosting = NSHostingView(rootView: AnyView(EmptyView()))
     private var count = 1
     private var mirrored = false
+    private var followsSpaces = false
     private var page = 0
+    private var contentWidth: CGFloat = 0
     private var pitch: CGFloat = 0
     private var shown: Double?
     private var serial = 0
@@ -3451,10 +4011,14 @@ private final class PagerHostView: NSView {
     private var nextFrame: CADisplayLink?
 
     /// a page change renders on the next frame, so the slide it starts commits without waiting on the strip
-    func show(_ root: AnyView, page: Int) {
+    func show(_ root: AnyView, page: Int, forceLayout: Bool = false) {
         if pendingRoot != nil || rootPage.map({ $0 != page }) == true {
             pendingRoot = root
             rootPage = page
+            guard window != nil else {
+                applyPending()
+                return
+            }
             if nextFrame == nil {
                 let link = displayLink(target: self, selector: #selector(showPending))
                 link.add(to: .main, forMode: .common)
@@ -3463,18 +4027,27 @@ private final class PagerHostView: NSView {
             nextFrame?.isPaused = false
             return
         }
+        let isInitialMount = rootPage == nil
         rootPage = page
         hosting.rootView = root
-        // a nested host left to update itself waits for the window's next event
         hosting.needsLayout = true
-        hosting.layoutSubtreeIfNeeded()
+        // force synchronous layout only on initial mount or page switch; continuous resize
+        // updates coalesce into AppKit's single top-down layout pass per vsync
+        if isInitialMount || forceLayout {
+            hosting.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func applyPending() {
+        guard let root = pendingRoot else { return }
+        pendingRoot = nil
+        show(root, page: rootPage ?? 0, forceLayout: followsSpaces)
     }
 
     @objc private func showPending() {
-        nextFrame?.isPaused = true
-        guard let root = pendingRoot else { return }
-        pendingRoot = nil
-        show(root, page: rootPage ?? 0)
+        nextFrame?.invalidate()
+        nextFrame = nil
+        applyPending()
     }
 
     override func viewDidMoveToWindow() {
@@ -3482,10 +4055,7 @@ private final class PagerHostView: NSView {
         guard window == nil else { return }
         nextFrame?.invalidate()
         nextFrame = nil
-        if let root = pendingRoot {
-            pendingRoot = nil
-            show(root, page: rootPage ?? 0)
-        }
+        applyPending()
     }
 
     override func layout() {
@@ -3500,14 +4070,20 @@ private final class PagerHostView: NSView {
         return mirrored ? bleed + width + p - CGFloat(max(count, 1)) * pitch : bleed - p
     }
 
-    /// `page` and `pitch` seed the rest placement only; once shown, `slide` owns them
-    func arrange(page: Int, count: Int, pitch: CGFloat, mirrored: Bool) {
+    /// `page` and `pitch` seed the rest placement; at rest (`shown == Double(page)`), a resize
+    /// updates `width` and `pitch` before `place()` so Space 2+ stays locked to the clip without 1-frame jitter
+    func arrange(page: Int, count: Int, width: CGFloat, pitch: CGFloat, mirrored: Bool, followsSpaces: Bool) {
+        self.followsSpaces = followsSpaces
+        let widthChanged = abs(self.contentWidth - width) > 0.001
+        self.contentWidth = width
         if shown == nil {
             shown = Double(page)
             self.page = page
             self.pitch = pitch
+        } else if shown == Double(page), self.page == page, self.pitch != pitch {
+            self.pitch = pitch
         }
-        guard count != self.count || mirrored != self.mirrored else { return place() }
+        guard count != self.count || mirrored != self.mirrored || widthChanged else { return place() }
         self.count = count
         self.mirrored = mirrored
         place()
@@ -3515,10 +4091,15 @@ private final class PagerHostView: NSView {
 
     /// the selected page lands in the clip by frame, so hit-testing at rest needs no transform
     private func place() {
-        let width = bounds.width - 2 * RowHighlight.glassBleed
+        let width = contentWidth > 0 ? contentWidth : max(bounds.width - 2 * RowHighlight.glassBleed, 0)
         let x = Self.hostingX(page: page, width: width, pitch: pitch, count: count, mirrored: mirrored)
         let frame = CGRect(x: x, y: 0, width: CGFloat(max(count, 1)) * pitch, height: bounds.height)
-        if hosting.frame != frame { hosting.frame = frame }
+        if hosting.frame != frame {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            hosting.frame = frame
+            CATransaction.commit()
+        }
     }
 
     /// moves the strip to `position` (in pages) on the transaction's curve; each slide is additive in points,
@@ -3547,6 +4128,8 @@ private final class PagerHostView: NSView {
                 let curve: CABasicAnimation
                 if animation == Motion.carousel {
                     curve = CASpringAnimation(Motion.carouselSpring)
+                } else if animation == Motion.library {
+                    curve = CASpringAnimation(Motion.librarySpring)
                 } else if animation == Motion.panel {
                     curve = CASpringAnimation(Motion.panelSpring)
                 } else {
@@ -3569,12 +4152,20 @@ private struct PositionTicker: ViewModifier, Animatable {
     func body(content: Content) -> some View { content }
 }
 
-/// a pager slot. a parked panel is skipped when the pager re-runs for a switch
-/// it had no part in, still updating through its own body's observation; the
-/// live panel always re-runs with the sidebar
+/// a pager slot. skips re-evaluation when neither its identity nor sidebar-owned
+/// drag/close state changed, still updating through its own body's `@Observable` reads
 private struct PanelSlot<Content: View>: View, Equatable {
     let space: Space
-    let live: Bool
+    let liveFlag: PanelLiveFlag
+    let headerStyle: SpaceHeaderStyle
+    let folderTarget: TabFolder.ID?
+    let merge: MergePreview?
+    let liftedPaneID: BrowserTab.ID?
+    let liftSlot: Int?
+    let hoveredSplitID: SplitGroup.ID?
+    let isAnimatingTabClose: Bool
+    let closingShiftedIDs: Set<BrowserTab.ID>
+    let closingSlidePitch: CGFloat
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -3586,7 +4177,17 @@ private struct PanelSlot<Content: View>: View, Equatable {
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        !lhs.live && !rhs.live && lhs.space === rhs.space
+        lhs.liveFlag === rhs.liveFlag
+            && lhs.space === rhs.space
+            && lhs.headerStyle == rhs.headerStyle
+            && lhs.folderTarget == rhs.folderTarget
+            && lhs.merge == rhs.merge
+            && lhs.liftedPaneID == rhs.liftedPaneID
+            && lhs.liftSlot == rhs.liftSlot
+            && lhs.hoveredSplitID == rhs.hoveredSplitID
+            && lhs.isAnimatingTabClose == rhs.isAnimatingTabClose
+            && lhs.closingShiftedIDs == rhs.closingShiftedIDs
+            && lhs.closingSlidePitch == rhs.closingSlidePitch
     }
 }
 
@@ -3672,5 +4273,322 @@ private struct IncognitoBadge: View {
         .padding(.leading, 6)
         .frame(height: 28)
         .tooltip("Nothing from this window is saved. Closing it erases its cookies.")
+    }
+}
+
+// MARK: - Tab Removal Motion & Close-Shift Tracking
+
+/// Zero-overlap height-collapsing removal transition: front-loads opacity so the
+/// exiting row fades completely before its height gets thin, collapses both row
+/// height and VStack spacing cleanly with zero end pop, and unmounts LitPane via
+/// `isRowClosing` on frame 0 so glass never distorts or bleeds.
+private struct TabRowRemovalModifier: ViewModifier, Animatable {
+    var progress: CGFloat
+    let fullHeight: CGFloat
+    let spacing: CGFloat
+    let isExiting: Bool
+    let baseZIndex: Double
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let clamped = min(max(progress, 0), 1)
+        let opacity = isExiting ? Double(max(0, (clamped - 0.35) / 0.65)) : 1.0
+        let scale: CGFloat = (isExiting && !Motion.reduceMotion) ? (0.98 + 0.02 * clamped) : 1.0
+        let targetHeight = fullHeight * clamped
+        let bottomGapCompensation = isExiting ? ((clamped - 1) * spacing) : 0
+        let clipBleed: CGFloat = isExiting ? 0 : RowHighlight.glassBleed
+
+        content
+            .environment(\.isRowClosing, isExiting)
+            .scaleEffect(scale, anchor: .center)
+            .opacity(opacity)
+            .frame(height: isExiting ? targetHeight : nil, alignment: .top)
+            .padding(clipBleed)
+            .clipped()
+            .padding(-clipBleed)
+            .padding(.bottom, bottomGapCompensation)
+            .allowsHitTesting(!isExiting)
+            .zIndex(isExiting ? -10 : baseZIndex)
+    }
+}
+
+private extension AnyTransition {
+    static func tabRowRemoval(
+        fullHeight: CGFloat,
+        spacing: CGFloat,
+        insertion: AnyTransition = .identity,
+        baseZIndex: Double = 0
+    ) -> AnyTransition {
+        .asymmetric(
+            insertion: insertion,
+            removal: .modifier(
+                active: TabRowRemovalModifier(
+                    progress: 0,
+                    fullHeight: fullHeight,
+                    spacing: spacing,
+                    isExiting: true,
+                    baseZIndex: baseZIndex
+                ),
+                identity: TabRowRemovalModifier(
+                    progress: 1,
+                    fullHeight: fullHeight,
+                    spacing: spacing,
+                    isExiting: false,
+                    baseZIndex: baseZIndex
+                )
+            )
+        )
+    }
+}
+
+/// Tracks per-space row snapshots across renders so every close path (close button,
+/// Cmd+W, menu bar, middle-click) animates with `Motion.tabRemove`, gates
+/// `RowFrameReporterView`, and feeds upward slide pitches to newly mounted `LitPane`s.
+@MainActor
+private final class TabCloseTracker {
+    struct RowSnapshot: Equatable {
+        let id: String
+        let tabIDs: [BrowserTab.ID]
+        let folderID: TabFolder.ID?
+        let height: CGFloat
+    }
+
+    struct SpaceSnapshot {
+        var pinned: [RowSnapshot] = []
+        var today: [RowSnapshot] = []
+        var pinnedCollapsed = false
+        var expandedFolders: Set<TabFolder.ID> = []
+        var pinnedRemoveGen = 0
+        var todayRemoveGen = 0
+    }
+
+    struct StepResult {
+        let pinnedRemoveGen: Int
+        let todayRemoveGen: Int
+
+        var totalGen: Int { pinnedRemoveGen + todayRemoveGen }
+    }
+
+    private var spaces: [Space.ID: SpaceSnapshot] = [:]
+    private(set) var activeSlideByTabID: [BrowserTab.ID: CGFloat] = [:]
+    private(set) var activeShiftedIDs: Set<BrowserTab.ID> = []
+    private(set) var activeMaxPitch: CGFloat = 0
+    private(set) var activeSlideUntil: CFTimeInterval = 0
+    private(set) var frameGateUntil: CFTimeInterval = 0
+
+    var isGatingFrames: Bool {
+        CACurrentMediaTime() < frameGateUntil
+    }
+
+    func activeSlide(for tabID: BrowserTab.ID) -> CGFloat {
+        guard CACurrentMediaTime() < activeSlideUntil else { return 0 }
+        return activeSlideByTabID[tabID] ?? 0
+    }
+
+    func armManualClose(
+        shiftedIDs: Set<BrowserTab.ID>,
+        pitch: CGFloat,
+        slideByTabID: [BrowserTab.ID: CGFloat]
+    ) {
+        let now = CACurrentMediaTime()
+        activeSlideByTabID = slideByTabID
+        activeShiftedIDs = shiftedIDs
+        activeMaxPitch = pitch
+        activeSlideUntil = now + 0.20
+        frameGateUntil = now + 0.18
+    }
+
+    func clearExpired(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        if force || now >= activeSlideUntil {
+            activeSlideByTabID.removeAll(keepingCapacity: true)
+            activeShiftedIDs.removeAll(keepingCapacity: true)
+            activeMaxPitch = 0
+            activeSlideUntil = 0
+        }
+        if force || now >= frameGateUntil {
+            frameGateUntil = 0
+        }
+    }
+
+    func prune(liveSpaceIDs: Set<Space.ID>) {
+        var stale: [Space.ID]?
+        for id in spaces.keys where !liveSpaceIDs.contains(id) {
+            if stale == nil { stale = [] }
+            stale?.append(id)
+        }
+        guard let stale else { return }
+        for id in stale {
+            spaces.removeValue(forKey: id)
+        }
+    }
+
+    func fastMatch(
+        spaceID: Space.ID,
+        pinnedRows: [SidebarRow],
+        todayRows: [SidebarRow],
+        pinnedCollapsed: Bool,
+        folders: [TabFolder],
+        rowHeight: CGFloat
+    ) -> StepResult? {
+        guard let prev = spaces[spaceID], prev.pinnedCollapsed == pinnedCollapsed else { return nil }
+        var expandedCount = 0
+        for folder in folders where folder.isExpanded {
+            if !prev.expandedFolders.contains(folder.id) { return nil }
+            expandedCount += 1
+        }
+        guard expandedCount == prev.expandedFolders.count else { return nil }
+
+        func rowsMatch(_ snapshots: [RowSnapshot], _ rows: [SidebarRow]) -> Bool {
+            guard snapshots.count == rows.count else { return false }
+            for i in rows.indices {
+                let snap = snapshots[i]
+                let row = rows[i]
+                guard snap.id == row.id, snap.height == rowHeight else { return false }
+                let rowFolderID: TabFolder.ID? =
+                    if case .folder(let folder) = row.kind { folder.id } else { nil }
+                guard snap.folderID == rowFolderID else { return false }
+                let rowTabs = row.tabs
+                guard snap.tabIDs.count == rowTabs.count else { return false }
+                for j in rowTabs.indices where snap.tabIDs[j] != rowTabs[j].id {
+                    return false
+                }
+            }
+            return true
+        }
+
+        guard rowsMatch(prev.pinned, pinnedRows),
+              rowsMatch(prev.today, todayRows)
+        else { return nil }
+
+        return StepResult(
+            pinnedRemoveGen: prev.pinnedRemoveGen,
+            todayRemoveGen: prev.todayRemoveGen
+        )
+    }
+
+    func observe(
+        spaceID: Space.ID,
+        live: Bool,
+        pinned: [RowSnapshot],
+        today: [RowSnapshot],
+        allSpaceTabIDs: Set<BrowserTab.ID>,
+        allSpaceFolderIDs: Set<TabFolder.ID>,
+        pinnedCollapsed: Bool,
+        expandedFolders: Set<TabFolder.ID>,
+        isDragging: Bool,
+        tabSpacing: CGFloat
+    ) -> StepResult {
+        guard var prev = spaces[spaceID] else {
+            spaces[spaceID] = SpaceSnapshot(
+                pinned: pinned,
+                today: today,
+                pinnedCollapsed: pinnedCollapsed,
+                expandedFolders: expandedFolders
+            )
+            return StepResult(pinnedRemoveGen: 0, todayRemoveGen: 0)
+        }
+
+        if prev.pinned == pinned && prev.today == today {
+            prev.pinnedCollapsed = pinnedCollapsed
+            prev.expandedFolders = expandedFolders
+            spaces[spaceID] = prev
+            return StepResult(
+                pinnedRemoveGen: prev.pinnedRemoveGen,
+                todayRemoveGen: prev.todayRemoveGen
+            )
+        }
+
+        let folderOrPinToggled = prev.pinnedCollapsed != pinnedCollapsed
+            || prev.expandedFolders != expandedFolders
+
+        var didClose = false
+        var combinedSlides: [BrowserTab.ID: CGFloat] = [:]
+        var maxPitch: CGFloat = 0
+
+        if live && !folderOrPinToggled && !isDragging {
+            if let shift = Self.computeCloseShift(
+                old: prev.pinned, new: pinned,
+                stillInSpaceTabs: allSpaceTabIDs,
+                stillInSpaceFolders: allSpaceFolderIDs,
+                tabSpacing: tabSpacing
+            ) {
+                prev.pinnedRemoveGen += 1
+                didClose = true
+                for (id, dy) in shift.slideByTabID { combinedSlides[id] = dy }
+                maxPitch = max(maxPitch, shift.pitch)
+            }
+            if let shift = Self.computeCloseShift(
+                old: prev.today, new: today,
+                stillInSpaceTabs: allSpaceTabIDs,
+                stillInSpaceFolders: allSpaceFolderIDs,
+                tabSpacing: tabSpacing
+            ) {
+                prev.todayRemoveGen += 1
+                didClose = true
+                for (id, dy) in shift.slideByTabID { combinedSlides[id] = dy }
+                maxPitch = max(maxPitch, shift.pitch)
+            }
+        }
+
+        prev.pinned = pinned
+        prev.today = today
+        prev.pinnedCollapsed = pinnedCollapsed
+        prev.expandedFolders = expandedFolders
+        spaces[spaceID] = prev
+
+        if didClose {
+            let now = CACurrentMediaTime()
+            activeSlideByTabID = combinedSlides
+            activeShiftedIDs = Set(combinedSlides.keys)
+            activeMaxPitch = maxPitch
+            activeSlideUntil = combinedSlides.isEmpty ? 0 : (now + 0.20)
+            frameGateUntil = now + 0.18
+        }
+
+        return StepResult(
+            pinnedRemoveGen: prev.pinnedRemoveGen,
+            todayRemoveGen: prev.todayRemoveGen
+        )
+    }
+
+    private static func computeCloseShift(
+        old: [RowSnapshot],
+        new: [RowSnapshot],
+        stillInSpaceTabs: Set<BrowserTab.ID>,
+        stillInSpaceFolders: Set<TabFolder.ID>,
+        tabSpacing: CGFloat
+    ) -> (slideByTabID: [BrowserTab.ID: CGFloat], pitch: CGFloat)? {
+        guard new.count < old.count else { return nil }
+        let newIDs = Set(new.map(\.id))
+        var removedHeightAbove: CGFloat = 0
+        var removedAnyEntry = false
+        var slideByTabID: [BrowserTab.ID: CGFloat] = [:]
+
+        for row in old {
+            if !newIDs.contains(row.id) {
+                let rowRemoved: Bool
+                if let folderID = row.folderID {
+                    rowRemoved = !stillInSpaceFolders.contains(folderID)
+                } else {
+                    rowRemoved = !row.tabIDs.isEmpty && row.tabIDs.allSatisfy { !stillInSpaceTabs.contains($0) }
+                }
+                if rowRemoved {
+                    removedAnyEntry = true
+                    removedHeightAbove += row.height + tabSpacing
+                }
+            } else if removedHeightAbove > 0 {
+                for tabID in row.tabIDs {
+                    slideByTabID[tabID] = removedHeightAbove
+                }
+            }
+        }
+
+        guard removedAnyEntry else { return nil }
+        return (slideByTabID, removedHeightAbove)
     }
 }

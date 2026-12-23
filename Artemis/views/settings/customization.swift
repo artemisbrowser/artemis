@@ -76,7 +76,7 @@ struct WindowEdgePreview: View {
             .frame(width: 180, alignment: .leading)
             // as in the browser: flush, the card wears the window's corners, which here are the stage's
             let radius = WindowChrome.cardRadius(inset: inset)
-            let near = radius == 0 ? WindowChrome.outerWindowRadius : radius
+            let near = radius == 0 ? WindowChrome.seamCornerRadius : radius
             let far = radius == 0 ? Radius.card : radius
             UnevenRoundedRectangle(
                 topLeadingRadius: near, bottomLeadingRadius: near,

@@ -147,7 +147,8 @@ private struct StagedSpace {
 /// values. Durations are seconds; sizes are window points
 struct SidebarLivePreview: View {
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
-    @AppStorage("sidebarWidth") private var sidebarWidth = 250.0
+    @AppStorage(WindowChrome.sidebarWidthKey) private var storedSidebarWidth = WindowChrome.sidebarDefaultWidth
+    private var sidebarWidth: Double { WindowChrome.snappedSidebarWidth(storedSidebarWidth) }
     @AppStorage(SpaceHeaderStyle.storageKey) private var spaceHeader = SpaceHeaderStyle.name
     var focus = SidebarPreviewFocus.layout
     let layout: TabLayout
@@ -265,7 +266,7 @@ struct SidebarLivePreview: View {
 
     private func cardShape(near: Bool) -> UnevenRoundedRectangle {
         let r = WindowChrome.cardRadius(inset: edgeInset)
-        let n = r == 0 && near ? WindowChrome.outerWindowRadius : r
+        let n = r == 0 && near ? WindowChrome.seamCornerRadius : r
         let leading = layout == .left ? n : r, trailing = layout == .right ? n : r
         return UnevenRoundedRectangle(
             topLeadingRadius: leading, bottomLeadingRadius: leading,

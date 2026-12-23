@@ -34,11 +34,35 @@ import SwiftUI
     public static var sidebarSpring: Spring { movingSpring(0.42, 0.16) }
     public static var sidebar: Animation { .spring(sidebarSpring) }
 
+    /// sidebar resize settle: critically damped, zero overshoot.
+    /// a `Spring` so `BrowserShell` glides the page card and sidebar rig in lockstep
+    public static var resizeSnapSpring: Spring { movingSpring(0.28, 0) }
+    public static var resizeSnap: Animation { .spring(resizeSnapSpring) }
+
+    /// stepped interactive sidebar resize (32pt steps): critically damped, zero overshoot
+    /// so `BrowserShell` and `Sidebar` glide in lockstep
+    public static var interactiveStepSpring: Spring { movingSpring(0.22, 0) }
+    public static var interactiveStep: Animation { .spring(interactiveStepSpring) }
+
+    /// traffic light show/hide and sidebar toggle slide: critically damped, zero overshoot
+    public static var trafficLightSlideSpring: Spring { movingSpring(0.26, 0) }
+    public static var trafficLightSlide: Animation { moving(0.26, 0) }
+
     /// the collapsed sidebar's edge-hover overlay sliding in: `sidebarSpring`'s
     /// bounce over the user's Reveal speed
     public static func sidebarRevealSpring(duration: Double) -> Spring {
         movingSpring(duration, 0.16)
     }
+
+    /// docked library <-> spaces slide: critically damped, zero overshoot so the
+    /// pager strip, header/footer rows, and web card seam converge cleanly
+    public static var librarySpring: Spring { movingSpring(0.30, 0) }
+    public static var library: Animation { .spring(librarySpring) }
+
+    /// agent and boost panel slide: critically damped, zero overshoot so the panel
+    /// and page card seam settle cleanly without bouncing back into the web card
+    public static var panelSlideSpring: Spring { movingSpring(0.32, 0) }
+    public static var panelSlide: Animation { .spring(panelSlideSpring) }
 
     /// library ⇄ spaces panel slide, rail-width changes — gentle overshoot
     public static var panelSpring: Spring { movingSpring(0.40, 0.18) }
@@ -75,8 +99,15 @@ import SwiftUI
     public static var menu: Animation { moving(0.42, 0.32) }
 
     /// hovers and quick toggles. a `Spring` so a layer can fade with the same physics
-    public static var hoverSpring: Spring { movingSpring(0.22, 0.10) }
-    public static var hover: Animation { moving(0.22, 0.10) }
+    public static var hoverSpring: Spring { movingSpring(0.11, 0.0) }
+    public static var hover: Animation { moving(0.11, 0.0) }
+
+    /// tab close collapse and surviving-row glide: critically damped, zero overshoot
+    public static var tabRemoveSpring: Spring { movingSpring(0.18, 0) }
+    public static var tabRemove: Animation { .spring(tabRemoveSpring) }
+
+    /// crisp hover highlights and accessory swaps without spring overshoot
+    public static var hoverSnap: Animation { .easeOut(duration: 0.11) }
 
     /// the agent's mark travelling to where it will act
     public static var sprite: Animation { moving(0.3, 0.12) }

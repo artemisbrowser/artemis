@@ -13,8 +13,11 @@ struct SplitContentView: View {
     @AppStorage(SplitGap.matchesEdgeKey) private var gapMatchesEdge = true
     @AppStorage(SplitGap.customKey) private var customGap = SplitGap.defaultCustom
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
+    @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     @AppStorage(SplitGap.innerCornersKey) private var innerCorners = true
     let group: SplitGroup
+    var hasLeadingDockedSeam: Bool = true
+    var hasTrailingDockedSeam: Bool = false
 
     /// each pane's window-space frame, for hit-testing clicks to focus
     @State private var paneFrames: [BrowserTab.ID: CGRect] = [:]
@@ -77,14 +80,26 @@ struct SplitContentView: View {
         return tabManager.currentSpace.tabs.first { $0.id == id }
     }
 
-    /// the card's rounding; with inner corners off, only corners on the split's outline take it
+    /// the card's rounding; with inner corners off, only corners on the split's outline take it.
+    /// when flush against a pinned sidebar or docked panel, the adjacent outer corners match `seamCornerRadius`
     private func corners(of rect: CGRect, in container: CGRect) -> RectangleCornerRadii {
         let radius = WindowChrome.visibleRadius(inset: edgeInset)
-        let left = innerCorners || rect.minX <= container.minX + 1, right = innerCorners || rect.maxX >= container.maxX - 1
-        let top = innerCorners || rect.minY <= container.minY + 1, bottom = innerCorners || rect.maxY >= container.maxY - 1
-        func r(_ a: Bool, _ b: Bool) -> CGFloat { a && b ? radius : 0 }
+        let onLeft = rect.minX <= container.minX + 1, onRight = rect.maxX >= container.maxX - 1
+        let onTop = rect.minY <= container.minY + 1, onBottom = rect.maxY >= container.maxY - 1
+        let left = innerCorners || onLeft, right = innerCorners || onRight
+        let top = innerCorners || onTop, bottom = innerCorners || onBottom
+        let flush = edgeInset == 0
+        let leftSeam = flush && (sidebarOnRight ? hasTrailingDockedSeam : hasLeadingDockedSeam)
+        let rightSeam = flush && (sidebarOnRight ? hasLeadingDockedSeam : hasTrailingDockedSeam)
+        func r(_ vertical: Bool, _ horizontal: Bool, seamEdge: Bool, outerVertical: Bool) -> CGFloat {
+            if seamEdge, outerVertical { return CGFloat(WindowChrome.seamCornerRadius) }
+            return vertical && horizontal ? CGFloat(radius) : 0
+        }
         return RectangleCornerRadii(
-            topLeading: r(top, left), bottomLeading: r(bottom, left), bottomTrailing: r(bottom, right), topTrailing: r(top, right))
+            topLeading: r(top, left, seamEdge: leftSeam && onLeft, outerVertical: onTop),
+            bottomLeading: r(bottom, left, seamEdge: leftSeam && onLeft, outerVertical: onBottom),
+            bottomTrailing: r(bottom, right, seamEdge: rightSeam && onRight, outerVertical: onBottom),
+            topTrailing: r(top, right, seamEdge: rightSeam && onRight, outerVertical: onTop))
     }
 
     // MARK: - Click-to-focus

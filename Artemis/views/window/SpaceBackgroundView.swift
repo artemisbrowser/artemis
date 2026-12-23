@@ -46,32 +46,18 @@ private struct SpaceBackgroundView: View {
 }
 
 /// the window backdrop, cross-faded across spaces by the carousel position: one
-/// stable-identity layer per space, faded by `.opacity`. colour layers keep an
-/// opaque floor; glass layers are clear over one shared `GlassSubstrate`
-struct SpaceBackdrop: View, Animatable {
+/// stable-identity layer per space, faded by Core Animation. colour layers keep an
+/// opaque floor; glass layers are clear over one shared `GlassSubstrate`.
+/// Non-Animatable so click switches run in Core Animation without per-frame SwiftUI body ticks.
+struct SpaceBackdrop: View {
     var spaces: [Space]
     var position: Double
     /// glass frosts the page beneath (the floating sidebar) instead of the desktop behind the window
     var overPage = false
     /// the sidebar is pinned: its frost stacks on the background's across the whole window
     var sidebarPinned = false
-    /// `position` as written: the end of any animation `position` is part way through
-    private let target: Double
-
-    init(spaces: [Space], position: Double, overPage: Bool = false, sidebarPinned: Bool = false) {
-        self.spaces = spaces
-        self.position = position
-        self.overPage = overPage
-        self.sidebarPinned = sidebarPinned
-        target = position
-    }
-
-    // `withAnimation` interpolates only animatable data: exposing `position`
-    // re-runs `body` per frame of a click switch instead of jumping to the end
-    var animatableData: Double {
-        get { position }
-        set { position = newValue }
-    }
+    /// false hides the underlying substrate views so hidden overlay panels do zero backdrop work
+    var isVisible = true
 
     var body: some View {
         #if ARTEMIS_LAB
@@ -84,49 +70,60 @@ struct SpaceBackdrop: View, Animatable {
         let frac = p - p.rounded(.down)
         let floorSpace = spaces.indices.contains(floor) ? spaces[floor] : nil
         let nextSpace = spaces.indices.contains(floor + 1) ? spaces[floor + 1] : nil
+        let blendingNext = frac > 0.0001
         let floorGlass = floorSpace?.appearance.fill == .glass
-        let nextGlass = nextSpace?.appearance.fill == .glass
-        // only the floor and the incoming layer are ever visible at once, so a
-        // glass surface is needed exactly when one of those two is glass
+        let nextGlass = blendingNext && nextSpace?.appearance.fill == .glass
         let glassInvolved = floorGlass || nextGlass
-        // the layers' fade runs on its own clock: mid-flight, cover the space on either side
-        let glassBeside = position != target && spaces.indices.contains(floor - 1)
-            && spaces[floor - 1].appearance.fill == .glass
-        let glassShown = glassInvolved || glassBeside
+        // keep substrate views mounted only when at least one space uses glass so opaque themes
+        // pay zero backdrop cost, and once mounted keep identity stable across switches
+        let hasGlassSpace = glassInvolved || spaces.contains { $0.appearance.fill == .glass }
+        let glassShare: Double = {
+            if floorGlass && nextGlass { return 1 }
+            if floorGlass { return 1 - frac }
+            if nextGlass { return frac }
+            return 0
+        }()
 
         ZStack {
-            // opaque floor for the empty/degenerate case — but never while glass
-            // is in view: over the page, the frost has to see the page beneath
-            if !glassShown {
+            // opaque floor for the empty/degenerate case, omitted when glass is in view
+            if !glassInvolved {
                 Color.black
             }
 
-            // one shared frost, mounted across all spaces (hidden, opacity 0, over
-            // colour) so two glass spaces crossfade over a single surface
-            GlassSubstrate(
-                background: frost(\.backgroundFrost, floorSpace, nextSpace, frac),
-                sidebar: frost(\.sidebarFrost, floorSpace, nextSpace, frac),
-                brightness: frost(\.glassBrightness, floorSpace, nextSpace, frac),
-                sidebarPinned: sidebarPinned, overPage: overPage, edge: glassInvolved)
-                .opacity(glassShown ? 1 : 0)
+            if hasGlassSpace {
+                GlassSubstrate(
+                    background: frost(\.backgroundFrost, floorSpace, nextSpace, frac, floorGlass: floorGlass, nextGlass: nextGlass),
+                    sidebar: frost(\.sidebarFrost, floorSpace, nextSpace, frac, floorGlass: floorGlass, nextGlass: nextGlass),
+                    brightness: frost(\.glassBrightness, floorSpace, nextSpace, frac, floorGlass: floorGlass, nextGlass: nextGlass),
+                    sidebarPinned: sidebarPinned,
+                    overPage: overPage,
+                    edge: glassInvolved,
+                    isVisible: isVisible)
+                    .opacity(isVisible ? (glassShare > 0.0001 ? 1 : 0) : 0)
+            }
 
-            BackdropLayers(
-                spaces: spaces, position: min(max(target, 0), Double(max(spaces.count - 1, 0))), reports: !overPage)
+            BackdropLayers(spaces: spaces, position: p, reports: !overPage, isVisible: isVisible)
         }
         .ignoresSafeArea()
     }
 
-    /// a glass setting the shared substrate shows. both ends glass → crossfade value to
+    /// a glass setting the shared substrate shows. both ends glass -> crossfade value to
     /// value as the carousel slides; otherwise hold the single glass space's value
     /// while the colour layer fades over it
     private func frost(
-        _ key: KeyPath<SpaceAppearance, Double>, _ floorSpace: Space?, _ nextSpace: Space?, _ frac: Double
+        _ key: KeyPath<SpaceAppearance, Double>,
+        _ floorSpace: Space?,
+        _ nextSpace: Space?,
+        _ frac: Double,
+        floorGlass: Bool,
+        nextGlass: Bool
     ) -> Double {
         let floor = floorSpace?.appearance[keyPath: key] ?? 0.6
         let next = nextSpace?.appearance[keyPath: key] ?? 0.6
-        let floorGlass = floorSpace?.appearance.fill == .glass
-        if floorGlass && nextSpace?.appearance.fill == .glass { return floor + (next - floor) * frac }
-        return floorGlass ? floor : next
+        if floorGlass && nextGlass { return floor + (next - floor) * frac }
+        if floorGlass { return floor }
+        if nextGlass { return next }
+        return 0.6
     }
 
     fileprivate static func layerOpacity(index: Int, floor: Int, frac: Double, glassInvolved: Bool) -> Double {
@@ -149,6 +146,7 @@ private struct BackdropLayers: NSViewRepresentable {
     let spaces: [Space]
     let position: Double
     let reports: Bool
+    let isVisible: Bool
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: BackdropLayersView, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
@@ -163,7 +161,11 @@ private struct BackdropLayers: NSViewRepresentable {
     }
 
     func updateNSView(_ view: BackdropLayersView, context: Context) {
-        view.update(spaces: spaces, position: position, animation: context.transaction.animation)
+        view.update(
+            spaces: spaces,
+            position: position,
+            animation: context.transaction.animation,
+            isVisible: isVisible)
     }
 }
 
@@ -171,6 +173,7 @@ private final class BackdropLayersView: NSView {
     private var hosts: [Space.ID: NSHostingView<SpaceBackgroundView>] = [:]
     private var spaces: [Space] = []
     private var shown: Double?
+    private var wasVisible = false
     /// the lower space of the pair the last move crossed
     private var floor = 0
 
@@ -182,7 +185,7 @@ private final class BackdropLayersView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    nonisolated override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     var presentedPosition: Double? {
         guard let next = spaces.indices.contains(floor + 1) ? hosts[spaces[floor + 1].id]?.layer : nil else {
@@ -191,7 +194,13 @@ private final class BackdropLayersView: NSView {
         return Double(floor) + Double(next.presentation()?.opacity ?? next.opacity)
     }
 
-    func update(spaces: [Space], position: Double, animation: Animation?) {
+    func update(spaces: [Space], position: Double, animation: Animation?, isVisible: Bool) {
+        guard isVisible else {
+            wasVisible = false
+            return
+        }
+        let justRevealed = !wasVisible
+        wasVisible = true
         let ids = Set(spaces.map(\.id))
         for (id, host) in hosts where !ids.contains(id) {
             host.removeFromSuperview()
@@ -215,12 +224,12 @@ private final class BackdropLayersView: NSView {
             hosts[space.id] = host
         }
         let membersChanged = self.spaces.map(\.id) != spaces.map(\.id)
-        let start = membersChanged ? position : presentedPosition ?? position
+        let start = (membersChanged || justRevealed) ? position : presentedPosition ?? position
         self.spaces = spaces
         guard shown != position || membersChanged else { return }
         shown = position
         // the move's pair sets the rule at once; only the pair fades
-        let animated = animation != nil && start != position && abs(start - position) <= 1
+        let animated = !justRevealed && animation != nil && start != position && abs(start - position) <= 1
         floor = Int((animated ? min(start, position) : position).rounded(.down))
         let glass = [floor, floor + 1].contains { spaces.indices.contains($0) && spaces[$0].appearance.fill == .glass }
         let settle = animation == Motion.spaceColorSettle
@@ -261,37 +270,37 @@ private struct GlassSubstrate: View {
     var sidebarPinned: Bool
     var overPage: Bool
     var edge: Bool
+    var isVisible: Bool = true
     /// Reduce Transparency flattens any vibrancy to a system grey too light for white ink
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
             if reduceTransparency {
-                LinearGradient(
-                    colors: [Color(white: 0.25), Color(white: 0.13)],
-                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                NoiseTexture()
-                    .opacity(0.1)
-                    .blendMode(.overlay)
-                Color.black.opacity(0.3)
+                if isVisible {
+                    LinearGradient(
+                        colors: [Color(white: 0.25), Color(white: 0.13)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing)
+                    NoiseTexture()
+                        .opacity(0.1)
+                        .blendMode(.overlay)
+                    Color.black.opacity(0.3)
+                }
             } else if overPage {
-                Frost(amount: sidebar, blending: .withinWindow)
+                Frost(amount: edge ? sidebar : 0, blending: .withinWindow, isVisible: isVisible)
                 dim
             } else {
                 // the pinned sidebar is glass on glass: its frost and rim stack on the background's
-                // window-wide, so the rim around the card is the sidebar's own surface
+                // window-wide, so the rim around the card is the sidebar's own surface.
+                // both layers stay mounted at fixed geometry and drive visibility via opacity,
+                // avoiding NSVisualEffectView frame resizes and NSGlassEffectView cold allocations
                 ZStack(alignment: .leading) {
-                    Frost(amount: background, blending: .behindWindow)
-                    Frost(amount: sidebar, blending: .behindWindow)
-                        .frame(width: sidebarPinned ? nil : 0)
+                    Frost(amount: edge ? background : 0, blending: .behindWindow, isVisible: isVisible)
+                    Frost(amount: edge && sidebarPinned ? sidebar : 0, blending: .behindWindow, isVisible: isVisible)
                     dim
-                    if edge && sidebarPinned {
-                        GlassLens(identifier: GlassLens.sidebar)
-                    }
+                    GlassLens(identifier: GlassLens.sidebar, isShown: edge && sidebarPinned, isVisible: isVisible)
                 }
-                if edge {
-                    GlassLens(identifier: GlassLens.window)
-                }
+                GlassLens(identifier: GlassLens.window, isShown: edge, isVisible: isVisible)
             }
         }
         .ignoresSafeArea()
@@ -308,19 +317,21 @@ struct Frost: NSViewRepresentable {
     static let fullScrim = 0.3
     var amount: Double
     var blending: NSVisualEffectView.BlendingMode
+    var isVisible: Bool = true
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSViewType, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
     }
 
-    func makeNSView(context: Context) -> FrostView { FrostView() }
+    func makeNSView(context: Context) -> FrostView {
+        let view = FrostView()
+        view.apply(amount: amount, blending: blending, isVisible: isVisible, animated: false)
+        return view
+    }
 
     func updateNSView(_ view: FrostView, context: Context) {
-        view.blur.blendingMode = blending
-        // the blur comes in ahead of the scrim, so a low frost already reads as frost
-        view.blur.alphaValue = Self.fullBlur * amount.squareRoot()
-        view.sheen.alphaValue = amount
-        view.scrim.layer?.backgroundColor = NSColor.black.withAlphaComponent(Self.fullScrim * amount).cgColor
+        let animated = context.transaction.animation != nil && !context.transaction.disablesAnimations
+        view.apply(amount: amount, blending: blending, isVisible: isVisible, animated: animated)
     }
 
     final class FrostView: NSView {
@@ -328,6 +339,10 @@ struct Frost: NSViewRepresentable {
         /// overhangs the region on every side, so its edge lens is clipped away
         let sheen = NSGlassEffectView()
         let scrim = NSView()
+        private var appliedAmount: Double = -1
+        private var appliedBlending: NSVisualEffectView.BlendingMode?
+        private var appliedIsVisible: Bool?
+        private var fadeGeneration = 0
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -337,10 +352,71 @@ struct Frost: NSViewRepresentable {
             blur.appearance = NSAppearance(named: .darkAqua)
             sheen.style = .clear
             scrim.wantsLayer = true
+            scrim.layer?.backgroundColor = NSColor.black.cgColor
+            scrim.alphaValue = 0
             for view in [blur, sheen, scrim] {
                 view.frame = view === sheen ? bounds.insetBy(dx: -Self.sheenOverhang, dy: -Self.sheenOverhang) : bounds
                 view.autoresizingMask = [.width, .height]
                 addSubview(view)
+            }
+        }
+
+        func apply(amount: Double, blending: NSVisualEffectView.BlendingMode, isVisible: Bool = true, animated: Bool) {
+            if appliedBlending != blending {
+                appliedBlending = blending
+                blur.blendingMode = blending
+            }
+            let effectiveAmount = isVisible ? amount : 0
+            let visibilityChanged = appliedIsVisible != nil && appliedIsVisible != isVisible
+            let wasInitial = appliedAmount < 0
+            guard appliedAmount != effectiveAmount || appliedIsVisible != isVisible else { return }
+            appliedAmount = effectiveAmount
+            appliedIsVisible = isVisible
+            let clamped = min(max(effectiveAmount, 0), 1)
+            let hidden = !isVisible || clamped <= 0.0001
+            // the blur comes in ahead of the scrim, so a low frost already reads as frost
+            let blurAlpha: CGFloat = hidden ? 0 : Frost.fullBlur * clamped.squareRoot()
+            let sheenAlpha: CGFloat = hidden ? 0 : clamped
+            let scrimAlpha: CGFloat = hidden ? 0 : Frost.fullScrim * clamped
+            fadeGeneration += 1
+            let gen = fadeGeneration
+            if animated, !wasInitial, !visibilityChanged {
+                if !hidden && (isHidden || blur.isHidden || sheen.isHidden) {
+                    blur.alphaValue = 0
+                    sheen.alphaValue = 0
+                    scrim.alphaValue = 0
+                    blur.isHidden = false
+                    sheen.isHidden = false
+                    isHidden = false
+                }
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = Motion.reduceMotion ? 0.12 : 0.28
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    blur.animator().alphaValue = blurAlpha
+                    sheen.animator().alphaValue = sheenAlpha
+                    scrim.animator().alphaValue = scrimAlpha
+                } completionHandler: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.fadeGeneration == gen, hidden else { return }
+                        self.blur.isHidden = true
+                        self.sheen.isHidden = true
+                        self.isHidden = true
+                    }
+                }
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                for view in [blur, sheen, scrim] {
+                    view.layer?.removeAnimation(forKey: "opacity")
+                    view.layer?.removeAnimation(forKey: "alphaValue")
+                }
+                blur.alphaValue = blurAlpha
+                sheen.alphaValue = sheenAlpha
+                scrim.alphaValue = scrimAlpha
+                blur.isHidden = hidden
+                sheen.isHidden = hidden
+                if isHidden != hidden { isHidden = hidden }
+                CATransaction.commit()
             }
         }
 
@@ -356,20 +432,71 @@ struct GlassLens: NSViewRepresentable {
     static let window = NSUserInterfaceItemIdentifier("windowGlassEdge")
     static let sidebar = NSUserInterfaceItemIdentifier("sidebarGlassEdge")
     let identifier: NSUserInterfaceItemIdentifier
+    var isShown: Bool = true
+    var isVisible: Bool = true
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSViewType, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
     }
 
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeNSView(context: Context) -> NSGlassEffectView {
         let glass = NSGlassEffectView()
-        glass.identifier = identifier
         glass.style = .clear
         glass.cornerRadius = WindowChrome.outerWindowRadius
+        applyState(to: glass, coordinator: context.coordinator, force: true, animated: false)
         return glass
     }
 
-    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {}
+    func updateNSView(_ nsView: NSGlassEffectView, context: Context) {
+        let animated = context.transaction.animation != nil && !context.transaction.disablesAnimations
+        applyState(to: nsView, coordinator: context.coordinator, force: false, animated: animated)
+    }
+
+    private func applyState(to glass: NSGlassEffectView, coordinator: Coordinator, force: Bool, animated: Bool) {
+        let effectivelyShown = isVisible && isShown
+        let targetIdentifier = effectivelyShown ? identifier : nil
+        if glass.identifier != targetIdentifier { glass.identifier = targetIdentifier }
+        let targetAlpha: CGFloat = effectivelyShown ? 1 : 0
+        let targetHidden = !effectivelyShown
+        let visibilityChanged = coordinator.isVisible != nil && coordinator.isVisible != isVisible
+        guard force || coordinator.isShown != effectivelyShown || coordinator.isVisible != isVisible else { return }
+        coordinator.isShown = effectivelyShown
+        coordinator.isVisible = isVisible
+        coordinator.generation += 1
+        let gen = coordinator.generation
+        if animated, !force, !visibilityChanged {
+            if !targetHidden && glass.isHidden {
+                glass.alphaValue = 0
+                glass.isHidden = false
+            }
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = Motion.reduceMotion ? 0.12 : 0.28
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                glass.animator().alphaValue = targetAlpha
+            } completionHandler: { [weak glass, weak coordinator] in
+                Task { @MainActor [weak glass, weak coordinator] in
+                    guard let glass, let coordinator, coordinator.generation == gen, targetHidden else { return }
+                    glass.isHidden = true
+                }
+            }
+        } else {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            glass.layer?.removeAnimation(forKey: "opacity")
+            glass.layer?.removeAnimation(forKey: "alphaValue")
+            glass.alphaValue = targetAlpha
+            glass.isHidden = targetHidden
+            CATransaction.commit()
+        }
+    }
+
+    final class Coordinator {
+        var isShown: Bool?
+        var isVisible: Bool?
+        var generation = 0
+    }
 }
 
 /// AppKit vibrancy (blurs content behind the window) for the glass fill
@@ -390,8 +517,12 @@ struct VisualEffectView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blending
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != blending {
+            nsView.blendingMode = blending
+        }
     }
 }
 
