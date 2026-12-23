@@ -74,12 +74,15 @@ final class ExtensionAPIBridge {
             offscreenDocuments[id] = document
             guard await document.loaded() else {
                 if offscreenDocuments[id] === document { offscreenDocuments[id] = nil }
+                document.close()
                 return ["error": "The offscreen document failed to load."]
             }
             return ["ok": true]
 
         case "offscreen.close":
-            return ["ok": offscreenDocuments.removeValue(forKey: id) != nil]
+            guard let document = offscreenDocuments.removeValue(forKey: id) else { return ["ok": false] }
+            document.close()
+            return ["ok": true]
 
         case "popup.close":
             guard let token = message["token"] as? String,
@@ -199,7 +202,7 @@ final class ExtensionAPIBridge {
             if let data = try? JSONEncoder().encode(panelSettings) {
                 UserDefaults.standard.set(data, forKey: Self.panelSettingsKey)
             }
-            if !settings.enabled { sidePanels[id]?.close() }
+            if !settings.enabled { closeSidePanel(for: id) }
             return ["ok": true]
 
         case "sidePanel.open":
@@ -207,7 +210,7 @@ final class ExtensionAPIBridge {
             return ["ok": openSidePanel(for: context, path: path)]
 
         case "sidePanel.close":
-            sidePanels[id]?.close()
+            closeSidePanel(for: id)
             return ["ok": true]
 
         case "action.userSettings":
@@ -598,8 +601,8 @@ final class ExtensionAPIBridge {
     /// the extension stopped running: its offscreen page, panel and ports go too
     func tearDown(_ context: WKWebExtensionContext) {
         let id = Self.key(of: context)
-        offscreenDocuments[id] = nil
-        sidePanels[id]?.close()
+        offscreenDocuments.removeValue(forKey: id)?.close()
+        closeSidePanel(for: id)
         pushPorts[id] = nil
         liveSessionRules[id] = nil
         rulesWriting[id] = nil
@@ -626,8 +629,8 @@ final class ExtensionAPIBridge {
     func handleActionClick(for context: WKWebExtensionContext, presentsPopup: Bool) -> Bool {
         guard !presentsPopup, panelSettings[context.uniqueIdentifier]?.openOnActionClick == true
         else { return false }
-        if let panel = sidePanels[Self.key(of: context)] {
-            panel.close()
+        if sidePanels[Self.key(of: context)] != nil {
+            closeSidePanel(for: Self.key(of: context))
             return true
         }
         return openSidePanel(for: context, path: nil)
@@ -673,18 +676,47 @@ final class ExtensionAPIBridge {
             forName: NSWindow.willCloseNotification, object: panel, queue: .main
         ) { [weak self, weak panel] _ in
             MainActor.assumeIsolated {
-                if let observer = self?.sidePanelObservers.removeValue(forKey: id) {
-                    NotificationCenter.default.removeObserver(observer)
-                }
                 guard let panel else { return }
-                panel.parent?.removeChildWindow(panel)
-                if self?.sidePanels[id] === panel { self?.sidePanels[id] = nil }
+                if let self, self.sidePanels[id] === panel {
+                    self.sidePanels[id] = nil
+                    if let observer = self.sidePanelObservers.removeValue(forKey: id) {
+                        NotificationCenter.default.removeObserver(observer)
+                    }
+                }
+                Self.closeSidePanel(panel, closeWindow: false)
             }
         }
         sidePanels[id] = panel
         webView.load(URLRequest(url: url))
         panel.makeKeyAndOrderFront(nil)
         return true
+    }
+
+    private func closeSidePanel(for id: String) {
+        if let observer = sidePanelObservers.removeValue(forKey: id) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let panel = sidePanels.removeValue(forKey: id) {
+            Self.closeSidePanel(panel)
+        }
+    }
+
+    private static func closeSidePanel(_ panel: NSPanel, closeWindow: Bool = true) {
+        panel.parent?.removeChildWindow(panel)
+        if let webView = panel.contentView as? WKWebView {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+            webView.removeFromSuperview()
+            let closeSelector = Selector(("_close"))
+            if webView.responds(to: closeSelector) {
+                webView.perform(closeSelector)
+            }
+        }
+        panel.contentView = nil
+        if closeWindow {
+            panel.close()
+        }
     }
 
     private static func defaultPanelPath(of context: WKWebExtensionContext) -> String? {
@@ -845,8 +877,18 @@ final class AuthFlow: NSObject, WKNavigationDelegate, NSWindowDelegate {
         guard let continuation else { return }
         self.continuation = nil
         continuation.resume(returning: redirect)
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
         webView.stopLoading()
-        window?.delegate = nil
-        window?.close()
+        webView.removeFromSuperview()
+        let closeSelector = Selector(("_close"))
+        if webView.responds(to: closeSelector) {
+            webView.perform(closeSelector)
+        }
+        let currentWindow = window
+        window = nil
+        currentWindow?.delegate = nil
+        currentWindow?.contentView = nil
+        currentWindow?.close()
     }
 }
