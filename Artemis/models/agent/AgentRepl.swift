@@ -68,7 +68,7 @@ nonisolated final class AgentRepl: @unchecked Sendable {
     private var images: [(data: String, mime: String)] = []
     private var timers: [Int: DispatchWorkItem] = [:]
     private var lastTimer = 0
-    private var tasks: [Task<Void, Never>] = []
+    private var tasks: [UUID: Task<Void, Never>] = [:]
     /// calls and fetches not yet settled, and characters logged, this run
     private var pending = 0, logged = 0
     private var finish: ((Bool, String) -> Void)?
@@ -184,8 +184,8 @@ nonisolated final class AgentRepl: @unchecked Sendable {
         run += 1
         for timer in timers.values { timer.cancel() }
         timers = [:]
-        for task in tasks { task.cancel() }
-        tasks = []
+        for task in tasks.values { task.cancel() }
+        tasks = [:]
         finish?(ok, text)
         finish = nil
     }
@@ -252,18 +252,21 @@ nonisolated final class AgentRepl: @unchecked Sendable {
         }
         pending += 1
         let current = run
-        tasks.append(Task { [weak self] in
+        let taskID = UUID()
+        tasks[taskID] = Task { [weak self] in
             let result: Result<String, Error>
             do { result = .success(try await work()) } catch { result = .failure(error) }
             self?.queue.async {
-                guard let self, self.run == current, !self.overrun() else { return }
+                guard let self, self.run == current else { return }
+                self.tasks.removeValue(forKey: taskID)
+                guard !self.overrun() else { return }
                 self.pending -= 1
                 switch result {
                 case .success(let value): resolve.call(withArguments: [value])
                 case .failure(let error): reject.call(withArguments: [(error as? AgentFailure)?.message ?? "\(error)"])
                 }
             }
-        })
+        }
     }
 
     // MARK: - fetch
@@ -285,19 +288,19 @@ nonisolated final class AgentRepl: @unchecked Sendable {
             hops.hidden.withLock { $0 += signed.hidden }
         }
         if let body = options["body"] as? String { request.httpBody = Data(body.utf8) }
-        if let body = options["bodyBase64"] as? String { request.httpBody = Data(base64Encoded: body) }
+        if let body = options["bodyBase64"] as? String {
+            guard let decoded = Data(base64Encoded: body) else {
+                throw AgentFailure("bodyBase64 isn't valid base64.")
+            }
+            request.httpBody = decoded
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.proxyConfigurations = await proxy(tab)
         let session = URLSession(configuration: configuration, delegate: hops, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-        let (bytes, response) = try await session.bytes(for: request)
-        var data = Data()
-        for try await byte in bytes {
-            data.append(byte)
-            guard data.count <= cap else { throw AgentFailure("The response is over 16 MB.") }
-        }
+        defer { session.invalidateAndCancel() }
+        var (data, response) = try await hops.fetch(request, via: session, cap: cap)
         let http = response as? HTTPURLResponse
         // an httpOnly value sent is never handed back, wherever the reply echoes it
         let hidden = hops.hidden.withLock { $0 }.filter { $0.count >= 4 }
@@ -319,15 +322,119 @@ nonisolated final class AgentRepl: @unchecked Sendable {
         return url
     }
 
-    /// each redirect: a web address again, the Cookie header worked out anew, Authorization dropped on leaving the origin
-    private nonisolated final class Hops: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    /// each redirect: a web address again, the Cookie header worked out anew, Authorization dropped on leaving the origin;
+    /// reads the body in chunks so multi-megabyte responses avoid byte-by-byte AsyncBytes overhead while enforcing `cap`
+    private nonisolated final class Hops: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let tab: String?, signedIn: Bool, cookies: Cookies
         /// the httpOnly cookie values sent on any hop
         let hidden = OSAllocatedUnfairLock(initialState: [String]())
+
+        private struct Transfer {
+            var cap = AgentRepl.cap
+            var task: URLSessionDataTask?
+            var response: URLResponse?
+            var data = Data()
+            var failure: Error?
+            var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        }
+        private let transfer = OSAllocatedUnfairLock(initialState: Transfer())
+
         init(_ tab: String?, _ signedIn: Bool, _ cookies: @escaping Cookies) {
             self.tab = tab
             self.signedIn = signedIn
             self.cookies = cookies
+        }
+
+        func fetch(_ request: URLRequest, via session: URLSession, cap: Int) async throws -> (Data, URLResponse) {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    let task = session.dataTask(with: request)
+                    let cancelNow = transfer.withLock { state -> Bool in
+                        state.cap = cap
+                        state.task = task
+                        if let failure = state.failure {
+                            continuation.resume(throwing: failure)
+                            state.task = nil
+                            return true
+                        }
+                        state.continuation = continuation
+                        return false
+                    }
+                    if cancelNow {
+                        task.cancel()
+                    } else {
+                        task.resume()
+                    }
+                }
+            } onCancel: {
+                let toCancel = transfer.withLock { state -> URLSessionDataTask? in
+                    if state.failure == nil { state.failure = CancellationError() }
+                    let task = state.task
+                    state.task = nil
+                    return task
+                }
+                toCancel?.cancel()
+            }
+        }
+
+        private func finish(error: Error? = nil) {
+            let outcome = transfer.withLock { state -> (CheckedContinuation<(Data, URLResponse), Error>?, Result<(Data, URLResponse), Error>) in
+                let continuation = state.continuation
+                state.continuation = nil
+                state.task = nil
+                if let failure = state.failure ?? error {
+                    state.data.removeAll(keepingCapacity: false)
+                    return (continuation, .failure(failure))
+                }
+                guard let response = state.response else {
+                    return (continuation, .failure(URLError(.badServerResponse)))
+                }
+                let data = state.data
+                state.data.removeAll(keepingCapacity: false)
+                return (continuation, .success((data, response)))
+            }
+            outcome.0?.resume(with: outcome.1)
+        }
+
+        func urlSession(
+            _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+            completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+        ) {
+            let allow = transfer.withLock { state -> Bool in
+                guard state.failure == nil else { return false }
+                if response.expectedContentLength > Int64(state.cap) {
+                    state.failure = AgentFailure("The response is over 16 MB.")
+                    return false
+                }
+                if response.expectedContentLength > 0 {
+                    state.data.reserveCapacity(min(Int(response.expectedContentLength), 1 << 20))
+                }
+                state.response = response
+                return true
+            }
+            if allow {
+                completionHandler(.allow)
+            } else {
+                completionHandler(.cancel)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            let ok = transfer.withLock { state -> Bool in
+                guard state.failure == nil else { return false }
+                guard state.data.count + chunk.count <= state.cap else {
+                    state.failure = AgentFailure("The response is over 16 MB.")
+                    state.data.removeAll(keepingCapacity: false)
+                    return false
+                }
+                state.data.append(chunk)
+                return true
+            }
+            if !ok { dataTask.cancel() }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            finish(error: error)
         }
 
         func urlSession(
