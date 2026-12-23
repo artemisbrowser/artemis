@@ -270,6 +270,7 @@ struct CardEditor: View {
     @State private var number = ""
     @State private var code = ""
     @State private var refused = false
+    @State private var saving = false
     @FocusState private var editingNumber: Bool
 
     private var isNew: Bool { !AutofillStore.shared.cards.contains { $0.id == card.id } }
@@ -344,20 +345,34 @@ struct CardEditor: View {
                 Spacer()
                 Button("Cancel", action: close).keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    card.nickname = card.nickname.trimmingCharacters(in: .whitespaces)
-                    if AutofillStore.shared.save(card, number: number.isEmpty ? nil : number, code: code) { close() } else { refused = true }
+                    guard !saving else { return }
+                    saving = true
+                    var updated = card
+                    updated.nickname = updated.nickname.trimmingCharacters(in: .whitespaces)
+                    card = updated
+                    let numberToSave = number.isEmpty ? nil : number
+                    let codeToSave = code
+                    Task {
+                        let ok = await AutofillStore.shared.saveAsync(
+                            updated, number: numberToSave, code: codeToSave)
+                        saving = false
+                        if ok { close() } else { refused = true }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled((number.isEmpty ? isNew : !CardBrand.isValid(number)) || !isCodeValid || card.isExpired)
+                .disabled(saving || (number.isEmpty ? isNew : !CardBrand.isValid(number)) || !isCodeValid || card.isExpired)
             }
             .padding()
         }
         .presentationSizing(.fitted)
         .background(CaptureShield())
-        .onAppear {
+        .task {
             guard !isNew else { return }
-            number = CardBrand.grouped(AutofillStore.shared.number(for: card) ?? "")
-            code = AutofillStore.shared.securityCode(for: card) ?? ""
+            guard let secrets = await AutofillStore.shared.secretsAsync(for: card, includeCode: true),
+                !Task.isCancelled
+            else { return }
+            if number.isEmpty { number = CardBrand.grouped(secrets.number) }
+            if code.isEmpty, let cvc = secrets.code { code = cvc }
         }
     }
 }

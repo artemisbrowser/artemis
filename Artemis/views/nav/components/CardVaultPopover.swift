@@ -210,9 +210,10 @@ struct CardVaultPanel: View {
         guard opened?.card.id != card.id else { return opened = nil }
         Task {
             guard await OwnerUnlock.authenticate(.cards, "see your \(card.label)"),
-                let number = AutofillStore.shared.number(for: card)
+                let secrets = await AutofillStore.shared.secretsAsync(for: card, includeCode: true),
+                !Task.isCancelled
             else { return }
-            opened = Opened(card: card, number: number, code: AutofillStore.shared.securityCode(for: card))
+            opened = Opened(card: card, number: secrets.number, code: secrets.code)
         }
     }
 
