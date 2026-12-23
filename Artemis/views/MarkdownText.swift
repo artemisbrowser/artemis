@@ -14,16 +14,21 @@ struct MarkdownText: NSViewRepresentable {
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         // the scheme of what it sits on, which may not be the window's
-        let appearance = NSAppearance(named: context.environment.colorScheme == .dark ? .darkAqua : .aqua)
-        if view.appearance?.name != appearance?.name { view.appearance = appearance }
+        let isDark = context.environment.colorScheme == .dark
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        if view.appearance?.name != appearance?.name {
+            view.setApplyingAppearance(true)
+            view.appearance = appearance
+            view.setApplyingAppearance(false)
+        }
         view.open = open
         view.tooltips = tooltips ?? .fallback
-        view.show(source)
+        view.show(source, isDark: isDark)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: MarkdownTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite, width > 0 else { return nil }
-        return CGSize(width: width, height: nsView.height(width: width))
+        return CGSize(width: width, height: nsView.height(for: source, isDark: context.environment.colorScheme == .dark, width: width))
     }
 }
 
@@ -216,6 +221,10 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     var open: (URL) -> Void = { _ in }
     weak var tooltips: TooltipState?
     private(set) var source = ""
+    private var renderedIsDark: Bool?
+    private var renderedAppearanceName: NSAppearance.Name?
+    private var isApplyingAppearance = false
+    private var measurement: (source: String, isDark: Bool, width: CGFloat, height: CGFloat)?
     private var code: [NSRange] = []
     private var buttons: [NSView] = []
     private var tracking: NSTrackingArea?
@@ -237,33 +246,76 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         return view
     }
 
-    func show(_ source: String, again: Bool = false) {
-        guard again || source != self.source else { return }
+    func setApplyingAppearance(_ value: Bool) {
+        isApplyingAppearance = value
+    }
+
+    private func render(_ source: String, isDark: Bool) -> MarkdownRender {
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua) ?? effectiveAppearance
+        var rendered: MarkdownRender?
+        appearance.performAsCurrentDrawingAppearance {
+            rendered = MarkdownRender(source)
+        }
+        return rendered ?? MarkdownRender(source)
+    }
+
+    func show(_ source: String, isDark: Bool, again: Bool = false) {
+        guard again || source != self.source || isDark != renderedIsDark else { return }
         self.source = source
-        let render = MarkdownRender(source)
+        renderedIsDark = isDark
+        renderedAppearanceName = effectiveAppearance.name
+        measurement = nil
+        let render = render(source, isDark: isDark)
         textStorage?.setAttributedString(render.text)
         code = render.code
         buttons.forEach { $0.removeFromSuperview() }
         buttons = code.map { NSHostingView(rootView: MarkdownCopyButton(code: (render.text.string as NSString).substring(with: $0))) }
         buttons.forEach(addSubview)
-        place()
+        if let textContainer, textContainer.size.width > 0 { place() }
     }
 
     // a text block keeps the colours of the appearance it was first drawn in
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        show(source, again: true)
+        guard !isApplyingAppearance else { return }
+        guard effectiveAppearance.name != renderedAppearanceName else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        show(source, isDark: isDark, again: true)
     }
 
-    func height(width: CGFloat) -> CGFloat {
-        guard let layoutManager, let textContainer else { return 0 }
-        textContainer.size = NSSize(width: width, height: .greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: textContainer)
-        let height = ceil(layoutManager.usedRect(for: textContainer).height)
-        // a probe at another width must not leave the drawn text wrapped to it
-        if bounds.width > 0, bounds.width != width { textContainer.size.width = bounds.width }
-        place()
+    func height(for source: String, isDark: Bool, width: CGFloat) -> CGFloat {
+        if let measurement, measurement.width == width, measurement.isDark == isDark, measurement.source == source {
+            return measurement.height
+        }
+        let height: CGFloat
+        if self.source == source, renderedIsDark == isDark, let textStorage {
+            if let layoutManager, let textContainer, textContainer.size.width == width {
+                layoutManager.ensureLayout(for: textContainer)
+                height = ceil(layoutManager.usedRect(for: textContainer).height)
+            } else {
+                height = Self.measure(textStorage, width: width)
+            }
+        } else {
+            let render = render(source, isDark: isDark)
+            height = Self.measure(render.text, width: width)
+        }
+        measurement = (source, isDark, width, height)
         return height
+    }
+
+    // measure alternate proposal widths offscreen so SwiftUI probes never rewrap live text or move copy buttons
+    private static func measure(_ text: NSAttributedString, width: CGFloat) -> CGFloat {
+        let storage = NSTextStorage(attributedString: text)
+        let layout = NSLayoutManager()
+        layout.backgroundLayoutEnabled = false
+        let container = NSTextContainer(size: NSSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        return withExtendedLifetime(storage) {
+            layout.ensureLayout(for: container)
+            return ceil(layout.usedRect(for: container).height)
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
