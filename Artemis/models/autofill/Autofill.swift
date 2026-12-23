@@ -254,11 +254,13 @@ final class Autofill: NSObject, WKScriptMessageHandler {
                 allowed = await OwnerUnlock.check(
                     "let the agent fill your \(card.label) on \(place)" + (page == place ? "" : ", inside a page of \(page)"))
             }
-            guard allowed, stillWanted(), let number = store.number(for: card) else { return false }
-            let code = filler == .popover ? store.securityCode(for: card) : nil
+            guard allowed, stillWanted(),
+                let secrets = await store.secretsAsync(for: card, includeCode: filler == .popover),
+                stillWanted()
+            else { return false }
             values = [
-                "name": card.holder, "number": number, "month": card.expiryMonth, "year": card.expiryYear,
-                "brand": card.brand.name, "csc": code ?? "",
+                "name": card.holder, "number": secrets.number, "month": card.expiryMonth, "year": card.expiryYear,
+                "brand": card.brand.name, "csc": secrets.code ?? "",
             ]
         }
         if choice.kind == "card", tab.agentName != nil { tab.holdsAgentFill = true }

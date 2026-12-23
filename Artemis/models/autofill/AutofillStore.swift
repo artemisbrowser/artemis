@@ -311,6 +311,64 @@ final class AutofillStore {
         return true
     }
 
+    /// off-main variant of `save(_:number:code:)` so Keychain IPC never blocks the main actor
+    @discardableResult
+    func saveAsync(_ card: SavedCard, number: String?, code: String? = nil) async -> Bool {
+        guard !isUnreadable else { return false }
+        var card = card
+        let stored = cards.first { $0.id == card.id }
+        if let code {
+            card.hasSecurityCode = !code.filter(\.isNumber).isEmpty
+        } else {
+            card.hasSecurityCode = stored?.hasSecurityCode ?? false
+            if card.nickname.isEmpty { card.nickname = stored?.nickname ?? "" }
+        }
+        let numberDigits = number.map { $0.filter(\.isNumber) }
+        if let numberDigits {
+            card.brand = CardBrand(number: numberDigits)
+            card.last4 = String(numberDigits.suffix(4))
+        }
+        let codeDigits = code.map { $0.filter(\.isNumber) }
+        let vault = self.vault
+        let cardKey = card.id.uuidString
+        let cvcKey = Self.codeKey(card)
+        let kept: Bool = await withCheckedContinuation { continuation in
+            Self.queue.async {
+                var previousCode: Data?
+                if let codeDigits {
+                    previousCode = vault.read(cvcKey)
+                    let codeKept: Bool
+                    if codeDigits.isEmpty {
+                        vault.delete(cvcKey)
+                        codeKept = true
+                    } else {
+                        codeKept = vault.put(cvcKey, Data(codeDigits.utf8))
+                    }
+                    guard codeKept else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                }
+                if let numberDigits {
+                    guard vault.put(cardKey, Data(numberDigits.utf8)) else {
+                        if codeDigits != nil {
+                            if let previousCode { _ = vault.put(cvcKey, previousCode) } else { vault.delete(cvcKey) }
+                        }
+                        continuation.resume(returning: false)
+                        return
+                    }
+                }
+                continuation.resume(returning: true)
+            }
+        }
+        guard kept, !isUnreadable else { return false }
+        card.updated = Date()
+        cards.removeAll { $0.id == card.id }
+        cards.append(card)
+        persist()
+        return true
+    }
+
     func delete(_ card: SavedCard) {
         cards.removeAll { $0.id == card.id }
         persist()
@@ -330,6 +388,26 @@ final class AutofillStore {
     func securityCode(for card: SavedCard) -> String? {
         guard cards.contains(where: { $0.id == card.id && $0.hasSecurityCode }) else { return nil }
         return Self.queue.sync { vault.read(Self.codeKey(card)) }.flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    /// off-main card secret read in a single Keychain queue job; callers check the device owner first
+    func secretsAsync(for card: SavedCard, includeCode: Bool) async -> (number: String, code: String?)? {
+        let shouldReadCode = includeCode && cards.contains { $0.id == card.id && $0.hasSecurityCode }
+        let vault = self.vault
+        let cardKey = card.id.uuidString
+        let cvcKey = Self.codeKey(card)
+        return await withCheckedContinuation { continuation in
+            Self.queue.async {
+                guard let number = vault.read(cardKey).flatMap({ String(data: $0, encoding: .utf8) }) else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let code = shouldReadCode
+                    ? vault.read(cvcKey).flatMap { String(data: $0, encoding: .utf8) }
+                    : nil
+                continuation.resume(returning: (number, code))
+            }
+        }
     }
 
     private nonisolated static func codeKey(_ card: SavedCard) -> String { card.id.uuidString + ".cvc" }
