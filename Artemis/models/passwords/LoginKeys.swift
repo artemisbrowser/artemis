@@ -88,10 +88,12 @@ final class LoginKeys: NSView {
 
     /// a change to the saved logins measures every frame again, under what its origin now has
     private func watchLogins() {
+        guard webView != nil else { return }
         withObservationTracking { _ = PasswordStore.shared.logins } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.settle()
-                self?.watchLogins()
+                guard let self, self.webView != nil else { return }
+                self.settle()
+                self.watchLogins()
             }
         }
     }
@@ -174,6 +176,17 @@ final class LoginKeys: NSView {
         tickets = [:]
         settling?.cancel()
         settling = nil
+    }
+
+    /// breaks references to the web view, frames, and defaults observer when the page is retired
+    func teardown() {
+        clear()
+        if let defaultsObserver {
+            NotificationCenter.default.removeObserver(defaultsObserver)
+            self.defaultsObserver = nil
+        }
+        webView = nil
+        removeFromSuperview()
     }
 
     /// hides every key until the page has held still for 150 ms, then asks each frame where they go
