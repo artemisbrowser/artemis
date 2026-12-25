@@ -40,7 +40,7 @@ Plus Picture in Picture, Peek (⇧-click a link to open it in a floating window)
 
 ## Privacy
 
-There's no account and no tracking. The AI features run on your Mac using Apple Intelligence. Error reports are off unless you turn them on, and never include your pages or browsing. Feedback is only sent when you press Send, and its message becomes a public GitHub issue unless you choose Keep this private. Anything else you attach, like a screenshot or your email, stays private.
+There's no account and no tracking. From version 1.2, unless you turn it off, your Mac is added to a daily count of how many use Artemis, with no ID, and we don't store your IP address. The AI features run on your Mac using Apple Intelligence. Error reports are off unless you turn them on, and never include your pages or browsing. Feedback is only sent when you press Send, and its message becomes a public GitHub issue unless you choose Keep this private. Anything else you attach, like a screenshot or your email, stays private.
 
 ## Requirements
 

@@ -17,13 +17,13 @@
   <h2 id="peek-title">Themes.</h2>
   <div class="panel"><p><b>Every space, its own colour.</b> Pick a solid colour, a gradient or glass, and set how bright it sits behind the sidebar.</p>
     <img src="/assets/img/know-themes.webp" width="744" height="1100" alt="" loading="lazy" decoding="async" /></div>
-  <div class="panel"><p><b>Icons too.</b> Mark each space with an emoji or a symbol, and pick one of eleven colours for the app icon.</p></div>
+  <div class="panel"><p><b>Icons too.</b> Mark each space with an emoji or a symbol, and pick one of twelve colours for the app icon (eleven in version 1.1).</p></div>
   <div class="panel"><p><b>Liquid Glass throughout.</b> Made for macOS 26, light or dark.</p></div>
 </template>
 <template id="peek-mac">
   <h2 id="peek-title">Private by default.</h2>
   <ul class="peek-list">
-    <li>There’s no account and no telemetry.</li>
+    <li>There’s no account and no tracking.</li>
     <li>
       History and tabs stay on this Mac. Passwords, passkeys and codes live in
       its keychain.
@@ -33,19 +33,51 @@
       use the same Apple Account.
     </li>
     <li>
-      Besides the pages you open and the Live Folders you set up, Artemis goes
-      online only to update its filter lists and extensions, to add uBlock
-      Origin Lite on first launch, to check for its own updates every 4 hours,
-      and to fetch a site’s icon from Google’s icon service when the site has
-      none.
+      Besides the pages you open, your extensions and anything you set up or
+      turn on yourself, such as Live Folders, Artemis goes online only for the
+      things below.
+    </li>
+    <li>
+      <b>Updates.</b> It updates its filter lists, and checks for its own
+      updates every 4 hours. From version 1.2 it also updates your extensions
+      and adds uBlock Origin Lite on first launch.
+    </li>
+    <li>
+      <b>Site icons.</b> They come from the site itself, even for a tab you
+      haven’t opened yet or a site suggested during setup. When a site has none,
+      version 1.2 sends its name to DuckDuckGo’s icon service, and version 1.1
+      to Google’s.
+    </li>
+    <li>
+      <b>Answers in the command bar, from version 1.2.</b> Ask about the
+      weather, air quality, a flight, a place, a person or a topic, and the
+      words that name it go to Open-Meteo, adsb.lol, Apple Maps, Wikidata or Wikipedia once you
+      stop typing. Weather or air quality with no place named uses the last one you asked
+      about, or your time zone’s city. Exchange rates come from Frankfurter,
+      which isn’t sent what you typed. It never happens in incognito, and you
+      can turn it off in Settings.
+    </li>
+    <li>
+      <b>Add-ons and app icons, from version 1.2.</b> The list of add-ons, their
+      pictures, and the add-ons and app icon you use are downloaded from
+      artemisbrowser.app.
+    </li>
+    <li>
+      <b>Fraud warnings.</b> Apple’s fraudulent site warning, part of macOS,
+      makes its own checks.
+    </li>
+    <li>
+      <b>The daily count, from version 1.2.</b> Unless you turn it off, your Mac is added to a daily count of how many use
+      Artemis, with no ID, and we don’t store your IP address.
     </li>
     <li>
       Search suggestions, error reports and the leaked-password check stay off
       until you turn them on.
     </li>
     <li>
-      Ask about this page is off until you turn it on, and it needs Apple
-      Intelligence. The agent in the side panel goes online through your own
+      Ask about this page is off until you turn it on. It uses Apple
+      Intelligence on your Mac, or from version 1.2 a model server you add,
+      which is then sent the page’s text and your question. The agent in the side panel goes online through your own
       account, and it’s off until you set it up.
     </li>
   </ul>

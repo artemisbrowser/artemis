@@ -461,7 +461,7 @@ export async function build(out) {
   const amount = free ? "0" : cfg.PRICE?.replace(/[^\d.]/g, "");
   const moveIn =
     "Bring your Arc spaces and tabs over before Arc stops working on 22 December.";
-  const about = `Artemis is a${free} sidebar browser for macOS 26${stage}. Spaces, pinned tabs, Peek and split view, with ads and trackers blocked from the first page. Open source, no account, no telemetry.`;
+  const about = `Artemis is a${free} sidebar browser for macOS 26${stage}. Spaces, pinned tabs, Peek and split view, with ads and trackers blocked from the first page. Open source, no account, no tracking.`;
   const share = `A${free} sidebar browser for your Mac${stage}, with ads and trackers blocked from the first page.`;
   const home = {
     ...PAGES["index.html"],
