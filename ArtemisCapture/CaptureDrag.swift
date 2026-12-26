@@ -29,28 +29,39 @@ final class CaptureDragSource: NSView, NSDraggingSource {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func mouseUp(with event: NSEvent) { down = nil }
+    /// a press that never became a drag takes its file with it
+    override func mouseUp(with event: NSEvent) {
+        down = nil
+        ready.map { try? FileManager.default.removeItem(at: $0.file.deletingLastPathComponent()) }
+        ready = nil
+    }
 
-    /// a real file is what every app takes, so the press writes one; it outlives the editor for places that read it late
+    /// a real file is what every app takes, so the press writes one; once dragged it outlives the editor for places that read it late
     override func mouseDown(with event: NSEvent) {
         (down, ready) = (event, nil)
-        guard !editor.isTyping, let image = editor.document.render() else { return }
-        CaptureEditor.sweep()
-        let folder = FileManager.default.temporaryDirectory.appending(path: "capture-drags/\(UUID().uuidString)"), file = folder.appending(path: editor.exportName)
+        guard !editor.isTyping, !editor.asksBeforeDrag else { return }
+        Task { await CaptureEditor.sweep() }
+        let folder = CaptureEditor.exports().appending(path: UUID().uuidString), file = folder.appending(path: editor.exportName)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         if editor.isTemporary { CaptureEditor.lent.insert(folder) }
         Task {
+            guard let image = await editor.document.rendered() else { return }
             async let light = CaptureDragCard.light(image)
             guard (try? await editor.lend(to: file)) != nil else { return }
             let drawn = await light
-            if down === event { ready = (image, drawn, file) }
+            if down === event { ready = (image, drawn, file) } else { try? FileManager.default.removeItem(at: folder) }
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard let down, let ready, card == nil, hypot(event.locationInWindow.x - down.locationInWindow.x, event.locationInWindow.y - down.locationInWindow.y) > 3
+        guard let down, card == nil, hypot(event.locationInWindow.x - down.locationInWindow.x, event.locationInWindow.y - down.locationInWindow.y) > 3
         else { return }
-        self.down = nil
+        if !editor.isTyping, editor.asksBeforeDrag {
+            self.down = nil
+            return editor.askBeforeDrag()
+        }
+        guard let ready else { return }
+        (self.down, self.ready) = (nil, nil)
         let item = NSDraggingItem(pasteboardWriter: ready.file as NSURL)
         item.setDraggingFrame(CGRect(origin: convert(event.locationInWindow, from: nil), size: CGSize(width: 1, height: 1)), contents: nil)
         card = CaptureDragCard(image: ready.image, light: ready.light, from: editor.canvas)

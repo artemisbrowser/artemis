@@ -455,7 +455,9 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             if let index = shown?.firstIndex(where: { $0.id == draft.id }) { shown?[index] = draft } else { shown?.append(draft) }
         }
         if let ruler { shown = (shown ?? document.marks) + [mark(ruler)] }
-        document.draw(in: context, dirty: CGRect(x: dirty.minX * s, y: dirty.minY * s, width: dirty.width * s, height: dirty.height * s), marks: shown)
+        document.draw(
+            in: context, dirty: CGRect(x: dirty.minX * s, y: dirty.minY * s, width: dirty.width * s, height: dirty.height * s), marks: shown,
+            screen: window?.colorSpace?.cgColorSpace)
         context.restoreGState()
 
         let hair = 1 / zoom

@@ -57,7 +57,8 @@ extension SelfTest {
             // as in the window: the resize strip lies over the gutter
             .overlay(alignment: .trailing) {
                 SidebarResizeHandle(
-                    width: Binding { width } set: { width = $0 }, range: 100...400, scrollerThumb: { drag.scrollerThumb }
+                    width: Binding { width } set: { width = $0 }, dragged: .constant(nil), range: 100...400,
+                    scrollerThumb: { drag.scrollerThumb }
                 )
                 .frame(width: gutter)
             }

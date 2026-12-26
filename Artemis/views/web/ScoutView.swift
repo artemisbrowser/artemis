@@ -238,7 +238,7 @@ struct ScoutView: View {
         .animation(Motion.fade, value: tabManager.isFindBarVisible)
         .overlay(alignment: .top) {
             if let request = tabManager.currentPermissionRequest {
-                PermissionPrompt(request: request)
+                PermissionPrompt(request: request).id(request.id)
             }
         }
         .overlay { LinkHoverCapsule() }
@@ -366,7 +366,7 @@ struct ScoutView: View {
     /// hands the page to the main browser as a tab in `space`, opening a browser window
     /// when none is open, then closes; stays open if no window comes
     private func promote(into space: Space) {
-        guard !isPromoting, tab?.isPrivate != true,
+        guard !isPromoting, tabManager.filesScoutPage, tab?.isPrivate != true,
             let url = tab?.url ?? tab?.lastAttemptedURL ?? tab?.pendingURL
         else { return }
         isPromoting = true
@@ -376,6 +376,8 @@ struct ScoutView: View {
                 return
             }
             tab?.stopLoading()
+            tabManager.filesScoutPage = false
+            isPromoting = false
             onClose()
         }
     }
@@ -742,6 +744,7 @@ private struct ScoutUrlField: View {
         .frame(maxWidth: isEditing ? .infinity : nil)
         .frame(height: BrowserToolbar.height)
         .overlay(alignment: .bottom) { loadingBar }
+        .sharesGlass()
         .chromeGlass(in: .capsule)
         .contentShape(Rectangle())
         .onTapGesture { if !isEditing { beginEditing() } }

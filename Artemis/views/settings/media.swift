@@ -21,8 +21,9 @@ struct MediaSettings: View {
                 }
                 SettingsToggle(
                     title: "Auto-enter when covered",
-                    info: "A playing video moves to a mini-player when another app hides it, and returns when you come back. ⌘⇧P toggles it any time.",
-                    isOn: $autoPictureInPicture.undoable("Auto Picture in Picture"))
+                    info: "A playing video moves to a mini-player when another app hides it, and returns when you come back."
+                        + (Shortcuts.shared.combo(.pip).map { " \($0.description) toggles it any time." } ?? ""),
+                    isOn: $autoPictureInPicture.undoable("Auto Mini-Player"))
                 .settingsAnchor(.autoPictureInPicture)
 
                 SettingsSliderRow(
@@ -54,7 +55,7 @@ struct MediaSettings: View {
 
             SettingsCard(title: "Sidebar") {
                 SettingsToggle(
-                    title: "Now Playing",
+                    title: "Now playing",
                     info: "Shows media controls above the spaces when a background tab plays audio or video.",
                     isOn: $showsNowPlaying.undoable("Now Playing"))
                 .settingsAnchor(.nowPlaying)

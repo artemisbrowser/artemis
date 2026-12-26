@@ -41,13 +41,38 @@ final class AddonHosting: AddonDesign, CaptureHost {
 
     func isPrivate(_ page: WKWebView) -> Bool { tab(page)?.isPrivate ?? true }
 
-    func title(of page: WKWebView) -> String { tab(page)?.displayTitle ?? "" }
+    /// the space of the page whose title was last asked for, until `freshFile` names its capture
+    private var titled: UUID?
+
+    /// names given to pages' captures and not written yet: a redacted one waits for its scan
+    private var promised: Set<URL> = []
+
+    private init() {
+        // the capture add-on posts this with a `freshFile` URL as its object once it holds that name no longer
+        NotificationCenter.default.addObserver(forName: Notification.Name("ArtemisCapture.released"), object: nil, queue: .main) { [weak self] note in
+            let file = note.object as? URL
+            MainActor.assumeIsolated { _ = file.map { self?.promised.remove($0) } }
+        }
+    }
+
+    func title(of page: WKWebView) -> String {
+        let tab = self.tab(page)
+        titled = tab.flatMap { $0.manager?.filing(of: $0).space?.id }
+        return tab?.displayTitle ?? ""
+    }
 
     var capturesFolder: URL { CaptureLibrary.folder }
 
     var downloadsFolder: URL { DownloadManager.folder }
 
-    func freshFile(named title: String, in directory: URL) -> URL { CaptureLibrary.freshFile(named: title, in: directory) }
+    func freshFile(named title: String, in directory: URL) -> URL {
+        defer { titled = nil }
+        promised = promised.filter { !FileManager.default.fileExists(atPath: $0.path) }
+        let file = CaptureLibrary.freshFile(named: title, in: directory, besides: promised)
+        promised.insert(file)
+        if directory == capturesFolder { CaptureSpaces.note(file, in: titled) }
+        return file
+    }
 
     var secretsAsked: Int { Addons.intelligence?.secretsAsked ?? 0 }
 
@@ -78,6 +103,15 @@ extension Addons {
     /// the intelligence plug-in, while it is added and loaded
     static var intelligence: IntelligenceService? { AddonPlugins.shared.service(.intelligence) }
 
+    #if ARTEMIS_LAB
+        static var canRunAsked = 0
+    #endif
+
     /// `key`'s feature is switched on, with the add-on and a model to run it
-    static func canRun(_ key: String, inPrivate: Bool = false) -> Bool { intelligence?.canRun(key, inPrivate: inPrivate) ?? false }
+    static func canRun(_ key: String, inPrivate: Bool = false) -> Bool {
+        #if ARTEMIS_LAB
+            canRunAsked += 1
+        #endif
+        return intelligence?.canRun(key, inPrivate: inPrivate) ?? false
+    }
 }

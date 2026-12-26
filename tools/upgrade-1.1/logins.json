@@ -1,0 +1,21 @@
+[
+ {
+  "id": "B2000000-0000-4000-8000-000000000050",
+  "origin": "https://signin.upgrade.example",
+  "username": "fixture",
+  "created": "@-864000",
+  "updated": "@-864000",
+  "otherNames": [
+   "fixture@upgrade.example"
+  ]
+ },
+ {
+  "id": "B2000000-0000-4000-8000-000000000051",
+  "origin": "https://office.upgrade.example",
+  "username": "worker",
+  "created": "@-864000",
+  "updated": "@-864000",
+  "lastUsed": "@-3600",
+  "profileID": "B1000000-0000-4000-8000-000000000002"
+ }
+]

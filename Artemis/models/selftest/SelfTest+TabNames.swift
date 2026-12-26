@@ -184,7 +184,7 @@ extension SelfTest {
             "tab names: the file keeps the typed names, for builds that read them by url",
             original != nil && (try? Data(contentsOf: file)) == original && store.generated(for: shared) == "Model")
 
-        // an unreadable or empty file hands nothing over and is left as it was
+        // an unreadable or empty file hands nothing over, and no save replaces its bytes
         for (label, bytes) in [("unreadable", Data("{ not json".utf8)), ("empty", Data())] {
             let odd = folder.appending(path: "\(label).json")
             try? bytes.write(to: odd)
@@ -193,8 +193,8 @@ extension SelfTest {
             oddStore.handOverCustomNames(to: [tab], archives: [])
             oddStore.saveNow()
             record(
-                "tab names: an \(label) file hands nothing over and stays as it was",
-                tab.customName == nil && (try? Data(contentsOf: odd)) == bytes)
+                "tab names: an \(label) file hands nothing over and keeps its bytes",
+                tab.customName == nil && (try? Data(contentsOf: bytes.isEmpty ? odd : odd.appendingPathExtension("unreadable"))) == bytes)
         }
     }
 }

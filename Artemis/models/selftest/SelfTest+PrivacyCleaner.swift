@@ -44,10 +44,34 @@ extension SelfTest {
         let closedGone = closed(theirs, in: UUID(), at: .now)
         let closedOld = closed(theirs, in: UUID(), at: .now - 7200)
         manager.closedTabs.insert(contentsOf: [closedMine, closedGone, closedOld], at: 0)
+        let chats = AgentChats.folder(other)
+        try? Data("{ torn".utf8).write(to: chats.appending(path: "\(UUID().uuidString).json"))
+        _ = AgentChats.shared.chats(in: other)
+        let inChats = { ((try? FileManager.default.contentsOfDirectory(atPath: chats.path)) ?? []).count }
+        let chatsBefore = inChats()
+        await PrivacyCleaner.clear([.agentChats], range: .all, in: other, manager: manager)
+        AppStorageLocation.enqueueDurableNow {}
+        record("privacy: clearing all chats takes one that couldn't be read", chatsBefore > 0 && inChats() == 0, "\(chatsBefore) files, then \(inChats())")
         other.inputHistory.recordSearch("selftest symptoms")
         await other.pageIndex.record(url: theirs, title: "Theirs", body: "selftest zanzibar ledger")
         let found = await other.pageIndex.search("zanzibar").count
+        // Clear Browsing Data's default ticks History and leaves the Archive
+        func filed(_ byHand: Bool) -> UUID {
+            let id = UUID()
+            other.archive.add(
+                id: id, url: URL(string: "https://clear-archive.selftest.example/\(byHand)")!, title: "Archived",
+                spaceName: "SelfTest", name: nil, isManual: byHand)
+            return id
+        }
+        let (shut, aged) = (filed(true), filed(false))
+        let archiveBefore = other.archive.entries.filter { [shut, aged].contains($0.id) }.count
         await PrivacyCleaner.clear([.history], range: .hour, in: other, manager: manager)
+        let archiveAfter = other.archive.entries.map(\.id)
+        record(
+            "privacy: clearing History takes the tabs closed by hand, and leaves those aged out",
+            archiveBefore == 2 && !archiveAfter.contains(shut) && archiveAfter.contains(aged),
+            "\(archiveBefore) filed, then by hand \(archiveAfter.contains(shut)), aged \(archiveAfter.contains(aged))")
+        other.archive.forget { $0.id == aged }
         let indexed = await other.pageIndex.search("zanzibar")
         record(
             "privacy: clearing history takes the page text the command bar searches", found > 0 && indexed.isEmpty,
@@ -59,11 +83,17 @@ extension SelfTest {
         let stayed = await other.pageIndex.search("wombat").count
         let retried = await PrivacyCleaner.clear([.pageText], range: .hour, in: other, manager: manager)
         let gone = await other.pageIndex.search("wombat").count
-        let (failedLine, retriedLine) = (PrivacyCleaner.outcome(of: failed, at: .now), PrivacyCleaner.outcome(of: retried, at: .now))
+        let (failedLine, retriedLine) = (PrivacyCleaner.outcome(of: failed, at: .now, keepsCopy: false), PrivacyCleaner.outcome(of: retried, at: .now, keepsCopy: false))
         record(
-            "privacy: a page-text clear that fails says so, not \"Cleared\", and a retry takes the text",
-            stayed > 0 && !failedLine.hasPrefix("Cleared") && gone == 0 && retriedLine.hasPrefix("Cleared"),
+            "privacy: a page-text clear that fails says so, not \"Cleared\", finds none of the text, and a retry takes it",
+            stayed == 0 && !failedLine.hasPrefix("Cleared") && gone == 0 && retriedLine.hasPrefix("Cleared"),
             "\(failedLine) \(stayed) hits · \(retriedLine) \(gone) hits")
+        let both = PrivacyCleaner.outcome(of: [.history, .pageText], at: .now, keepsCopy: true)
+        record(
+            "privacy: a clear that failed names only what is left, and says it goes on trying",
+            both == "Couldn't clear history yet. Artemis will keep trying until you quit. "
+                + "Page text is still on this Mac, hidden from search. Artemis will try again next time it opens.", both)
+
         record(
             "privacy: clearing the last hour takes the recent searches the empty command bar lists",
             other.inputHistory.searches.isEmpty, other.inputHistory.searches.joined(separator: ", "))
@@ -77,6 +107,21 @@ extension SelfTest {
             !stillClosed.contains(closedGone.id) && stillClosed.contains(closedMine.id)
                 && stillClosed.contains(closedOld.id))
         manager.closedTabs.removeAll { $0.id == closedMine.id || $0.id == closedOld.id }
+
+        // a damaged copy can't be searched for the last hour's part
+        let damaged = other.history.fileURL.appendingPathExtension("unreadable")
+        try? Data("{ torn".utf8).write(to: damaged)
+        var lines: [String] = []
+        for range in [ClearRange.hour, .all] {
+            let failed = await PrivacyCleaner.clear([.history], range: range, in: other, manager: manager)
+            lines.append(PrivacyCleaner.outcome(of: failed, at: .now, keepsCopy: PrivacyCleaner.keepsCopy(of: [.history], range: range, in: other)))
+        }
+        record(
+            "privacy: clearing an hour says a damaged file's copy may still hold it; clearing all time deletes the copy",
+            lines[0].hasPrefix("Cleared ") && lines[0].hasSuffix(", except in the copy kept of a damaged file.")
+                && lines[1].hasPrefix("Cleared ") && !lines[1].contains("copy") && !FileManager.default.fileExists(atPath: damaged.path),
+            lines.joined(separator: " · "))
+
         manager.currentProfile.history.forget { $0.url == mine }
         let probe = FileManager.default.temporaryDirectory.appendingPathComponent("selftest-clearprobe-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: probe, withIntermediateDirectories: true)
@@ -155,6 +200,27 @@ extension SelfTest {
             other.history.record(url: ranged, title: "Ranged")
             let now = Date().timeIntervalSince1970 * 1000
             let spanned = await ask("history.delete", ["start": now - 60_000, "end": now + 60_000])["urls"] as? [String] ?? []
+            let vault = Space(name: "SelfTest Vault", icon: "lock.fill", profileID: other.id)
+            manager.spaces.append(vault)
+            vault.requiresUnlock = true
+            let shutID = filed(true), agedID = filed(false), vaultedID = UUID()
+            other.archive.add(
+                id: vaultedID, url: URL(string: "https://clear-vaulted.selftest.example/")!, title: "Vaulted",
+                spaceName: vault.name, space: vault.id, name: nil, isManual: true)
+            let names = [shutID: "by hand", agedID: "aged", vaultedID: "locked away"]
+            let left = { Set(other.archive.entries.map(\.id)).intersection(names.keys).map { names[$0]! }.sorted() }
+            let archiveBefore = left()
+            _ = await ask("browsingData.remove", ["types": ["history"], "since": now - 60_000])
+            let archiveRanged = left()
+            _ = await ask("browsingData.remove", ["types": ["history"], "since": 0.0])
+            let archiveAll = left()
+            vault.requiresUnlock = false
+            other.archive.forget { names.keys.contains($0.id) }
+            manager.spaces.removeAll { $0 === vault }
+            record(
+                "privacy: an extension's history clear takes the tabs closed by hand, but not those aged out or in a locked space",
+                archiveBefore.count == 3 && archiveRanged == ["aged", "locked away"] && archiveAll == archiveRanged,
+                "\(archiveBefore), after a ranged clear \(archiveRanged), after a whole clear \(archiveAll)")
             record(
                 "privacy: an extension's browsingData.remove refuses origins with history or a bad origin, and removes nothing",
                 answers == [

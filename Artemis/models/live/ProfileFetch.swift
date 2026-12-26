@@ -22,6 +22,16 @@ enum ProfileFetch {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) "
         + "Version/\(BrowserTab.currentSafariVersion) Safari/605.1.15"
 
+    /// the sessions a profile's fetches are running in
+    private static var running: [UUID: Set<URLSession>] = [:]
+
+    /// ends the fetches of a deleted profile, which `send` then refuses
+    static func cancel(in profile: UUID) {
+        for session in running.removeValue(forKey: profile) ?? [] {
+            Task { for task in await session.allTasks { task.cancel() } }
+        }
+    }
+
     /// `withCookies` sends the profile's cookies for `url` and keeps the live ones a successful reply
     /// sets for the same host; without it nothing is sent or kept. a redirect elsewhere carries no cookies
     static func send(
@@ -41,11 +51,18 @@ enum ProfileFetch {
         if withCookies, let cookies = await ExtensionProxyBridge.cookieHeader(for: url, in: profile) {
             request.setValue(cookies, forHTTPHeaderField: "Cookie")
         }
+        // its proxy went with it, so a request now would go out direct
+        guard !ProfileStore.isDeleted(profile) else { throw .refused }
         let configuration = ExtensionProxyBridge.sessionConfiguration(in: profile)
         configuration.timeoutIntervalForResource = 15
         let session = URLSession(configuration: configuration, delegate: BridgedFetchRedirects(), delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        running[profile, default: []].insert(session)
+        defer {
+            running[profile]?.remove(session)
+            session.finishTasksAndInvalidate()
+        }
         let (response, setCookie) = try await download(request, via: session)
+        guard !ProfileStore.isDeleted(profile) else { throw .refused }
         // a refusal's Set-Cookie may expire the session the open tab still uses
         if withCookies, (200..<300).contains(response.status), let setCookie, response.url.host() == url.host() {
             let store = ProfileStore.dataStore(for: profile).httpCookieStore
@@ -62,24 +79,11 @@ enum ProfileFetch {
     nonisolated private static func download(_ request: URLRequest, via session: URLSession) async throws(LiveFailure)
         -> (Response, setCookie: String?)
     {
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do { (bytes, response) = try await session.bytes(for: request) } catch { throw .network }
-        defer { bytes.task.cancel() }
-        guard let http = response as? HTTPURLResponse, let url = http.url else { throw .network }
-        guard http.expectedContentLength <= maxBytes else { throw .unreadable }
-        var body = Data()
-        var tooLarge = false
-        do {
-            for try await byte in bytes {
-                body.append(byte)
-                if body.count > maxBytes {
-                    tooLarge = true
-                    break
-                }
-            }
+        let body: Data, response: URLResponse
+        do { (body, response) = try await session.data(for: request, cap: maxBytes) } catch is URLSession.OverCap {
+            throw .unreadable
         } catch { throw .network }
-        if tooLarge { throw .unreadable }
+        guard let http = response as? HTTPURLResponse, let url = http.url else { throw .network }
         var headers: [String: String] = [:]
         var setCookie: String?
         for (key, value) in http.allHeaderFields {

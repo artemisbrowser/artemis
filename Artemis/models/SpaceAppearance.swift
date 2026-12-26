@@ -104,10 +104,12 @@ private struct ChromeInkKey: EnvironmentKey {
     static let defaultValue: Color = .white
 }
 
-/// the accent of the space a view is drawn for, which during a carousel slide
-/// is not the manager's current space
-private struct SpaceAccentKey: EnvironmentKey {
-    static let defaultValue: Color = .white
+/// the space whose accent a view draws, which during a carousel slide is not the manager's
+/// current one; nil for the backdrop's blend. a reference, so a re-tint never changes the environment;
+/// weak, as SwiftUI can keep an environment after its view has gone
+private struct AccentSpaceKey: EnvironmentKey {
+    struct Hold { weak var space: Space? }
+    static let defaultValue = Hold()
 }
 
 extension EnvironmentValues {
@@ -116,8 +118,8 @@ extension EnvironmentValues {
         set { self[ChromeInkKey.self] = newValue }
     }
 
-    var spaceAccent: Color {
-        get { self[SpaceAccentKey.self] }
-        set { self[SpaceAccentKey.self] = newValue }
+    var accentSpace: Space? {
+        get { self[AccentSpaceKey.self].space }
+        set { self[AccentSpaceKey.self] = AccentSpaceKey.Hold(space: newValue) }
     }
 }

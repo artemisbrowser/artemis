@@ -48,7 +48,7 @@ struct LinksSettings: View {
             }
 
             SettingsCard(
-                title: "Describe a rule",
+                title: "Describe a Rule",
                 info: "Write a sentence and Artemis drafts a rule from it on this Mac. Nothing is added until you approve it."
             ) {
                 HStack(spacing: 10) {
@@ -81,7 +81,7 @@ struct LinksSettings: View {
                 if let proposal { proposalView(proposal) }
             }
 
-            SettingsCard(title: "Links from other apps") {
+            SettingsCard(title: "Links from Other Apps") {
                 SettingsPopUp(
                     title: "A link that matches a rule",
                     info: "Links that match no rule always open in Scout.",
@@ -142,7 +142,7 @@ struct LinksSettings: View {
                     .lineLimit(2)
             }
             HStack(spacing: 8) {
-                Button("Add rule") {
+                Button("Add Rule") {
                     if let destination {
                         routing.add(pattern: proposal.pattern, spaceID: destination.id)
                     }

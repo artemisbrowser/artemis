@@ -20,7 +20,7 @@ struct BoostStylePane: View {
                 if style.colour != nil { SliderRow(fine: StyleEdit.strength, edit: edit) }
             }
             SettingsCard(title: "Text") {
-                if let tab = tabManager.selectedTab { TextSizeRow(tab: tab) }
+                if let tab = tabManager.unlockedContentTab { TextSizeRow(tab: tab) }
                 SettingsPlainRow(title: "Font") {
                     Picker("Font", selection: Binding { style.font } set: { edit.set(\.font, $0) }) {
                         Text("Site's Own").tag(String?.none)

@@ -172,11 +172,10 @@ struct PageDialogPanel: View {
             }
             AccessibilityNotification.Announcement(detail.isEmpty ? title : "\(title). \(detail)").post()
         }
-        // a fresh question never inherits the last one's typed text or checkbox
-        .id(request.id)
     }
 
     private func answer(_ confirmed: Bool, trustEveryApp: Bool? = nil) {
+        guard tab.pendingDialog === request, SpaceLock.shared.unlocked(tab, in: tab.manager?.space(of: tab)) != nil else { return }
         tab.answerDialog(confirmed, text: text, secondary: secondary, checked: checked, trustEveryApp: trustEveryApp)
     }
 }
@@ -187,7 +186,8 @@ extension View {
     func pageDialog(for tab: BrowserTab, isShown: Bool = true) -> some View {
         overlay {
             if let request = tab.pendingDialog {
-                PageDialogPanel(tab: tab, request: request, isShown: isShown)
+                // a fresh question never inherits the last one's typed text or checkbox
+                PageDialogPanel(tab: tab, request: request, isShown: isShown).id(request.id)
             }
         }
         .animation(Motion.fade, value: tab.pendingDialog?.id)

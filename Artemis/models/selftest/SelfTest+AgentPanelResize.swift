@@ -96,20 +96,18 @@ extension SelfTest {
         try? await Task.sleep(for: .seconds(2))
         let grab = hit(inRim(), height / 2).contains("HandleView") ? inRim() : frameView.bounds.width - width() + 3
         let counter = Bench.FrameCounter()
-        var widest = width()
         counter.start(in: frameView)
         let start = CACurrentMediaTime()
         send(.leftMouseDown, grab, height / 2)
         while CACurrentMediaTime() - start < 3 {
             send(.leftMouseDragged, grab - 150 * sin(.pi * (CACurrentMediaTime() - start) / 3), height / 2)
-            widest = max(widest, width())
             try? await Task.sleep(for: .milliseconds(8))
         }
         send(.leftMouseUp, grab, height / 2)
         let wall = CACurrentMediaTime() - start
         counter.stop()
         note(
-            "agent panel resize: 3s drag to \(Int(widest)) wide: \(counter.frames) frames in \(String(format: "%.2f", wall))s, missed \(Int((wall * 120).rounded()) - counter.frames), window moves \(drags)")
+            "agent panel resize: 3s drag 150 pt out and back: \(counter.frames) frames in \(String(format: "%.2f", wall))s, missed \(Int((wall * 120).rounded()) - counter.frames), window moves \(drags)")
     }
 
     static func testAgentPanelPlace(manager: TabManager) async {

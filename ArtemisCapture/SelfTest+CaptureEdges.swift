@@ -130,6 +130,169 @@ extension SelfTest {
         } else {
             record("capture edges: a capture opens", false)
         }
+        await quitWithMarks(on: tab, folder: CaptureLibrary.folder)
+        await closeWithMarks(on: tab, folder: CaptureLibrary.folder)
+        await closeTwice(on: tab, folder: CaptureLibrary.folder)
+        await nameFreed(on: tab)
+    }
+
+    /// a second close press while a screenshot from elsewhere is still being saved
+    private static func nameFreed(on tab: CapturePage) async {
+        var names: [String] = []
+        for _ in 0..<2 {
+            guard let editor = await PageCaptureFlow.take(.visible, of: tab) else { break }
+            names.append(editor.file.lastPathComponent)
+            try? FileManager.default.removeItem(at: editor.file)
+            editor.window.close()
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        record(
+            "capture edges: a capture gone by the time its editor closes leaves its name to the next capture of that page",
+            names.count == 2 && names[0] == names[1], names.joined(separator: ", "))
+    }
+
+    private static func closeTwice(on tab: CapturePage, folder: URL) async {
+        guard let taken = await PageCaptureFlow.take(.visible, of: tab) else { return record("capture edges: a capture to close twice", false) }
+        let disk = FileManager.default, name = "closetwice-\(UUID().uuidString)"
+        let file = disk.temporaryDirectory.appending(path: "\(name).png")
+        try? disk.moveItem(at: taken.file, to: file)
+        taken.window.close()
+        func copies() -> [String] { ((try? disk.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(name) } }
+        defer {
+            try? disk.removeItem(at: file)
+            for copy in copies() { try? disk.removeItem(at: folder.appending(path: copy)) }
+        }
+        await CaptureEditor.show(file, source: nil, isScreenshot: true)
+        guard let editor = CaptureEditor.open.first(where: { $0.file == file }) else { return record("capture edges: a screenshot opens", false) }
+        editor.document.add(CaptureMark(kind: .box, from: .zero, to: CGPoint(x: 40, y: 40), color: .blue))
+        let window = editor.window
+        window.performClose(nil)
+        await Task.yield()
+        window.performClose(nil)
+        // the first save lands before the main thread is free for the second
+        Thread.sleep(forTimeInterval: 1)
+        await settle(.seconds(10)) { !CaptureEditor.open.contains { $0 === editor } }
+        try? await Task.sleep(for: .seconds(1))
+        let saved = copies()
+        record(
+            "capture edges: two quick closes save a screenshot's marks once",
+            saved.count == 1 && !CaptureEditor.open.contains { $0 === editor }, "\(saved.count) copies")
+    }
+
+    /// closing a capture from the Library whose marks can't be written keeps it open and says so, then asks
+    private static func closeWithMarks(on tab: CapturePage, folder: URL) async {
+        guard let taken = await PageCaptureFlow.take(.visible, of: tab) else { return record("capture edges: a capture to close", false) }
+        let file = taken.file, disk = FileManager.default
+        taken.window.close()
+        defer {
+            try? disk.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            CaptureEditor.open.filter { $0.file == file }.forEach { $0.window.close() }
+            try? disk.removeItem(at: file)
+        }
+        await CaptureEditor.show(file, source: nil, isScreenshot: false)
+        guard let editor = CaptureEditor.open.first(where: { $0.file == file }) else { return record("capture edges: the capture opens again", false) }
+        func isOpen() -> Bool { CaptureEditor.open.contains { $0 === editor } }
+        func views<V: NSView>(_ type: V.Type, in view: NSView?) -> [V] {
+            view.map { ($0 as? V).map { [$0] } ?? $0.subviews.flatMap { views(type, in: $0) } } ?? []
+        }
+        /// presses the close button and waits for a sheet or the window to go; the sheet's words
+        func close() async -> String {
+            editor.window.performClose(nil)
+            await settle(.seconds(10)) { editor.window.attachedSheet != nil || !isOpen() }
+            return views(NSTextField.self, in: editor.window.attachedSheet?.contentView).map(\.stringValue).joined(separator: " ")
+        }
+        func press(_ title: String) async {
+            views(NSButton.self, in: editor.window.attachedSheet?.contentView).first { $0.title == title }?.performClick(nil)
+            await settle { editor.window.attachedSheet == nil }
+        }
+        func mark(_ side: CGFloat) { editor.document.add(CaptureMark(kind: .box, from: .zero, to: CGPoint(x: side, y: side), color: .blue)) }
+        let before = try? Data(contentsOf: file)
+        mark(40)
+        try? disk.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        let first = await close()
+        let isHeld = isOpen()
+        if let sheet = editor.window.attachedSheet { editor.window.endSheet(sheet) }
+        await settle { editor.window.attachedSheet == nil }
+        record(
+            "capture edges: closing on marks that can't be written keeps the window open and says why", isHeld && first.contains("permission"),
+            "open \(isHeld), \(first)")
+        guard isHeld else { return }
+        let second = await close()
+        await press("Cancel")
+        record(
+            "capture edges: a second close asks, and Cancel keeps the window",
+            isOpen() && second.contains("If you close now, your latest changes to this capture will be lost."), second)
+        try? disk.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        let start = ContinuousClock.now
+        let landed = await close()
+        let took = ContinuousClock.now - start
+        let after = try? Data(contentsOf: file)
+        record(
+            "capture edges: once the marks can be written it closes with them on disk", !isOpen() && landed.isEmpty && after != nil && after != before,
+            "closed in \(took), \(landed)")
+        await CaptureEditor.show(file, source: nil, isScreenshot: false)
+        guard let again = CaptureEditor.open.first(where: { $0.file == file }) else { return record("capture edges: the capture opens once more", false) }
+        again.document.add(CaptureMark(kind: .box, from: .zero, to: CGPoint(x: 80, y: 80), color: .blue))
+        try? disk.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        for _ in 0..<2 {
+            again.window.performClose(nil)
+            await settle(.seconds(10)) { again.window.attachedSheet != nil }
+            if let button = views(NSButton.self, in: again.window.attachedSheet?.contentView).first(where: { $0.title == "Close Anyway" }) {
+                button.performClick(nil)
+            } else if let sheet = again.window.attachedSheet {
+                again.window.endSheet(sheet)
+                await settle { again.window.attachedSheet == nil }
+            }
+        }
+        await settle { !CaptureEditor.open.contains { $0 === again } }
+        record(
+            "capture edges: Close Anyway closes it and leaves the file as it was",
+            !CaptureEditor.open.contains { $0 === again } && (try? Data(contentsOf: file)) == after)
+    }
+
+    /// marks that can't be written hold the quit back, and Cancel keeps what the editor lent
+    private static func quitWithMarks(on tab: CapturePage, folder: URL) async {
+        guard let editor = await PageCaptureFlow.take(.visible, of: tab) else { return record("capture edges: a capture to quit on", false) }
+        editor.export.format = .jpeg
+        let lent = await editor.exported()
+        editor.document.add(CaptureMark(kind: .box, from: .zero, to: CGPoint(x: 40, y: 40), color: .blue))
+        func views<V: NSView>(_ type: V.Type, in view: NSView?) -> [V] {
+            view.map { ($0 as? V).map { [$0] } ?? $0.subviews.flatMap { views(type, in: $0) } } ?? []
+        }
+        func ask() async -> (words: String, reply: NSApplication.TerminateReply?, took: Duration) {
+            var reply: NSApplication.TerminateReply?, took = Duration.zero
+            RunLoop.main.add(Timer(timeInterval: 0, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    let start = ContinuousClock.now
+                    reply = NSApp.delegate?.applicationShouldTerminate?(NSApp)
+                    CaptureEditor.flushAllNow()
+                    took = ContinuousClock.now - start
+                }
+            }, forMode: .common)
+            await settle(.seconds(15)) { reply != nil || NSApp.modalWindow != nil }
+            let window = NSApp.modalWindow
+            let words = views(NSTextField.self, in: window?.contentView).map(\.stringValue).joined(separator: " ")
+            views(NSButton.self, in: window?.contentView).first { $0.title == "Cancel" }?.performClick(nil)
+            await settle(.seconds(10)) { reply != nil }
+            return (words, reply, took)
+        }
+        let before = try? Data(contentsOf: editor.file)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        let refused = await ask()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        record(
+            "capture edges: marks that can't be written hold a quit back",
+            refused.reply == .terminateCancel && refused.words.contains("Some changes couldn't be saved"),
+            refused.words.isEmpty ? "asked nothing" : refused.words)
+        record(
+            "capture edges: and Cancel keeps the file a share was given", lent.map { FileManager.default.fileExists(atPath: $0.path) } == true)
+        let landed = await ask()
+        record(
+            "capture edges: once they can be, the next quit writes them and asks nothing",
+            landed.reply == .terminateNow && before != nil && (try? Data(contentsOf: editor.file)) != before,
+            "\(landed.words) both saves of \(editor.document.source.width)×\(editor.document.source.height) took \(landed.took)")
+        editor.window.close()
+        try? FileManager.default.removeItem(at: editor.file)
     }
 }
 #endif

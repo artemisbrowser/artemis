@@ -136,18 +136,13 @@ extension SelfTest {
             await WebAssembly.instantiate(empty);
             return "ok";
           });
-          // the Safari-flavoured endpoint Bitwarden actually talks to,
-          // round-tripped through the app (clipboard restored afterwards)
+          // the Safari-flavoured endpoint Bitwarden actually talks to, round-tripped through the app
           await attempt("bitwardenClipboard", async () => {
             const bw = "com.bitwarden.desktop";
-            const previous = await api.runtime.sendNativeMessage(
-              bw, { command: "readFromClipboard" });
             await api.runtime.sendNativeMessage(
               bw, { command: "copyToClipboard", data: "artemis-mv2-clip" });
             const read = await api.runtime.sendNativeMessage(
               bw, { command: "readFromClipboard" });
-            await api.runtime.sendNativeMessage(
-              bw, { command: "copyToClipboard", data: typeof previous === "string" ? previous : "" });
             return read === "artemis-mv2-clip" ? "ok" : "got: " + String(read);
           });
           api.runtime.sendNativeMessage("app.artemis.compat", out);

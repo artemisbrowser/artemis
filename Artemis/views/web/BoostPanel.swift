@@ -15,8 +15,8 @@ struct BoostPanel: View {
     @State private var reviewing: Boost?
     @AppStorage(BoostInjection.enabledKey) private var boostsOn = true
 
-    /// the open page's site, when it can hold a Boost
-    private var pageSite: String? { BoostStore.site(of: tabManager.selectedTab?.url) }
+    /// the open page's site, when it can hold a Boost and no lock hides it
+    private var pageSite: String? { BoostStore.site(of: tabManager.unlockedContentTab?.url) }
     private var site: String? { isEverySite || pageSite == nil ? Boost.everySite : pageSite }
     /// the stored Boost, or the one the first change will store
     private var boost: Boost { site.flatMap(store.covering) ?? Boost(host: site ?? Boost.everySite) }
@@ -47,7 +47,7 @@ struct BoostPanel: View {
         .foregroundStyle(ink)
         .task(id: tabManager.isBoostPanelVisible) {
             guard !tabManager.isBoostPanelVisible else { return isMounted = true }
-            try? await Task.sleep(for: .seconds(Motion.sidebarSpring.settlingDuration))
+            try? await Task.sleep(for: .seconds(Motion.panelSlideSpring.settlingDuration))
             if !Task.isCancelled { isMounted = false }
         }
         .sheet(item: $reviewing) { boost in
@@ -187,7 +187,7 @@ enum BoostPane: String, CaseIterable {
 extension BoostStore {
     /// stores `boost` with `edit` made. what the owner changes by hand keeps an approval the Boost
     /// already had; a preview skips the disk until the change that ends it
-    func edit(_ boost: Boost, saving: Bool = true, unsaved: Bool = false, _ edit: (inout Boost) -> Void) {
+    func edit(_ boost: Boost, saving: Bool = true, unsaved: Bool, _ edit: (inout Boost) -> Void) {
         var new = boost
         edit(&new)
         let keepsTrust = BoostInjection.isTrusted(boost)
@@ -238,11 +238,11 @@ private struct BoostZapPane: View {
             }
             .buttonStyle(.glass)
             .modifier(ChromeGlassScheme())
-            .disabled(BoostStore.site(of: tabManager.selectedTab?.url) == nil)
+            .disabled(BoostStore.site(of: tabManager.unlockedContentTab?.url) == nil)
             .frame(maxWidth: .infinity)
         }
         let zaps = boost.zaps ?? []
-        let once = tabManager.selectedTab?.onceZaps ?? []
+        let once = tabManager.unlockedContentTab?.onceZaps ?? []
         if zaps.isEmpty, once.isEmpty {
             Text("Nothing is hidden here.")
                 .font(.system(size: 12))
@@ -257,7 +257,7 @@ private struct BoostZapPane: View {
                 }
             }
         }
-        if !once.isEmpty, let tab = tabManager.selectedTab {
+        if !once.isEmpty, let tab = tabManager.unlockedContentTab {
             Text("Until Reload")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(ink.opacity(0.6))
@@ -306,7 +306,7 @@ private struct ZapRow: View {
         .onHover { inside in
             isHovered = inside
             end()
-            guard inside, let tab = tabManager.selectedTab else { return }
+            guard inside, let tab = tabManager.unlockedContentTab else { return }
             BoostZap.peek(selector, on: true, in: tab)
             peeking = tab
         }

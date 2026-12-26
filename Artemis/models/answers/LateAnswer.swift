@@ -93,6 +93,7 @@ enum LateAnswer: Hashable {
             return Answer(id: "air", title: "Air quality", caption: place.capitalized, body: "", art: .symbol("aqi.medium"), action: .copy(""), isPending: true)
         case .translate: return nil
         case .flight(let flight):
+            guard flight.isLikely else { return nil }
             var card = FlightAnswer.answer(flight)
             card.isPending = true
             return card
@@ -125,7 +126,14 @@ enum LateAnswer: Hashable {
         switch self {
         case .define(let word): return await DictionaryAnswer.lookup(word)
         case .translate(let text, let code): return await TranslateAnswer.lookup(text, to: code)
-        case .flight(let flight): answer = await FlightAnswer.live(flight, profile: profile)
+        case .flight(let flight):
+            var card = await FlightAnswer.live(flight, profile: profile)
+            if !flight.isLikely {
+                if card == nil, await FlightAnswer.route(flight, profile: profile) != nil { card = FlightAnswer.answer(flight) }
+                // nothing was shown while asking, so it lands under the rows already there
+                card?.trails = true
+            }
+            answer = card
         case .place(let query, let directions): answer = await PlaceAnswer.lookup(query, directions: directions, profile: profile)
         case .currency(let query):
             await CurrencyAnswer.refresh(profile: profile)
@@ -146,7 +154,7 @@ enum LateAnswer: Hashable {
             }
             Self.found[Asked(profile: profile, request: self)] = (Date(), answer)
         }
-        if case .flight(let flight) = self { return answer ?? FlightAnswer.answer(flight) }
+        if case .flight(let flight) = self, flight.isLikely { return answer ?? FlightAnswer.answer(flight) }
         return answer
     }
 }

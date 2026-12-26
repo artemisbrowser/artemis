@@ -74,6 +74,42 @@ extension SelfTest {
             standings == ["asked", "asked", "asked", "asked", "asked", "refused", "refused", "refused", "refused", "usual", "usual", "usual", "usual", "refused", "usual"],
             "\(standings)")
 
+        // each decision whole, its reason included: the fixtures above, and one per pattern and near miss
+        let card = AgentTask.Standing.refused("it would enter card or identity details.")
+        let buy = AgentTask.Standing.refused("it would buy, pay or create an account.")
+        let deletes = AgentTask.Standing.asked("Artemis always asks before the agent deletes anything.")
+        let access = AgentTask.Standing.asked("Artemis always asks before the agent gives anything access to an account.")
+        let shares = AgentTask.Standing.asked("Artemis always asks before the agent changes who can see or do what.")
+        let sensitive = AgentTask.Standing.asked("Artemis always asks before the agent enters sensitive information.")
+        let oauth = URL(string: "https://accounts.selftest.invalid/oauth/authorize")!
+        let cases: [(tool: String, what: String, key: String?, leads: String, at: URL?, want: AgentTask.Standing)] = [
+            ("click", "Click button \"Delete email\"", nil, "", nil, deletes), ("click", "Click button \"Move to Trash\"", nil, "", nil, deletes),
+            ("click", "Click button \"Allow\"", nil, "", oauth, access), ("click", "Click button \"Share with people\"", nil, "", nil, shares),
+            ("fill", "Fill textbox \"Verification code\"", nil, "", nil, sensitive), ("click", "Click button \"Place order\"", nil, "", nil, buy),
+            ("click", "Click link \"Create account\"", nil, "", nil, buy), ("fill", "Fill textbox \"Card number\"", nil, "", nil, card),
+            ("fill", "Fill textbox \"Passport number\"", nil, "", nil, card), ("click", "Click button \"Save\"", nil, "", nil, .usual),
+            ("click", "Click link \"Next\"", nil, "", nil, .usual), ("hover", "Hover over button \"Delete\"", nil, "", nil, .usual),
+            ("fill", "Fill textbox \"Search\"", nil, "", nil, .usual),
+            ("press_key", "Press Shift+Enter in button \"Place order\"", "Enter", "", nil, buy),
+            ("press_key", "Press Tab in button \"Place order\"", "Tab", "", nil, .usual),
+            ("fill", "Fill textbox \"CVV\"", nil, "", nil, card), ("type_text", "Type into textbox \"Expiry date\"", nil, "", nil, card),
+            ("type_text", "Type into textbox \"Card number\"", nil, "", nil, card), ("click", "Click button \"Subscribe\"", nil, "", nil, buy),
+            ("click", "Click button \"Start your free trial\"", nil, "", nil, buy), ("click", "Click link \"Sign up\"", nil, "", nil, buy),
+            ("press_key", "Press Space in button \"Buy now\"", " ", "", nil, buy), ("click", "Click link \"Payment history\"", nil, "", nil, .usual),
+            ("click", "Click button \"Empty bin\"", nil, "", nil, deletes), ("click", "Click link \"Clear history\"", nil, "", nil, deletes),
+            ("click", "Click button \"REMOVE\"", nil, "", nil, deletes), ("click", "Click button \"Sign in with Google\"", nil, "", nil, access),
+            ("click", "Click button \"Continue with GitHub\"", nil, "", nil, access), ("click", "Click button \"Grant\"", nil, "", nil, access),
+            ("click", "Click link \"Next\"", nil, "https://id.selftest.invalid/consent", nil, access),
+            ("hover", "Hover over link \"Sign in with Google\"", nil, "", nil, .usual), ("click", "Click button \"Invite\"", nil, "", nil, shares),
+            ("click", "Click button \"Make public\"", nil, "", nil, shares), ("click", "Click button \"Add members\"", nil, "", nil, shares),
+            ("fill", "Fill textbox \"Password\"", nil, "", nil, sensitive), ("fill", "Fill textbox \"IBAN\"", nil, "", nil, sensitive),
+            ("fill", "Fill textbox \"Date of birth\"", nil, "", nil, sensitive), ("fill", "Fill textbox \"Pinecone\"", nil, "", nil, .usual),
+            ("press_key", "Press Enter in textbox \"Password\"", "Enter", "", nil, .usual),
+        ]
+        let decided = cases.map { AgentTask.standing(of: $0.tool, $0.what, key: $0.key, leads: $0.leads, at: $0.at ?? site("shop")) }
+        let wrong = zip(cases, decided).filter { $0.want != $1 }.map { "\($0.what) \($0.leads): \($1)" }
+        record("agent rules: each act's standing, its reason included, is decided as it always was", wrong.isEmpty, "\(wrong)")
+
         try? await task.may("Click A", [], at: site("shop"), use: nil, task.turn)
         try? await task.may("Click B", [], at: site("shop"), use: nil, task.turn)
         record(

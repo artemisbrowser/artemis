@@ -166,10 +166,11 @@ struct SettingsStage<Content: View>: View {
 struct SettingsPlainRow<Control: View>: View {
     let title: String
     var info: String?
+    var alignment = VerticalAlignment.center
     @ViewBuilder var control: Control
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(alignment: alignment, spacing: 6) {
             Text(title)
             if let info { InfoButton(info) }
             Spacer(minLength: 12)
@@ -330,24 +331,32 @@ struct SettingsTiles<Value: Hashable, Art: View>: View {
     var info: String?
     @Binding var selection: Value
     let options: [(value: Value, label: String)]
-    /// drawn in a 64 × 40 pt tile
+    /// the size of `art` that is a picture, cornered at `Radius.row`; nil draws it as a glyph in a 64 × 40 pt tile
+    var picture: CGSize?
     @ViewBuilder var art: (Value) -> Art
+    @FocusState private var focused: Value?
+    @Environment(\.layoutDirection) private var direction
 
     var body: some View {
-        SettingsPlainRow(title: title, info: info) {
-            HStack(alignment: .top, spacing: 8) {
+        // a picture's ring goes round it, a glyph tile's inside its edge
+        let ring: CGFloat = picture == nil ? 2 : 3, outset = picture == nil ? 0 : ring
+        let corner = picture == nil ? Radius.field : Radius.row
+        SettingsPlainRow(title: title, info: info, alignment: picture == nil ? .center : .top) {
+            HStack(alignment: .top, spacing: picture == nil ? 8 : 14) {
                 ForEach(options, id: \.value) { option in
                     let chosen = option.value == selection
                     Button { selection = option.value } label: {
                         VStack(spacing: 4) {
                             art(option.value)
                                 .foregroundStyle(chosen ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
-                                .frame(width: 64, height: 40)
-                                .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.field, style: .continuous))
+                                .frame(width: picture?.width ?? 64, height: picture?.height ?? 40)
+                                .background(.primary.opacity(0.08), in: .rect(cornerRadius: corner, style: .continuous))
                                 .overlay {
-                                    RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
-                                        .strokeBorder(Color.accentColor, lineWidth: chosen ? 2 : 0)
+                                    RoundedRectangle(cornerRadius: corner + outset, style: .continuous)
+                                        .strokeBorder(Color.accentColor, lineWidth: chosen ? ring : 0)
+                                        .padding(-outset)
                                 }
+                                .padding(outset)
                             Text(option.label)
                                 .font(.subheadline.weight(chosen ? .semibold : .regular))
                                 .foregroundStyle(chosen ? .primary : .secondary)
@@ -356,9 +365,18 @@ struct SettingsTiles<Value: Hashable, Art: View>: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .focused($focused, equals: option.value)
                     .accessibilityLabel(option.label)
                     .accessibilityAddTraits(chosen ? .isSelected : [])
                 }
+            }
+            .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+                guard let index = options.firstIndex(where: { $0.value == focused }) else { return .ignored }
+                let next = index + ((press.key == .rightArrow) == (direction == .leftToRight) ? 1 : -1)
+                guard options.indices.contains(next) else { return .handled }
+                selection = options[next].value
+                focused = options[next].value
+                return .handled
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(title)

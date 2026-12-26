@@ -10,6 +10,7 @@ struct ShortcutsSettings: View {
     @State private var query = ""
     @State private var changedOnly = false
     @State private var confirmsReset = false
+    @State private var showsTour = false
 
     var body: some View {
         // a misspelling is only guessed at when nothing matches as typed
@@ -17,7 +18,7 @@ struct ShortcutsSettings: View {
         let (commands, fixed) = exact.commands.isEmpty && exact.fixed.isEmpty ? rows(near: true) : exact
         SettingsPage {
             HStack(spacing: 10) {
-                SettingsSearchField(prompt: "Search shortcuts", text: $query).settingsAnchor(.shortcuts)
+                SettingsSearchField(prompt: "Search by name or keys", text: $query).settingsAnchor(.shortcuts)
                 InfoButton("Click a shortcut, then press the new keys. Esc cancels. Delete removes the shortcut.")
 
                 if !shortcuts.custom.isEmpty {
@@ -43,6 +44,15 @@ struct ShortcutsSettings: View {
             .controlSize(.large)
             .buttonBorderShape(.capsule)
             .animation(Motion.hover, value: shortcuts.custom.isEmpty)
+
+            if query.isEmpty, !changedOnly {
+                SettingsCard {
+                    SettingsPlainRow(title: "The shortcuts that do most of the work") {
+                        Button("Learn the Essentials") { showsTour = true }
+                    }
+                    .settingsAnchor(.shortcutsTour)
+                }
+            }
 
             ForEach(ShortcutCommand.Group.allCases, id: \.self) { group in
                 let rows = commands.filter { $0.group == group }, locked = fixed.filter { $0.group == group }
@@ -75,6 +85,10 @@ struct ShortcutsSettings: View {
                     .frame(maxWidth: .infinity)
             }
         }
+        .sheet(isPresented: $showsTour) { EssentialsTour() }
+        .onChange(of: SettingsSpotlight.shared.pending, initial: true) { _, id in
+            if id == .shortcutsTour { query = ""; changedOnly = false }
+        }
         .onChange(of: activeState) { if activeState != .key { shortcuts.recording = nil } }
         .onDisappear { shortcuts.recording = nil }
     }
@@ -85,17 +99,19 @@ struct ShortcutsSettings: View {
             ShortcutCommand.allCases.filter { command in
                 let pair = [command] + [command.alternate].compactMap { $0 }
                 return !command.isAlternate && command.isAvailable && (!onlyChanged || pair.contains(where: shortcuts.isCustom))
-                    && Self.matches(query, command.title, pair.compactMap(shortcuts.combo), near: near)
+                    && Self.matches(query, command.searchText, pair.compactMap(shortcuts.combo), near: near)
             },
             onlyChanged ? [] : Shortcuts.fixed.filter { Self.matches(query, $0.title, $0.keys, near: near) }
         )
     }
 
-    /// every typed word is in the title or names a key: "cmd" finds ⌘. `near` also takes a word one slip
-    /// from the start of a title word with the same first letter: two slips from seven letters up.
-    /// Under five letters the title word's start is never shorter than the typed word
+    private static let glyphs = ["cmd": "⌘", "command": "⌘", "shift": "⇧", "opt": "⌥", "option": "⌥", "alt": "⌥", "ctrl": "⌃", "control": "⌃"]
+
+    /// a query that spells a whole combination finds only that key; otherwise every typed word is in the title
+    /// or names a key: "cmd" finds ⌘. `near` also takes a word one slip from the start of a title word with the
+    /// same first letter, two from seven letters up; under five letters that start is never shorter than the word
     static func matches(_ query: String, _ title: String, _ keys: [KeyCombo], near: Bool) -> Bool {
-        let glyphs = ["cmd": "⌘", "command": "⌘", "shift": "⇧", "opt": "⌥", "option": "⌥", "alt": "⌥", "ctrl": "⌃", "control": "⌃"]
+        if let combo = spelt(query) { return keys.contains { $0.slot == combo.slot } }
         let title = title.lowercased()
         return query.lowercased().split(separator: " ").allSatisfy { word in
             if title.contains(word) || keys.contains(where: { $0.description.lowercased().contains(glyphs[String(word)] ?? String(word)) }) {
@@ -107,6 +123,15 @@ struct ShortcutsSettings: View {
                     && ((word.count >= 5 ? -1 : 0)...1).contains { slips(Array(word), Array(candidate.prefix(word.count + $0))) <= (word.count >= 7 ? 2 : 1) }
             }
         }
+    }
+
+    /// "cmd+shift+t", "shift cmd-t", "ctrl f2" or "⇧⌘T": modifiers and one key that isn't one; a last + or - is the key
+    private static func spelt(_ query: String) -> KeyCombo? {
+        let typed = Array(query.lowercased().trimmingCharacters(in: .whitespaces))
+        let parts = String(typed.indices.map { "+-".contains(typed[$0]) && $0 < typed.count - 1 ? " " : typed[$0] })
+            .split(separator: " ").map { glyphs[String($0)] ?? $0.uppercased() }
+        guard let combo = KeyCombo(parts.joined()), !combo.modifiers.isEmpty, !"⌃⌥⇧⌘".contains(combo.key) else { return nil }
+        return combo
     }
 
     /// edits between two words, a swap of neighbours counting as one
@@ -201,20 +226,105 @@ private struct ShortcutChip: View {
 /// a combination drawn as keys: one cap per modifier, one for the key
 struct KeyCaps: View {
     let combo: KeyCombo
+    var large = false
 
     var body: some View {
-        HStack(spacing: 3) {
+        HStack(spacing: large ? 6 : 3) {
             ForEach(combo.caps, id: \.self) { cap in
                 Text(cap)
-                    .font(.subheadline.weight(.medium))
+                    .font(large ? .title.weight(.medium) : .subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .frame(minWidth: 20, minHeight: 20)
-                    .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.glyph, style: .continuous))
+                    .padding(.horizontal, large ? 10 : 5)
+                    .frame(minWidth: large ? 44 : 20, minHeight: large ? 44 : 20)
+                    .background(.primary.opacity(0.08), in: .rect(cornerRadius: large ? Radius.field : Radius.glyph, style: .continuous))
             }
         }
         .fixedSize()
         .accessibilityElement()
         .accessibilityLabel(combo.description)
+    }
+}
+
+/// the keys that do most of the work, one at a time; pressing a step's keys ticks it off
+private struct EssentialsTour: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var tour = ShortcutsTour()
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Text("Learn the Essentials").font(.headline)
+            if tour.steps.indices.contains(tour.at) {
+                let step = tour.steps[tour.at], pressed = tour.pressed.contains(step.command)
+                Text("\(tour.at + 1) of \(tour.steps.count)").font(.callout).foregroundStyle(.secondary)
+                KeyCaps(combo: step.combo, large: true)
+                VStack(spacing: 4) {
+                    Text(step.command.title.replacingOccurrences(of: "…", with: "")).font(.title2.bold())
+                    Text(step.sentence).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                }
+                Label(pressed ? "That's it" : "Try it now", systemImage: pressed ? "checkmark.circle.fill" : "keyboard")
+                    .foregroundStyle(pressed ? AnyShapeStyle(.success) : AnyShapeStyle(.secondary))
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(Motion.hover, value: pressed)
+            }
+            HStack {
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Back") { tour.at -= 1 }.disabled(tour.at == 0)
+                Button(tour.at + 1 < tour.steps.count ? "Next" : "Done") {
+                    if tour.at + 1 < tour.steps.count { tour.at += 1 } else { dismiss() }
+                }
+                .buttonStyle(.glassProminent)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 380)
+        .onAppear { tour.start() }
+        .onDisappear { tour.stop() }
+    }
+}
+
+@Observable
+final class ShortcutsTour {
+    private static let essentials: [(command: ShortcutCommand, sentence: String)] = [
+        (.newTab, "Search or type an address in the command bar."),
+        (.openLocation, "Edit the address of the page you're on."),
+        (.reopenClosed, "Bring back the tab you just closed."),
+        (.copyURL, "Copy this page's link, ready to paste."),
+        (.pin, "Keep this tab at the top of the sidebar."),
+        (.sidebar, "Hide the sidebar for more room, and bring it back."),
+        (.split, "See two tabs side by side."),
+        (.nextSpace, "Move on to your next space."),
+    ]
+
+    /// the essentials that have a key now, as the user set them
+    let steps: [(command: ShortcutCommand, combo: KeyCombo, sentence: String)]
+    var at = 0
+    private(set) var pressed: Set<ShortcutCommand> = []
+    private var monitor: Any?
+
+    init(shortcuts: Shortcuts = .shared) {
+        steps = Self.essentials.compactMap { item in
+            item.command.isAvailable ? shortcuts.combo(item.command).map { (item.command, $0, item.sentence) } : nil
+        }
+    }
+
+    /// whether `event` was any step's keys, which then go no further than this sheet; only the shown step's tick it off
+    func press(_ event: NSEvent) -> Bool {
+        guard let combo = KeyCombo(event), steps.contains(where: { $0.combo == combo }) else { return false }
+        if steps.indices.contains(at), steps[at].combo == combo { pressed.insert(steps[at].command) }
+        return true
+    }
+
+    fileprivate func start() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            event.window?.sheetParent != nil && self?.press(event) == true ? nil : event
+        }
+    }
+
+    fileprivate func stop() {
+        monitor.map(NSEvent.removeMonitor)
+        monitor = nil
     }
 }

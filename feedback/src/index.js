@@ -526,17 +526,62 @@ function context(r, events) {
   ];
 }
 
-// the crashed thread's chain, one frame per line, so the cut can't hide app frames
-function frames(payload) {
-  const stacks = payload.callStackTree?.callStacks ?? [];
+// the crashed thread's chain, one frame per line, so the cut can't hide app frames. a sampled
+// tree (hang, CPU, disk writes) starts at the outermost frame: its heaviest path is shown,
+// ending at the innermost
+function frames(payload, sampled) {
+  const tree = payload.callStackTree ?? {};
+  const list = (fs) => (Array.isArray(fs) ? fs : []);
+  const stacks = list(tree.callStacks);
+  const samples = (f) => (typeof f?.sampleCount === "number" ? f.sampleCount : 0);
+  const weight = (s) =>
+    list(s?.callStackRootFrames).reduce((n, f) => n + samples(f), 0);
+  const heaviest = (fs) =>
+    list(fs).reduce((a, f) => (samples(f) > samples(a) ? f : a), list(fs)[0]);
+  const stack =
+    stacks.find((s) => s?.threadAttributed === true) ??
+    stacks.reduce((a, s) => (weight(s) > weight(a) ? s : a), stacks[0]);
   const out = [];
-  let f = (stacks.find((s) => s.threadAttributed) ?? stacks[0])
-    ?.callStackRootFrames?.[0];
-  for (; f && out.length < 100; f = f.subFrames?.[0])
+  for (let f = heaviest(stack?.callStackRootFrames); f; f = heaviest(f.subFrames))
     out.push(
-      `${f.binaryName ?? f.binaryUUID} +${f.offsetIntoBinaryTextSegment}`,
+      `${field(f.binaryName ?? f.binaryUUID)} +${field(f.offsetIntoBinaryTextSegment)}`,
     );
-  return out.join("\n");
+  return (sampled ? out.slice(-100) : out.slice(0, 100)).join("\n");
+}
+
+// a frame's string or number as one line's text; anything else as "?"
+const field = (x) =>
+  typeof x === "string" || typeof x === "number" ? clean(String(x)).replace(/\s+/g, " ") : "?";
+
+// a sampled tree as "depth samples binary +offset" lines, every frame holding 1% of the
+// report's samples, the attributed thread first: indented JSON spends the cut on whitespace.
+// null when no frame carries a sample count
+function callTree(payload) {
+  const list = (fs) => (Array.isArray(fs) ? fs : []);
+  const samples = (f) => (typeof f?.sampleCount === "number" ? f.sampleCount : 0);
+  const stacks = list(payload.callStackTree?.callStacks).map((stack, i) => ({
+    stack,
+    i,
+    total: list(stack?.callStackRootFrames).reduce((n, f) => n + samples(f), 0),
+  }));
+  const all = stacks.reduce((n, t) => n + t.total, 0);
+  if (!all) return null;
+  const floor = Math.max(1, all / 100);
+  const binaries = new Set();
+  const lines = [];
+  const walk = (f, depth) => {
+    if (lines.length >= 2000 || samples(f) < floor) return;
+    if (f.binaryName) binaries.add(`${field(f.binaryName)} ${field(f.binaryUUID)}`);
+    lines.push(`${depth} ${f.sampleCount} ${field(f.binaryName ?? f.binaryUUID)} +${field(f.offsetIntoBinaryTextSegment)}`);
+    for (const s of list(f.subFrames)) walk(s, depth + 1);
+  };
+  const attributed = (t) => (t.stack?.threadAttributed === true ? 1 : 0);
+  for (const { stack, i, total } of stacks.sort((a, b) => attributed(b) - attributed(a))) {
+    if (total < floor) continue;
+    lines.push(`thread ${i}: ${total} samples`);
+    for (const f of list(stack.callStackRootFrames)) walk(f, 0);
+  }
+  return [...binaries, "", ...lines].join("\n");
 }
 
 function evidence(r, label, sig, items) {
@@ -544,13 +589,18 @@ function evidence(r, label, sig, items) {
   if (label === "crash") {
     // the exception's name and reason lead: the call stack alone can spend the cut
     const { diagnosticMetaData, ...rest } = first.payload;
+    const sampled = /^(hang|cpu exception|disk writes): /.test(first.summary);
+    const tree = sampled ? callTree(first.payload) : null;
+    if (tree) delete rest.callStackTree;
     const payload = diagnosticMetaData ? { diagnosticMetaData, ...rest } : rest;
-    const stack = frames(first.payload);
+    const stack = frames(first.payload, sampled);
     return [
       quote(first.summary),
       facts(r, [["Signature", sig]]),
-      stack && details("Crashed thread", stack),
-      details("Crash report", pretty(payload, 30000), "json"),
+      stack &&
+        details(sampled ? "Heaviest path" : "Crashed thread", stack),
+      tree && details("Call tree", clip(tree, 20000)),
+      details("Crash report", pretty(payload, tree ? 10000 : 30000), "json"),
       ...context(r, r.events ?? []),
     ];
   }

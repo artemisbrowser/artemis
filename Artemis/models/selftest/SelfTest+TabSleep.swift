@@ -154,6 +154,27 @@ extension SelfTest {
             String(format: "covered %@, gone after %.1f s", "\(covered)", gone))
         for tab in [typed, plain] { manager.close(tab) }
         manager.selectedTabID = previous
+
+        // window-sized background pages, so each still is as large as a real one
+        let pages = (0..<8).map { _ in manager.newTab(url: nil, select: false) }
+        manager.selectedTabID = previous
+        for (i, tab) in pages.enumerated() {
+            tab.webView.frame = CGRect(x: 0, y: 0, width: 1440, height: 860)
+            let text = String(repeating: "<p>A page of ordinary prose, set in paragraphs, with a link or two and a heading above it.</p>", count: 40)
+            await load(tab, html: "<body style='margin:0;padding:40px;font:16px Georgia;background:linear-gradient(135deg,hsl(\(i * 40),70%,75%),hsl(\(i * 40 + 120),60%,45%))'><h1>Page \(i)</h1>\(text)</body>")
+            tab.lastAccessed = Date(timeIntervalSinceNow: -600)
+        }
+        BrowserTab.sleepStills = []
+        BrowserTab.encodesOnMain = 0
+        await manager.relieveMemoryPressure()
+        let main = BrowserTab.sleepStills.sorted(), size = pages.first?.sleepImage?.representations.first.map { "\($0.pixelsWide)x\($0.pixelsHigh)" } ?? "none"
+        func ms(_ d: Duration?) -> String { String(format: "%.1f", (d ?? .zero) / .milliseconds(1)) }
+        record(
+            "tabsleep perf: the main thread's time per still of a page put to sleep",
+            main.count >= pages.count && pages.allSatisfy(\.isHibernated) && BrowserTab.encodesOnMain == 0,
+            "\(pages.count(where: \.isHibernated)) of \(pages.count) asleep, \(main.count) stills of \(size) px; main p50 \(ms(main.dropFirst(main.count / 2).first)), max \(ms(main.last)), total \(ms(main.reduce(.zero, +))) ms; \(BrowserTab.encodesOnMain) encodes on main")
+        for tab in pages { manager.close(tab) }
+        manager.selectedTabID = previous
     }
 }
 #endif

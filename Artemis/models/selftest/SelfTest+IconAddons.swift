@@ -22,6 +22,22 @@ import UserNotifications
 import WebKit
 
 extension SelfTest {
+    /// the mean difference per channel, 0–255, of two icons drawn at 64 px
+    private static func iconGap(_ a: NSImage, _ b: NSImage?) -> Double {
+        func pixels(_ image: NSImage) -> [UInt8] {
+            let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: 64, pixelsHigh: 64, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 256, bitsPerPixel: 32)!
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            image.draw(in: NSRect(x: 0, y: 0, width: 64, height: 64))
+            return Array(UnsafeBufferPointer(start: rep.bitmapData!, count: 64 * 256))
+        }
+        guard let b else { return .infinity }
+        return zip(pixels(a), pixels(b)).reduce(0) { $0 + abs(Double($1.0) - Double($1.1)) } / (64 * 256)
+    }
+
     static func testIconAddons() async {
         let defaults = UserDefaults.standard
         let (manifest, base, chosen) = (AppIconAddons.manifest, AppIconAddons.base, defaults.string(forKey: AppIconChoice.storageKey))
@@ -34,14 +50,40 @@ extension SelfTest {
             AppIconChoice.apply()
         }
 
-        let alternates = AppIconChoice.allCases.filter { $0 != .bundled }
+        let alternates = AppIconChoice.allCases.filter { $0 != .bundled && !$0.shipsWhole }
         let unlisted = alternates.filter { c in ["light", "dark"].contains { manifest["\(c.rawValue)-\($0)"] == nil } }
-        let large = AppIconChoice.allCases.filter { c in
+        let large = AppIconChoice.allCases.filter { !$0.shipsWhole }.filter { c in
             [false, true].contains { (c.image(dark: $0)?.representations.map(\.pixelsWide).max() ?? .max) > 256 }
         }
         record(
-            "icon addons: every alternate has both renders in the manifest and ships only a preview of 256 px or less",
+            "icon addons: every alternate that downloads has both renders in the manifest and ships only a preview of 256 px or less",
             unlisted.isEmpty && large.isEmpty, "unlisted \(unlisted) large \(large)")
+
+        try? FileManager.default.removeItem(at: folder)
+        AppIconAddons.base = URL(string: "http://127.0.0.1:9/")!
+        defaults.removeObject(forKey: AppIconChoice.storageKey)
+        AppIconChoice.apply()
+        record(
+            "icon addons: Christmas is never on by itself, nor the colour of an update",
+            AppIconChoice.current == .bundled
+                && (0..<200).allSatisfy { ![.christmas, .home].contains(WhatsNew.accent(for: "\($0)")) })
+        var christmas = false
+        AppIconAddons.shared.pick(.christmas) {
+            defaults.set(AppIconChoice.christmas.rawValue, forKey: AppIconChoice.storageKey)
+            AppIconChoice.apply()
+            christmas = true
+        }
+        await settle { christmas }
+        let sizes = [false, true].map { AppIconChoice.christmas.image(dark: $0)?.representations.map(\.pixelsWide).max() }
+        // the Dock image reads back re-encoded, so it is compared as drawn: the look in use, then the other
+        let dark = AppIconChoice.iconsAreDark
+        let looks = [dark, !dark].map { iconGap(NSApp.applicationIconImage, AppIconChoice.christmas.image(dark: $0)) }
+        record(
+            "icon addons: Christmas goes on with no download, at full size in both looks",
+            christmas && sizes == [1024, 1024] && AppIconAddons.shared.failed == nil
+                && looks[0] < 2 && looks[1] > 8
+                && !FileManager.default.fileExists(atPath: folder.path),
+            "sizes \(sizes) gaps \(looks)")
 
         // 40 px, a size no app icon has, so the Dock image shows which one applied
         let rep = NSBitmapImageRep(

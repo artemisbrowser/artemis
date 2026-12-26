@@ -44,12 +44,9 @@ if (( BUILD )); then
   plutil -replace ArtemisGitSHA -string "$(git rev-parse --short=8 HEAD)$(git diff --quiet HEAD || echo -dirty)" "$BUILT/Contents/Info.plist"
 
   if [[ "$CONFIG" == "Release" ]]; then
-    echo "→ keeping the dSYM"
-    # crash reports name the binary by UUID, which tools/symbolicate.sh looks up here
-    for uuid in $(xcrun dwarfdump --uuid "$BUILT/Contents/MacOS/Artemis" | awk '{print $2}'); do
-      mkdir -p "$HOME/Library/Developer/Artemis/dSYMs/$uuid"
-      cp -R "$BUILT.dSYM" "$HOME/Library/Developer/Artemis/dSYMs/$uuid/"
-    done
+    echo "→ keeping the dSYMs"
+    tools/keep-symbols.sh "${BUILT%/*}" "$BUILT" "${BUILT%/*}"/*.bundle >/dev/null ||
+      echo "warning: a crash in a binary named above can't be symbolicated" >&2
   fi
 
   echo "→ add-ons (carried in the app: nothing is hosted for local builds)"

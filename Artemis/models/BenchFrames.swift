@@ -20,12 +20,28 @@ enum BenchFrames {
     private static var lines: [String] = []
 
     static func run(manager: TabManager) async {
-        // `ARTEMIS_BENCH=seed ARTEMIS_FRAMES_URL=…`: leave a session of `ARTEMIS_FRAMES_TABS` (1) tabs
-        // on that page, the last one selected, for launch runs
+        // `ARTEMIS_BENCH=seed ARTEMIS_FRAMES_URL=…`: leave a session of `ARTEMIS_FRAMES_TABS` (1) tabs on that page
+        // over `ARTEMIS_FRAMES_SPACES` (1) spaces, the first space's last tab selected, with `ARTEMIS_FRAMES_ADDONS` added
         if env["ARTEMIS_BENCH"] == "seed", let url = env["ARTEMIS_FRAMES_URL"].flatMap(URL.init(string:)) {
-            for tab in manager.currentSpace.tabs { manager.close(tab) }
-            for index in 0..<max(Int(env["ARTEMIS_FRAMES_TABS"] ?? "") ?? 1, 1) {
+            for id in (env["ARTEMIS_FRAMES_ADDONS"] ?? "").split(separator: ",").compactMap({ Addons.ID(rawValue: String($0)) }) {
+                await Addons.shared.install(id)
+            }
+            let home = manager.currentSpace
+            for tab in home.tabs { manager.close(tab) }
+            let count = max(Int(env["ARTEMIS_FRAMES_TABS"] ?? "") ?? 1, 1), spaces = max(Int(env["ARTEMIS_FRAMES_SPACES"] ?? "") ?? 1, 1)
+            for space in 1..<spaces {
+                manager.selectSpace(manager.createSpace(
+                    name: "Seed \(space)", icon: "gauge", appearance: SpacePreset.all[space % SpacePreset.all.count].appearance,
+                    profileID: Profile.defaultID))
+                for index in 0..<(count / spaces) { manager.newTab(url: URL(string: "\(url.absoluteString)?\(space)-\(index)") ?? url) }
+            }
+            manager.selectSpace(home)
+            for index in 0..<(count - count / spaces * (spaces - 1)) {
                 manager.newTab(url: URL(string: "\(url.absoluteString)?\(index)") ?? url)
+            }
+            // `ARTEMIS_FRAMES_FRONT=empty`: the session reopens on a space with no tabs
+            if env["ARTEMIS_FRAMES_FRONT"] == "empty" {
+                manager.selectSpace(manager.createSpace(name: "Seed empty", icon: "gauge", appearance: SpacePreset.all[0].appearance, profileID: Profile.defaultID))
             }
             try? await Task.sleep(for: .seconds(3))
             manager.saveNow()
@@ -48,7 +64,6 @@ enum BenchFrames {
         // behind other windows: no App Nap, and the shown page counts as on screen (see `occlusion`)
         let activity = background ? ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "frames bench") : nil
         defer { activity.map(ProcessInfo.processInfo.endActivity) }
-        manager.isCommandBarVisible = false
         let extensionsWereEnabled = ExtensionManager.shared.isMasterEnabled
         ExtensionManager.shared.isMasterEnabled = false
         await ContentBlocker.shared.waitForIdle()
@@ -71,6 +86,8 @@ enum BenchFrames {
             tabs.append(tab)
             try? await Task.sleep(for: .milliseconds(200))
         }
+        // each blank tab opens the bar
+        manager.isCommandBarVisible = false
         // `ARTEMIS_FRAMES_AUDIO`: tab 2 starts a near-silent tone on screen, then plays on hidden
         var audio: String?
         if env["ARTEMIS_FRAMES_AUDIO"] != nil, tabs.count > 1 {
@@ -91,7 +108,7 @@ enum BenchFrames {
         let pages = [warm] + tabs
         let window = tabs[0].webView.window
         if let audio { lines.append("tab 2 audio: \(audio), playing \(tabs[1].isPlayingMediaContent)") }
-        lines.append("window visible \(window?.occlusionState.contains(.visible) == true), key \(window?.isKeyWindow == true), app active \(NSApp.isActive)")
+        lines.append("window visible \(window?.occlusionState.contains(.visible) == true), key \(window?.isKeyWindow == true), app active \(NSApp.isActive), bar \(manager.isCommandBarVisible ? "open" : "closed")")
         let counters0 = await counters(pages)
         let usage0 = usage()
         let clock0 = Date()
@@ -117,7 +134,7 @@ enum BenchFrames {
         lines.append(String(repeating: "-", count: 56))
         for (index, tab) in pages.enumerated() {
             let before = counters0[index], after = counters1[index]
-            let held = tab.id == manager.displayedContentTab?.id ? "shown" : (tab.webView.window != nil ? "mounted" : "unmounted")
+            let held = tab.id == manager.selectedTab?.id ? "shown" : (tab.webView.window != nil ? "mounted" : "unmounted")
             lines.append(pad(index == 0 ? "neighbour" : "tab \(index)\(index == 2 && env["ARTEMIS_FRAMES_AUDIO"] != nil ? " ♪" : "")", 14) + pad(held, 12) + pad(after.visibility, 10)
                 + String(format: " %7.1f %9.1f", Double(after.frames - before.frames) / wall, Double(after.timers - before.timers) / wall))
         }
@@ -151,7 +168,7 @@ enum BenchFrames {
     }
 
     /// ms from exec to the shown page's first contentful paint, waiting up to 10s for it
-    static func firstPaintLine() async -> String? {
+    static func firstPaintLine() async -> (line: String, ms: Double?)? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
@@ -160,15 +177,16 @@ enum BenchFrames {
         let script = "(e => e ? performance.timeOrigin + e.startTime : 0)(performance.getEntriesByName('first-contentful-paint')[0])"
         for _ in 0..<200 {
             // `madeWebView`: the probe must never build the page it is timing
-            if let page = BrowserWindows.shared.mainManagers.first?.displayedContentTab?.madeWebView,
+            let windows = BrowserWindows.shared
+            if let page = (windows.mainManagers.first ?? windows.allManagers.first)?.selectedTab?.madeWebView,
                 let paint = try? await page.evaluateJavaScript(script) as? Double, paint > 0
             {
-                return String(format: "exec → first page paint: %.0f ms (%@)", paint - start, page.url?.absoluteString ?? "?")
+                return (String(format: "exec → first page paint: %.0f ms (%@)", paint - start, page.url?.absoluteString ?? "?"), paint - start)
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
-        let tab = BrowserWindows.shared.mainManagers.first?.displayedContentTab
-        return "exec → first page paint: none within 10s (tab \(tab?.madeWebView?.url?.absoluteString ?? "nil"), pending \(tab?.pendingURL?.absoluteString ?? "nil"))"
+        let tab = BrowserWindows.shared.mainManagers.first?.selectedTab
+        return ("exec → first page paint: none within 10s (tab \(tab?.madeWebView?.url?.absoluteString ?? "nil"), pending \(tab?.pendingURL?.absoluteString ?? "nil"))", nil)
     }
 
     /// quiet: a static article. busy: a rAF loop, a 10ms interval and a CSS animation

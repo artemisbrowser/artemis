@@ -216,12 +216,13 @@ final class MarkSpin {
 struct MarkFace: View {
     let pose: MarkSpin.Pose
     let side: CGFloat
-    let icon: AppIconChoice
+    /// the mark's two tones, as `AppIconChoice.glyph` gives them
+    let glyph: (light: Color, base: Color)
     let dark: Bool
     @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
-        let tint = icon.markTint(dark: dark), trail = trail
+        let tint = Self.tint(glyph, dark: dark), trail = trail
         let a = MarkPart(isComet: false, angle: pose.angle, trail: trail, gap: 0)
         let comet = MarkPart(isComet: true, angle: pose.angle, trail: trail)
         let crossing = MarkPart(isComet: false, angle: pose.angle, trail: trail, crossing: true)
@@ -256,9 +257,9 @@ struct MarkFace: View {
     }
 }
 
-extension AppIconChoice {
+extension MarkFace {
     /// tints that land on the icon's rendered colours: the A's at its top and feet, and the comet's
-    fileprivate func markTint(dark: Bool) -> (top: Color, feet: Color, comet: Color) {
+    private static func tint(_ glyph: (light: Color, base: Color), dark: Bool) -> (top: Color, feet: Color, comet: Color) {
         let (light, base) = glyph
         return dark
             ? (light.mix(with: base, by: 0.37, in: .perceptual), base.mix(with: .black, by: 0.2, in: .perceptual).opacity(0.8), light.opacity(0.7))

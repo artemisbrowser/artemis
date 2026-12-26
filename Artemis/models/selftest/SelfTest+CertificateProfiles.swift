@@ -52,7 +52,7 @@ extension SelfTest {
                 withError: NSError(
                     domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted,
                     userInfo: [NSURLErrorFailingURLErrorKey: URL(string: "https://\(host)/")!]))
-            tab.acceptCertificateAndRetry()
+            tab.accept(tab.refusedCertificate)
             tab.webView.stopLoading()
         }
         struct Saved: Decodable { var blob: Data }
@@ -137,17 +137,26 @@ extension SelfTest {
     }
 
     /// a self-signed certificate for staging.selftest.example, which the system refuses
-    static func refusedTrust(for host: String) -> SecTrust? {
-        let der = Data(
-            base64Encoded: """
-                MIIBnjCCAUOgAwIBAgIUU9jXMrlUo+MvX37lv3S3ZlGwFaQwCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwY
-                c3RhZ2luZy5zZWxmdGVzdC5leGFtcGxlMCAXDTI2MTEwNDA2MTkzNFoYDzIxMjYxMDExMDYxOTM0WjAj
-                MSEwHwYDVQQDDBhzdGFnaW5nLnNlbGZ0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
-                AARvwC38NPUY4ukENTpoauoulz3AazFFAqcL1EvIRm3gYtnjNVXxNoSD68tyvF6kOvnOrnAtg8b43+XA
-                1a+m4jsYo1MwUTAdBgNVHQ4EFgQU5PMzG5lMtfWPJCBsI+BNN5sA4kgwHwYDVR0jBBgwFoAU5PMzG5lM
-                tfWPJCBsI+BNN5sA4kgwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEAsTX5ItpbU4kC
-                Jp6Yq/ZjfYqGZQzkna8h8HPZ/xsnAOICIQDyDzyTMVZyxzLT/D/sUGjPVeV7NKAmB/qznLKucauLTw==
-                """, options: .ignoreUnknownCharacters) ?? Data()
+    static func refusedTrust(for host: String, renewed: Bool = false) -> SecTrust? {
+        let first = """
+            MIIBnjCCAUOgAwIBAgIUU9jXMrlUo+MvX37lv3S3ZlGwFaQwCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwY
+            c3RhZ2luZy5zZWxmdGVzdC5leGFtcGxlMCAXDTI2MTEwNDA2MTkzNFoYDzIxMjYxMDExMDYxOTM0WjAj
+            MSEwHwYDVQQDDBhzdGFnaW5nLnNlbGZ0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+            AARvwC38NPUY4ukENTpoauoulz3AazFFAqcL1EvIRm3gYtnjNVXxNoSD68tyvF6kOvnOrnAtg8b43+XA
+            1a+m4jsYo1MwUTAdBgNVHQ4EFgQU5PMzG5lMtfWPJCBsI+BNN5sA4kgwHwYDVR0jBBgwFoAU5PMzG5lM
+            tfWPJCBsI+BNN5sA4kgwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNJADBGAiEAsTX5ItpbU4kC
+            Jp6Yq/ZjfYqGZQzkna8h8HPZ/xsnAOICIQDyDzyTMVZyxzLT/D/sUGjPVeV7NKAmB/qznLKucauLTw==
+            """
+        let second = """
+            MIIBfDCCASKgAwIBAgIUet4LTcc+qCKm/xPoFVhgercpHjswCgYIKoZIzj0EAwIwIzEhMB8GA1UEAwwY
+            c3RhZ2luZy5zZWxmdGVzdC5leGFtcGxlMCAXDTI2MTIyMjE0MjIzMVoYDzIxMjYxMTI4MTQyMjMxWjAj
+            MSEwHwYDVQQDDBhzdGFnaW5nLnNlbGZ0ZXN0LmV4YW1wbGUwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC
+            AAQ4eHwBcZDQmR9NkUkiloutJ5FRCkEhH1vNeQ6Mm/Mm31E0PWedhSuDUwcH8kZ6QMkVHG7pEmYsF0Gv
+            uVKEOH0rozIwMDAdBgNVHQ4EFgQUFQ9uaxAjqdcp3aOV3ONR0BU4KhUwDwYDVR0TAQH/BAUwAwEB/zAK
+            BggqhkjOPQQDAgNIADBFAiAmURR9Le3KYJ3CrRfs9J9ib76fomB6mFd/VEOTe2gD0wIhAKGyi6oPo7+i
+            XZr2TQKVD9z44DBzpqMxtnhcaaMVfJPj
+            """
+        let der = Data(base64Encoded: renewed ? second : first, options: .ignoreUnknownCharacters) ?? Data()
         var trust: SecTrust?
         guard let certificate = SecCertificateCreateWithData(nil, der as CFData) else { return nil }
         SecTrustCreateWithCertificates(certificate, SecPolicyCreateSSL(true, host as CFString), &trust)

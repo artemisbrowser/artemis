@@ -75,12 +75,12 @@ extension SelfTest {
 
         // drive the state machine directly too, so the tab-level aggregation is
         // covered even if autoplay is refused by policy
-        tab.setFramePlaying(true, frame: "https://a.example/frame")
+        tab.setFramePlaying(true, audible: false, frame: "https://a.example/frame")
         record("media: a playing frame marks the tab playing", tab.isPlayingMediaContent)
-        tab.setFramePlaying(true, frame: "https://b.example/frame")
-        tab.setFramePlaying(false, frame: "https://a.example/frame")
+        tab.setFramePlaying(true, audible: false, frame: "https://b.example/frame")
+        tab.setFramePlaying(false, audible: false, frame: "https://a.example/frame")
         record("media: still playing while another frame plays", tab.isPlayingMediaContent)
-        tab.setFramePlaying(false, frame: "https://b.example/frame")
+        tab.setFramePlaying(false, audible: false, frame: "https://b.example/frame")
         record("media: clears when the last frame stops", !tab.isPlayingMediaContent)
 
         // a page no window's manager lists still reaches its own tab
@@ -105,6 +105,138 @@ extension SelfTest {
             note("media: a tab outside every window couldn't start playback, so its check was skipped")
         }
         loose.retire()
+    }
+
+    /// the sidebar's speaker, read from the row's spoken state, over our own pages: only sound shows it
+    static func testSpeakerSymbol(manager: TabManager) async {
+        let previous = manager.selectedTabID
+        let tab = manager.newTab(url: nil, select: true)
+        defer {
+            tab.setMuted(false)
+            manager.close(tab)
+            manager.selectedTabID = previous
+        }
+        await load(tab, html: "<html><head><title>Speaker Check</title></head><body></body></html>")
+        await settle { (try? await tab.webView.evaluateJavaScript("window.__artemisMediaInstalled")) as? Bool == true }
+        /// the row's spoken state, which says "playing audio" exactly while its speaker shows unmuted
+        func row() -> String {
+            func value(_ e: NSObject, _ depth: Int = 0) -> String? {
+                guard depth < 80 else { return nil }
+                func ax(_ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+                if ax("accessibilityLabel") as? String == "Speaker Check", let said = ax("accessibilityValue").map({ "\($0)" }) {
+                    return said
+                }
+                guard !(e is WKWebView) else { return nil }
+                return (ax("accessibilityChildren") as? [Any] ?? []).lazy.compactMap { $0 as? NSObject }.compactMap { value($0, depth + 1) }.first
+            }
+            return BrowserWindows.shared.window(of: manager).flatMap { value($0) } ?? "no row"
+        }
+        /// plays what `script` leaves in `els`, then waits past the reporter's coalescing
+        func play(_ script: String, arguments: [String: Any] = [:]) async -> String {
+            let started = (try? await tab.webView.callAsyncJavaScript(
+                silentLoop + " a.remove(); var wav = a.src, els = [];" + script
+                    + " try { for (const m of els) { document.body.appendChild(m); await Promise.race([m.play(), new Promise((_, no) => setTimeout(() => no(new Error('play hung')), 5000))]); } return 'ok'; } catch (e) { return String(e); }",
+                arguments: arguments, contentWorld: .page)) as? String ?? "no answer"
+            await settle { tab.isPlayingMediaContent }
+            try? await Task.sleep(for: .milliseconds(600))
+            return started
+        }
+        func stop() async {
+            _ = try? await tab.webView.evaluateJavaScript("document.querySelectorAll('video,audio').forEach(m => { m.pause(); m.remove(); }); true")
+            await settle { !tab.isPlayingMediaContent }
+        }
+        let paint = """
+             var c = document.createElement('canvas'); c.width = c.height = 16; var g = c.getContext('2d');
+             setInterval(function(){ g.fillStyle = 'hsl(' + (Date.now() % 360) + ',80%,50%)'; g.fillRect(0, 0, 16, 16); }, 50);
+             function video(){ var v = document.createElement('video'); v.loop = true; v.playsInline = true; els.push(v); return v; }
+            """
+
+        // a file with a picture and no sound, and a canvas stream with no audio track
+        let file = await silentVideo()?.base64EncodedString() ?? ""
+        let silent = await play(paint + """
+             video().src = URL.createObjectURL(new Blob([Uint8Array.from(atob(b64), ch => ch.charCodeAt(0))], {type: 'video/mp4'}));
+             video().srcObject = c.captureStream(15);
+            """, arguments: ["b64": file])
+        let silentRow = row()
+        record(
+            "speaker: a video with no audio track, playing, shows no speaker",
+            !file.isEmpty && silent == "ok" && tab.isPlayingMediaContent && !silentRow.contains("playing audio"),
+            "\(silent); playing \(tab.isPlayingMediaContent); row: \(silentRow)")
+        await stop()
+
+        // a video with sound, muted by its attribute, and another at volume 0
+        let muted = await play(paint + " var m = video(); m.muted = true; m.src = wav; var q = video(); q.volume = 0; q.src = wav;")
+        let mutedRow = row()
+        record(
+            "speaker: a muted video and one at volume 0, playing, show no speaker",
+            muted == "ok" && tab.isPlayingMediaContent && !mutedRow.contains("playing audio"),
+            "\(muted); playing \(tab.isPlayingMediaContent); row: \(mutedRow)")
+        await stop()
+
+        // a video with sound, and a stream with a picture and an audio track
+        let loud = await play(paint + """
+             video().src = wav;
+             var ctx = new AudioContext(), out = ctx.createMediaStreamDestination(), tone = ctx.createOscillator(), quiet = ctx.createGain();
+             quiet.gain.value = 0; tone.connect(quiet); quiet.connect(out); tone.start();
+             video().srcObject = new MediaStream(c.captureStream(15).getVideoTracks().concat(out.stream.getAudioTracks()));
+            """)
+        let loudRow = row()
+        record(
+            "speaker: an unmuted video with sound, playing, shows the speaker",
+            loud == "ok" && loudRow.contains("playing audio"), "\(loud); row: \(loudRow)")
+
+        // the tab's own mute leaves the page audible, so the speaker stays, struck through, to unmute it
+        tab.setMuted(true)
+        try? await Task.sleep(for: .milliseconds(600))
+        let mutedTabRow = row()
+        record(
+            "speaker: a tab muted by the user while audible keeps its muted speaker",
+            tab.isMuted && tab.isAudible && mutedTabRow.contains("muted"), "audible \(tab.isAudible); row: \(mutedTabRow)")
+        tab.setMuted(false)
+
+        // the model and the row are timed apart, so a late pause report and a row slow to redraw read differently
+        _ = try? await tab.webView.evaluateJavaScript("document.querySelectorAll('video,audio').forEach(m => m.pause()); true")
+        let paused = ContinuousClock.now
+        func elapsed() -> Int { Int((ContinuousClock.now - paused) / .milliseconds(1)) }
+        await settle(.seconds(5)) { !tab.isPlayingMediaContent && !tab.isAudible }
+        let modelAt = elapsed()
+        await settle(.seconds(3)) { !row().contains("playing audio") }
+        let rowAt = elapsed()
+        let pausedRow = row()
+        record(
+            "speaker: pausing it takes the speaker away",
+            !tab.isPlayingMediaContent && !tab.isAudible && !pausedRow.contains("playing audio"),
+            "playing \(tab.isPlayingMediaContent), audible \(tab.isAudible) at \(modelAt) ms; row at \(rowAt) ms: \(pausedRow)")
+        await stop()
+    }
+
+    /// a one-second 64-point H.264 MP4 with a picture and no audio track
+    private static func silentVideo() async -> Data? {
+        let file = FileManager.default.temporaryDirectory.appending(path: "speaker-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let writer = try? AVAssetWriter(outputURL: file, fileType: .mp4) else { return nil }
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 64, AVVideoHeightKey: 64])
+        let frames = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: 64,
+                kCVPixelBufferHeightKey as String: 64,
+            ])
+        writer.add(input)
+        guard writer.startWriting() else { return nil }
+        writer.startSession(atSourceTime: .zero)
+        for frame in 0..<15 {
+            while !input.isReadyForMoreMediaData && writer.status == .writing { try? await Task.sleep(for: .milliseconds(10)) }
+            var buffer: CVPixelBuffer?
+            guard let pool = frames.pixelBufferPool, CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else { return nil }
+            CVPixelBufferLockBaseAddress(buffer, [])
+            memset(CVPixelBufferGetBaseAddress(buffer), Int32(frame * 16), CVPixelBufferGetDataSize(buffer))
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            frames.append(buffer, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 15))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        return try? Data(contentsOf: file)
     }
 
     /// page script leaving `a`, a looping silent WAV in the page, not yet playing

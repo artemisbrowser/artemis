@@ -36,9 +36,13 @@ nonisolated struct ArchiveEntry: Codable, Identifiable {
 /// the Library
 @Observable
 final class ArchiveStore {
-    private(set) var entries: [ArchiveEntry] = []
+    private(set) var entries: [ArchiveEntry] = [] {
+        didSet { searchKeys = nil }
+    }
+    /// each entry's lowercased "title url" and the a–z and 0–9 it holds, in `entries` order; built by the first search
+    @ObservationIgnored private var searchKeys: [(key: String, mask: UInt64)]?
 
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored let fileURL: URL
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     private static let maxEntries = 5000
 
@@ -49,7 +53,7 @@ final class ArchiveStore {
     }
 
     nonisolated static func read(_ url: URL) -> [ArchiveEntry]? {
-        AppStorageLocation.loadDurable([ArchiveEntry].self, from: url)
+        AppStorageLocation.loadRows([ArchiveEntry].self, from: url)
     }
 
     /// file a freshly-archived tab at the front, under the tab's own id: a tab is filed once
@@ -108,6 +112,13 @@ final class ArchiveStore {
         scheduleSave()
     }
 
+    /// a history clear's share: tabs closed by hand from `date` on, but those `kept`; aged-out ones stay
+    func forgetClosedByHand(since date: Date, keeping kept: (ArchiveEntry) -> Bool = { _ in false }) {
+        let before = entries.count
+        forget { $0.isManual == true && $0.archivedAt >= date && !kept($0) }
+        if entries.count != before { saveNow(keepsBackup: false) }
+    }
+
     /// write now: a save still waiting on its debounce dies with the process
     func saveNow(keepsBackup: Bool = true) {
         saveTask?.cancel()
@@ -117,10 +128,12 @@ final class ArchiveStore {
 
     /// drop everything archived from `date` up to `end` (Clear Browsing Data's time range)
     func clear(since date: Date, until end: Date = .distantFuture) {
-        if date == .distantPast, end == .distantFuture { AppStorageLocation.discardUnreadable(of: fileURL) }
+        // a full clear takes the copies on disk too: a backup or a lost file can hold what isn't listed
+        let clearsDisk = date == .distantPast && end == .distantFuture && AppStorageLocation.isOnDisk(fileURL)
+        if clearsDisk { AppStorageLocation.discardUnreadable(of: fileURL) }
         let before = entries.count
         entries.removeAll { $0.archivedAt >= date && $0.archivedAt < end }
-        guard entries.count != before else { return }
+        guard clearsDisk || entries.count != before else { return }
         saveNow(keepsBackup: false)
     }
 
@@ -133,12 +146,16 @@ final class ArchiveStore {
     /// matches for a query — title or url substring, recency order — less what `locked` spaces filed
     func search(_ query: String, hiding locked: [Space] = []) -> [ArchiveEntry] {
         let hidden = Self.filed(by: locked)
-        let shown = entries.filter { !hidden($0) }
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return shown }
-        return shown.filter {
-            $0.title.lowercased().contains(q)
-                || $0.url.absoluteString.lowercased().contains(q)
+        guard !q.isEmpty else { return entries.filter { !hidden($0) } }
+        let keys = searchKeys ?? entries.map {
+            let key = ($0.title + " " + $0.url.absoluteString).lowercased()
+            return (key: key, mask: CommandMatcher.mask(key.utf8))
+        }
+        searchKeys = keys
+        let mask = CommandMatcher.mask(q.utf8), needle = Array(q.utf8)
+        return zip(entries, keys).compactMap { entry, key in
+            (mask & ~key.mask) == 0 && CommandMatcher.contains(needle, key.key) && !hidden(entry) ? entry : nil
         }
     }
 

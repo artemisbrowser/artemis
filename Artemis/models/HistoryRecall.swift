@@ -160,15 +160,18 @@ nonisolated enum HistoryRecall {
     ) async -> [RecallHit] {
         let stems = query.terms.map(stem)
         let needles = stems.map { Array($0.utf8) }
+        let masks = needles.map { CommandMatcher.mask($0) }
+        let isPlain = needles.joined().allSatisfy { $0 < 0x80 }
         var scored: [URL: (hit: RecallHit, score: Double)] = [:]
-        var visits: [URL: Date] = [:]
-        for entry in entries where (query.range?.contains(entry.lastVisited) ?? true) && !entry.isHidden(by: locked) {
-            visits[entry.url] = entry.lastVisited
-            guard needles.isEmpty || needles.contains(where: { CommandMatcher.contains($0, entry.searchKey) }) else { continue }
-            let title = words(entry.searchTitle + " " + entry.searchHost)
-            let path = words(entry.url.path())
-            let inTitle = stems.count { stem in title.contains { $0.hasPrefix(stem) } }
-            let inPath = stems.count { stem in path.contains { $0.hasPrefix(stem) } }
+        func isOffered(_ entry: HistoryEntry) -> Bool {
+            (query.range?.contains(entry.lastVisited) ?? true) && !entry.isHidden(by: locked)
+        }
+        for entry in entries where isOffered(entry) {
+            guard needles.isEmpty || masks.contains(where: { $0 & ~entry.searchMask == 0 }) else { continue }
+            guard isPlain || needles.contains(where: { CommandMatcher.contains($0, entry.searchKey) }) else { continue }
+            let title = entry.searchTitle + " " + entry.searchHost, path = entry.url.path().lowercased()
+            let inTitle = needles.count { startsWord($0, in: title) }
+            let inPath = needles.count { startsWord($0, in: path) }
             guard stems.isEmpty || inTitle + inPath > 0 else { continue }
             scored[entry.url] = (
                 RecallHit(url: entry.url, title: entry.title.isEmpty ? (entry.url.host() ?? "") : entry.title, visited: entry.lastVisited, why: ""),
@@ -180,6 +183,12 @@ nonisolated enum HistoryRecall {
             let texts = await index.search(anyOf: query.terms, from: range.lowerBound, to: range.upperBound, limit: 40)
             // the index carries no space, so a page's text follows its history entry
             let hidden = Set(entries.lazy.filter { $0.isHidden(by: locked) }.map(\.url))
+            // hashing an address reads all of it, so only one as long as a text's is hashed
+            let lengths = Set(texts.map { $0.url.absoluteString.utf8.count })
+            var visits: [URL: Date] = [:]
+            for entry in entries where isOffered(entry) && lengths.contains(entry.url.absoluteString.utf8.count) {
+                visits[entry.url] = entry.lastVisited
+            }
             for (rank, text) in texts.enumerated() where !hidden.contains(text.url) {
                 let bonus = 2.5 * (1 - Double(rank) / 40)
                 if var known = scored[text.url] {
@@ -192,10 +201,11 @@ nonisolated enum HistoryRecall {
                 }
             }
         }
-        return scored.values
-            .sorted { $0.score != $1.score ? $0.score > $1.score : $0.hit.visited > $1.hit.visited }
+        let found = Array(scored.values)
+        return found.indices
+            .sorted { found[$0].score != found[$1].score ? found[$0].score > found[$1].score : found[$0].hit.visited > found[$1].hit.visited }
             .prefix(limit)
-            .map(\.hit)
+            .map { found[$0].hit }
     }
 
     /// stands in for the model in self-tests
@@ -212,8 +222,22 @@ nonisolated enum HistoryRecall {
         }
     }
 
-    private static func words(_ text: String) -> [Substring] {
-        text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    /// whether a word of `text`, which is lowercased, begins with `stem`
+    private static func startsWord(_ stem: [UInt8], in text: String) -> Bool {
+        var text = text
+        let plain: Bool? = text.withUTF8 { bytes in
+            guard stem.allSatisfy({ $0 < 0x80 }) else { return nil }
+            var from = 0
+            while let at = stem.withUnsafeBufferPointer({ CommandMatcher.offset(of: $0, in: bytes, from: from) }) {
+                let before = at > 0 ? bytes[at - 1] : 0x20, end = at + stem.count
+                // an accent joins the character before it and a few signs the one after, so those take whole characters
+                guard bytes[max(0, at - 2)..<at].allSatisfy({ $0 < 0x80 }), end == bytes.count || bytes[end] < 0x80 else { return nil }
+                if !(0x30...0x39 ~= before || 0x61...0x7A ~= before) { return true }
+                from = at + 1
+            }
+            return false
+        }
+        return plain ?? text.split { !$0.isLetter && !$0.isNumber }.contains { $0.hasPrefix(String(decoding: stem, as: UTF8.self)) }
     }
 
     /// enough of a word that "recipes" finds "recipe"

@@ -5,7 +5,7 @@ import Foundation
 import Observation
 
 /// the alternate icons' full-size renders, fetched from artemisbrowser.app when picked; the app
-/// carries only their previews
+/// carries only their previews, but for a choice that `shipsWhole`
 @MainActor @Observable
 final class AppIconAddons {
     static let shared = AppIconAddons()
@@ -68,9 +68,9 @@ final class AppIconAddons {
         }
     }
 
-    /// true once both renders are verified on disk; the bundled choice needs none
+    /// true once both renders are verified on disk; a choice the app carries needs none
     func fetch(_ choice: AppIconChoice) async -> Bool {
-        guard choice != .bundled else { return true }
+        guard choice != .bundled, !choice.shipsWhole else { return true }
         if let task = running[choice] { return await task.value }
         let jobs = [false, true].filter { Self.data(choice, dark: $0) == nil }.map { Self.key(choice, dark: $0) }
         guard jobs.allSatisfy({ Self.manifest[$0] != nil }) else { return false }

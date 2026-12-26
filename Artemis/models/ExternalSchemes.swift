@@ -45,7 +45,7 @@ enum ExternalSchemes {
     // MARK: - Remembered answers
 
     private static var allowed: Set<String> = load()
-    private static let file = "external-schemes.json"
+    static var file: URL { AppStorageLocation.file("external-schemes.json") }
     /// in place of a scheme: the site may open whichever app a link of its resolves to
     static let everyApp = "*"
 
@@ -85,7 +85,7 @@ enum ExternalSchemes {
     }
 
     private static func load() -> Set<String> {
-        let url = AppStorageLocation.file(file)
+        let url = file
         // profile|site|scheme, each present
         return Set((AppStorageLocation.loadDurable([String].self, from: url) ?? []).filter {
             $0.split(separator: "|").count == 3
@@ -94,6 +94,6 @@ enum ExternalSchemes {
 
     private static func save(keepsBackup: Bool = true) {
         guard let data = try? JSONEncoder().encode(Array(allowed).sorted()) else { return }
-        AppStorageLocation.writeDurableNow(data, to: AppStorageLocation.file(file), keepsBackup: keepsBackup)
+        AppStorageLocation.writeDurableNow(data, to: file, keepsBackup: keepsBackup)
     }
 }

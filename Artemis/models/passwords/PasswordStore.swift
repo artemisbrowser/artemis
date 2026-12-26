@@ -63,8 +63,9 @@ nonisolated enum Keychain {
     static let passkeys = "\(owner) Passkeys"
     static let cards = "\(owner) Cards"
     static let index = "index"
-    /// the index's copy while `index` itself is deleted and added again
-    static let nextIndex = "index.next"
+    private static let nextSuffix = ".next"
+    /// where an item's new value waits while the item itself is deleted and added again
+    private static func next(_ account: String) -> String { account + nextSuffix }
     /// a profile's suggested-password recipes, roots included, in the passwords service
     static func recipes(_ profile: UUID) -> String { "recipes." + profile.uuidString }
 
@@ -85,51 +86,120 @@ nonisolated enum Keychain {
     /// Keychain, which can ask on the user's screen
     private static let memory = isInMemory ? OSAllocatedUnfairLock(initialState: [String: [String: Data]]()) : nil
 
+    #if ARTEMIS_LAB
+        /// asked before each write to the test run's items, with whether it adds or deletes: anything but success refuses it
+        nonisolated(unsafe) static var onWrite: (@Sendable (_ service: String, _ account: String, _ adds: Bool) -> OSStatus)?
+    #endif
+
     /// added to every item `put` writes; an app sets them once at launch
     nonisolated(unsafe) static var itemAttributes: [String: Any] = [:]
 
-    /// delete then add, so the item carries Artemis' own access list whatever was there before
     @discardableResult
-    static func put(_ service: String, _ account: String, _ data: Data) -> OSStatus {
-        if let memory {
-            memory.withLock { $0[service, default: [:]][account] = data }
-            return errSecSuccess
+    static func put(_ service: String, _ account: String, _ data: Data) -> OSStatus { put(service, [(account, data)]) }
+
+    /// All of `items`, or none when an add is refused. A replaced item is deleted and added, so it carries Artemis' own
+    /// access list, and only once every new value is in; if its own add is then refused, `read` finds the `next` copy.
+    static func put(_ service: String, _ items: [(String, Data)]) -> OSStatus {
+        var added: [String] = []
+        for (account, data) in items {
+            let name = stored(service, account, data: false).status == errSecItemNotFound ? account : next(account)
+            var status = add(service, name, data)
+            if status == errSecDuplicateItem, name != account {
+                remove(service, name)
+                status = add(service, name, data)
+            }
+            if status == errSecSuccess { added.append(name) }
+            guard status == errSecSuccess else {
+                for name in added { remove(service, name) }
+                return status
+            }
         }
-        SecItemDelete(query(service, account) as CFDictionary)
+        for (n, (account, data)) in items.enumerated() {
+            if added[n] != account {
+                let status = remove(service, account)
+                guard status == errSecSuccess else {
+                    for name in added[n...] { remove(service, name) }
+                    return status
+                }
+                guard add(service, account, data) == errSecSuccess else { continue }
+            }
+            remove(service, next(account))
+        }
+        return errSecSuccess
+    }
+
+    private static func add(_ service: String, _ account: String, _ data: Data) -> OSStatus {
+        if let memory {
+            #if ARTEMIS_LAB
+                if let status = onWrite?(service, account, true), status != errSecSuccess { return status }
+            #endif
+            return memory.withLock {
+                guard $0[service]?[account] == nil else { return errSecDuplicateItem }
+                $0[service, default: [:]][account] = data
+                return errSecSuccess
+            }
+        }
         let item = query(service, account).merging([
             kSecValueData as String: data, kSecAttrLabel as String: service,
         ]) { $1 }.merging(itemAttributes) { $1 }
         return SecItemAdd(item as CFDictionary, nil)
     }
 
+    /// succeeds when there is nothing to remove
+    @discardableResult
+    private static func remove(_ service: String, _ account: String) -> OSStatus {
+        if let memory {
+            #if ARTEMIS_LAB
+                if let status = onWrite?(service, account, false), status != errSecSuccess { return status }
+            #endif
+            memory.withLock { $0[service]?[account] = nil }
+            return errSecSuccess
+        }
+        let status = SecItemDelete(query(service, account) as CFDictionary)
+        return status == errSecItemNotFound ? errSecSuccess : status
+    }
+
     static func secret(_ service: String, _ account: String) -> Data? { read(service, account).data }
 
     static func read(_ service: String, _ account: String) -> (data: Data?, status: OSStatus) {
+        let own = stored(service, account)
+        return own.status == errSecItemNotFound ? stored(service, next(account)) : own
+    }
+
+    /// one item by its exact name; without `data` only its attributes are asked for, which never prompts
+    private static func stored(_ service: String, _ account: String, data wanted: Bool = true) -> (data: Data?, status: OSStatus) {
         if let memory {
             let data = memory.withLock { $0[service]?[account] }
             return (data, data == nil ? errSecItemNotFound : errSecSuccess)
         }
         var q = query(service, account)
-        q[kSecReturnData as String] = true
+        q[(wanted ? kSecReturnData : kSecReturnAttributes) as String] = true
         var out: CFTypeRef?
         let status = SecItemCopyMatching(q as CFDictionary, &out)
         return (status == errSecSuccess ? out as? Data : nil, status)
     }
 
-    static func delete(_ service: String, _ account: String) {
-        if let memory { return memory.withLock { $0[service]?[account] = nil } }
-        SecItemDelete(query(service, account) as CFDictionary)
+    /// succeeds when there is nothing to delete
+    @discardableResult
+    static func delete(_ service: String, _ account: String) -> OSStatus {
+        let copy = remove(service, next(account)), own = remove(service, account)
+        return own == errSecSuccess ? copy : own
     }
 
     static func accounts(_ service: String) -> [String] {
-        if let memory { return memory.withLock { $0[service].map { Array($0.keys) } ?? [] } }
-        var q = query(service)
-        q[kSecMatchLimit as String] = kSecMatchLimitAll
-        q[kSecReturnAttributes as String] = true
-        var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let items = out as? [[String: Any]]
-        else { return [] }
-        return items.compactMap { $0[kSecAttrAccount as String] as? String }
+        let names: [String]
+        if let memory {
+            names = memory.withLock { $0[service].map { Array($0.keys) } ?? [] }
+        } else {
+            var q = query(service)
+            q[kSecMatchLimit as String] = kSecMatchLimitAll
+            q[kSecReturnAttributes as String] = true
+            var out: CFTypeRef?
+            guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let items = out as? [[String: Any]]
+            else { return [] }
+            names = items.compactMap { $0[kSecAttrAccount as String] as? String }
+        }
+        return Array(Set(names.map { $0.hasSuffix(nextSuffix) ? String($0.dropLast(nextSuffix.count)) : $0 }))
     }
 
     /// items still carrying their metadata in `kSecAttrGeneric`, to be migrated
@@ -167,6 +237,7 @@ final class PasswordStore {
     private(set) var recipes: [PasswordRecipe] = []
     /// profiles whose recipes item couldn't be read; nothing is written over it
     @ObservationIgnored private var unreadableRecipes: Set<UUID> = []
+    var hasUnreadableRecipes: Bool { isUnreadable || !unreadableRecipes.isEmpty }
     /// hosts the person said never to offer saving for
     private(set) var neverSave: [String] =
         UserDefaults.standard.stringArray(forKey: neverSaveKey) ?? []
@@ -202,18 +273,12 @@ final class PasswordStore {
         (a.host, a.username) < (b.host, b.username)
     }
 
-    /// Only what the index lists is trusted; nil when it is there but unreadable. A missing index is
-    /// restored from `nextIndex`; with neither, items still carrying `kSecAttrGeneric` metadata are
-    /// migrated into one, and lose that metadata only once the index holds it.
+    /// Only what the index lists is trusted; nil when it is there but unreadable. Without
+    /// one, items still carrying `kSecAttrGeneric` metadata are migrated into one, and lose that metadata
+    /// only once the index holds it.
     nonisolated static func index<T: Codable>(_ service: String, _: T.Type) -> [T]? {
         let decoder = JSONDecoder()
-        var stored = Keychain.read(service, Keychain.index)
-        if stored.status == errSecItemNotFound {
-            stored = Keychain.read(service, Keychain.nextIndex)
-            if let data = stored.data, Keychain.put(service, Keychain.index, data) == errSecSuccess {
-                Keychain.delete(service, Keychain.nextIndex)
-            }
-        }
+        let stored = Keychain.read(service, Keychain.index)
         guard stored.status == errSecItemNotFound else {
             return stored.data.flatMap { try? decoder.decode([T].self, from: $0) }
         }
@@ -230,18 +295,15 @@ final class PasswordStore {
         return migrated
     }
 
-    /// The index goes after the items it names, so a crash leaves an orphan rather than a hole, and
-    /// through `nextIndex`, so a complete index exists at every moment. Nothing is deleted unless
-    /// the new index was kept.
+    /// The index goes after the items it names, so a crash leaves an orphan rather than a hole.
+    /// Nothing is deleted unless the new index was kept.
     private func persist(_ service: String, writing items: [(String, Data)] = [], deleting gone: [String] = []) {
         guard !isUnreadable else { return }
         let snapshot: any Encodable & Sendable = if service == Keychain.passwords { logins } else { passkeys }
         Self.queue.async {
             for (account, data) in items { Keychain.put(service, account, data) }
-            guard let index = try? JSONEncoder().encode(snapshot), Keychain.put(service, Keychain.nextIndex, index) == errSecSuccess,
-                Keychain.put(service, Keychain.index, index) == errSecSuccess
+            guard let index = try? JSONEncoder().encode(snapshot), Keychain.put(service, Keychain.index, index) == errSecSuccess
             else { return }
-            Keychain.delete(service, Keychain.nextIndex)
             for account in gone { Keychain.delete(service, account) }
         }
         // after the write is queued, so the export's reads wait for it
@@ -640,7 +702,7 @@ final class PasswordStore {
         var skipped = 0
         /// rows for an app, not a website
         var appOnly = 0
-        /// entries left unwritten because they differ from a login at least as new as the file's copy
+        /// entries left unwritten because they differ from a login, not one this import added, at least as new as the file's copy
         var kept: [ImportEntry] = []
         /// the ids of the logins this import added
         var written: Set<UUID> = []
@@ -715,7 +777,11 @@ final class PasswordStore {
                 (written, kept) = await put(existing)
                 look()
             }
-            if kept { summary.kept.append(entry) }
+            if kept, let existing, summary.written.contains(existing.id) {
+                summary.skipped += 1
+            } else if kept {
+                summary.kept.append(entry)
+            }
             guard let written else {
                 if !kept { summary.skipped += 1 }
                 continue
@@ -855,49 +921,54 @@ final class PasswordStore {
     ) -> (login: SavedLogin?, kept: Bool) {
         let now = Date()
         let password = Data(row.password.utf8)
+        var items: [(String, Data)] = []
         guard var login = existing else {
             var login = SavedLogin(
                 id: UUID(), origin: row.origin, username: row.username, created: now, updated: now, notes: row.notes,
                 profileID: stored(profile), title: row.title)
-            guard Keychain.put(Keychain.passwords, login.id.uuidString, password) == errSecSuccess else { return (nil, false) }
-            if let code = row.code, Keychain.put(Keychain.passwords, Keychain.code(login.id), code) == errSecSuccess {
+            items = [(login.id.uuidString, password)]
+            if let code = row.code {
+                items.append((Keychain.code(login.id), code))
                 login.hasOneTimeCode = true
             }
-            return (login, false)
+            return (Keychain.put(Keychain.passwords, items) == errSecSuccess ? login : nil, false)
         }
         let mayReplace = replacing || row.modified.map { $0 > login.updated } == true
         var changed = false
         var kept = false
-        func offer(_ ours: Bool, _ theirs: Bool, write: () -> Bool) {
+        func offer(_ ours: Bool, _ theirs: Bool, take: () -> Void) {
             guard theirs else { return }
-            if ours && !mayReplace { kept = true } else if write() { changed = true }
+            if ours && !mayReplace {
+                kept = true
+            } else {
+                take()
+                changed = true
+            }
         }
         let storedPassword = Keychain.secret(Keychain.passwords, login.id.uuidString)
         offer(storedPassword != nil, storedPassword != password) {
-            Keychain.put(Keychain.passwords, login.id.uuidString, password) == errSecSuccess
+            items.append((login.id.uuidString, password))
         }
         if let code = row.code {
             let storedCode = Keychain.secret(Keychain.passwords, Keychain.code(login.id))
             offer(storedCode != nil, storedCode != code) {
-                guard Keychain.put(Keychain.passwords, Keychain.code(login.id), code) == errSecSuccess else { return false }
+                items.append((Keychain.code(login.id), code))
                 login.hasOneTimeCode = true
-                return true
             }
         }
         if let notes = row.notes {
             offer(login.notes != nil, login.notes != notes) {
                 login.notes = notes
-                return true
             }
         }
         if let title = row.title {
             offer(login.title != nil, login.title != title) {
                 login.title = title
-                return true
             }
         }
-        if changed { login.updated = now }
-        return (changed ? login : nil, kept)
+        guard changed, Keychain.put(Keychain.passwords, items) == errSecSuccess else { return (nil, kept) }
+        login.updated = now
+        return (login, kept)
     }
 
     /// RFC 4180: quoted fields may hold commas, doubled quotes and line breaks

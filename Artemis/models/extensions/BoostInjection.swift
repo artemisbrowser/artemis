@@ -52,11 +52,8 @@ enum BoostInjection {
     private static var trusted: [UUID: String] =
         AppStorageLocation.loadDurable([UUID: String].self, from: trustFile) ?? [:]
 
-    /// local and nightly builds only; the self-test plays a channel build
-    static var offered = offers(Updates.buildChannel)
-    static func offers(_ channel: String?) -> Bool { channel == nil || channel == "nightly" }
-    /// offered and its add-on installed: Boosts' settings show, and Boosts may apply
-    static var isAvailable: Bool { offered && Addons.shared.installed.contains(.boosts) }
+    /// the add-on is installed: Boosts' settings show, and Boosts may apply
+    static var isAvailable: Bool { Addons.shared.installed.contains(.boosts) }
     /// available and on in Settings
     static var isEnabled: Bool {
         isAvailable && UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
@@ -91,7 +88,7 @@ enum BoostInjection {
             guard on != tab.boostDark else { continue }
             tab.boostDark = on
             let source = dark == .recolour ? (on ? recolourSource : "window.__artemisRecolour?.stop()") : on ? judgeSource : nil
-            if let source { tab.webView.evaluateJavaScript(source, in: nil, in: world) }
+            if let source { tab.madeWebView?.evaluateJavaScript(source, in: nil, in: world) }
         }
     }
 
@@ -109,8 +106,19 @@ enum BoostInjection {
         refresh()
     }
 
-    /// approvals of Boosts that are gone go with them
-    private static func forget(always: Bool = false) {
+    /// coming from a build that ran every Boost unasked: approves those saved here as they stand, unless this Mac
+    /// already keeps approvals. true when there is any Boost. runs inside `Addons.shared`'s init, so it can't refresh
+    static func trustEarlier() -> Bool {
+        let boosts = BoostStore.shared.saved
+        if !boosts.isEmpty, !FileManager.default.fileExists(atPath: trustFile.path) {
+            for boost in boosts { trusted[boost.id] = guarded(boost) }
+            forget(always: true)
+        }
+        return !boosts.isEmpty
+    }
+
+    /// approvals of Boosts that are gone go with them; those of saved Boosts are written when any did, or `always`
+    static func forget(always: Bool = false) {
         let live = Set(BoostStore.shared.boosts.map(\.id))
         let kept = trusted.filter { live.contains($0.key) }
         guard always || kept.count != trusted.count else { return }

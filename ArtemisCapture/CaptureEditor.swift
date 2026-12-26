@@ -205,8 +205,13 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     let isTemporary: Bool
     /// a macOS screenshot is never written over: its first flush moves `file` into Artemis's folder
     private var isForeign: Bool
+    private var flushing: Task<(any Error)?, Never>?
+    /// opened from the Library: closing keeps `file` and asks nothing
+    private let isFromLibrary: Bool
     let window: NSWindow
     private var flushed: Int
+    /// a close was held back because the marks couldn't be written
+    @ObservationIgnored private var saidUnsaved = false
     @ObservationIgnored fileprivate weak var shareAnchor: NSView?
     @ObservationIgnored private(set) lazy var canvas = CaptureCanvas(editor: self)
     /// where each bar and pill over the canvas sits, from the window's top left
@@ -293,7 +298,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     }
     /// the selection's shape within its box, each point 0…1 across and down it; empty is all of the box
     var outline: [CGPoint] = []
-    /// how coarse a new blur and a new pixelate are, 1 the usual; setting one recuts the picked mark of its kind
+    /// how coarse a new blur and a new pixelate are, 1 the usual; setting one recuts the picked mark of its kind, or Scan's while Scan is up
     var blur = UserDefaults.standard.object(forKey: CaptureEditor.blurKey) as? Double ?? 1 {
         didSet {
             strengthen(.blur, blur, key: Self.blurKey)
@@ -307,10 +312,18 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         }
     }
 
+    /// what a new `kind` starts at: the strength last set, else 1, or the most there is when it is over something `sensitive`
+    func strength(of kind: CaptureMark.Kind, sensitive: Bool) -> Double {
+        let (last, key) = kind == .pixelate ? (pixel, Self.pixelKey) : (blur, Self.blurKey)
+        return sensitive && UserDefaults.standard.object(forKey: key) == nil ? CaptureStyle.strengths.upperBound : last
+    }
+
+    func isSensitive(_ area: CGRect) -> Bool { hits.contains { $0.kind.isSecret && $0.rect.intersects(area) } }
+
     private func strengthen(_ kind: CaptureMark.Kind, _ strength: Double, key: String) {
         UserDefaults.standard.set(strength, forKey: key)
         let picked = pickedMark?.id
-        for var mark in document.marks where mark.kind == kind && (mark.hit != nil || mark.id == picked) && mark.style.weight != strength {
+        for var mark in document.marks where mark.kind == kind && (panel == .scan ? mark.hit != nil : mark.id == picked) && mark.style.weight != strength {
             mark.style.weight = strength
             document.replace(mark, merging: "strength")
         }
@@ -375,7 +388,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     fileprivate(set) var toast: String?
 
     init(
-        image: CGImage, scale: CGFloat, file: URL, source: URL?, isTemporary: Bool = false, isForeign: Bool = false,
+        image: CGImage, scale: CGFloat, file: URL, source: URL?, isTemporary: Bool = false, isForeign: Bool = false, isFromLibrary: Bool = false,
         copied: Bool = true, written: Bool = true
     ) {
         document = CaptureDocument(base: image, scale: scale)
@@ -383,6 +396,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         self.source = source
         self.isTemporary = isTemporary
         self.isForeign = isForeign
+        self.isFromLibrary = isFromLibrary
         document.inPixels = UserDefaults.standard.bool(forKey: Self.pixelsKey)
         flushed = written ? document.revision : -1
         export = UserDefaults.standard.data(forKey: Self.exportKey).flatMap { try? JSONDecoder().decode(CaptureExport.self, from: $0) }
@@ -430,16 +444,24 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         }
     }
 
-    /// opens a Library capture; an editor already showing it comes forward instead
-    static func show(_ file: URL, source page: URL?, isScreenshot: Bool) {
+    /// opens a Library capture, matched to the screen off the main thread; an editor already showing it comes forward instead
+    static func show(_ file: URL, source page: URL?, isScreenshot: Bool) async {
         if let showing = open.first(where: { $0.file == file }) { return showing.window.makeKeyAndOrderFront(nil) }
-        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
-            let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        guard case let (image, dpi, matched)? = await opened(file, matching: (NSApp.keyWindow?.screen ?? NSScreen.main)?.colorSpace?.cgColorSpace)
         else { return NSSound.beep() }
-        let dpi = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyDPIWidth] as? CGFloat
-        _ = CaptureEditor(
+        if let showing = open.first(where: { $0.file == file }) { return showing.window.makeKeyAndOrderFront(nil) }
+        let editor = CaptureEditor(
             image: image, scale: dpi.map { max(1, ($0 / 72 * 100).rounded() / 100) } ?? NSScreen.main?.backingScaleFactor ?? 2, file: file,
-            source: page, isForeign: isScreenshot, copied: false)
+            source: page, isForeign: isScreenshot, isFromLibrary: true, copied: false)
+        editor.document.matched = matched
+    }
+
+    /// `file`'s first image, its dots per inch, and it matched to `space`
+    @concurrent private static func opened(_ file: URL, matching space: CGColorSpace?) async -> (CGImage, CGFloat?, CGImage?)? {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        let dpi = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyDPIWidth] as? CGFloat
+        return (image, dpi, await CaptureDocument.matched(image, to: space))
     }
 
     // MARK: - Editing
@@ -487,8 +509,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     private func mark(_ action: CaptureAction, over rect: CGRect) -> CaptureMark {
         var mark = CaptureMark(
             kind: action.kind, from: rect.origin, to: CGPoint(x: rect.maxX, y: rect.maxY), style: CaptureTool(action.kind).map(style(of:)))
-        if action == .blur { mark.style.weight = blur }
-        if action == .pixelate { mark.style.weight = pixel }
+        if action == .blur || action == .pixelate { mark.style.weight = strength(of: action.kind, sensitive: isSensitive(rect)) }
         if action == .solid { mark.style.color = .black }
         return mark
     }
@@ -602,7 +623,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         let rect = hit.kind == .face ? hit.rect : hit.rect.integral
         var mark = CaptureMark(kind: redaction, from: rect.origin, to: CGPoint(x: rect.maxX, y: rect.maxY), hit: hit.id)
         if hit.kind == .face { mark.outline = hit.outline.isEmpty ? CaptureSelect.ring : hit.outline }
-        mark.style.weight = redaction == .blur ? blur : pixel
+        mark.style.weight = strength(of: redaction, sensitive: true)
         return mark
     }
 
@@ -676,6 +697,20 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         }
     }
 
+    /// the readable secrets, and why the text couldn't be read
+    private var unsettled: Set<String> { Set(exposed.map(\.text)).union(scan?.failure.map { [$0] } ?? []) }
+    /// what Drag Anyway let out of this window
+    @ObservationIgnored private var letOut: Set<String> = []
+    /// a pull on Drag Out must ask first: a drag can't start once its button is up, so the answer leaves the next pull free
+    var asksBeforeDrag: Bool { Self.warns && !unsettled.isSubset(of: letOut) }
+
+    func askBeforeDrag() {
+        guarded("Drag") { [self] in
+            letOut.formUnion(unsettled)
+            toast = "Now Drag It Out"
+        }
+    }
+
     func delete() {
         if let picked {
             document.remove([picked])
@@ -711,30 +746,58 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
 
     // MARK: - Out
 
-    /// writes the marked-up capture to `file` if it changed since the last write
-    func flush() async {
-        guard !isTemporary, document.revision != flushed, let image = document.render() else { return }
-        let target = isForeign ? CaptureLibrary.freshFile(named: file.deletingPathExtension().lastPathComponent) : file
-        let revision = document.revision
-        guard (try? await CaptureLibrary.write(image, scale: document.scale, to: target, source: source)) != nil else { return }
-        (file, isForeign, flushed) = (target, false, revision)
+    /// writes the marked-up capture to `file` if it changed since the last write; why it couldn't.
+    /// one write at a time, so a foreign capture gets one copy and an older write never lands last
+    @discardableResult
+    func flush() async -> (any Error)? {
+        while let flushing { _ = await flushing.value }
+        let task = Task {
+            defer { flushing = nil }
+            return await writeMarks()
+        }
+        flushing = task
+        return await task.value
     }
 
-    /// every open editor's marks written, and its staged exports removed, before the app quits
+    private func writeMarks() async -> (any Error)? {
+        guard !isTemporary, document.revision != flushed else { return nil }
+        guard let image = await document.rendered() else { return CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: file]) }
+        let target = isForeign ? CaptureLibrary.freshFile(named: file.deletingPathExtension().lastPathComponent) : file
+        let revision = document.revision
+        do {
+            try await CaptureLibrary.write(image, scale: document.scale, to: target, source: source)
+        } catch {
+            return error
+        }
+        (file, isForeign, flushed, saidUnsaved) = (target, false, revision, false)
+        return nil
+    }
+
+    /// every open editor's marks written before the app quits, waited on for at most 1.5 s in all. posts whether one failed,
+    /// `userInfo["failure"]` being "disk full" or "other"; the app's `StorageNotice` reads it
     static func flushAllNow() {
+        var failure: String?
+        let deadline = DispatchTime.now() + 1.5
         for editor in open {
             editor.canvas.commitText()
-            if editor.document.revision != editor.flushed, let image = editor.document.render(),
-                let data = CaptureLibrary.encoded(image, scale: editor.document.scale), !editor.isTemporary
-            {
-                let target = editor.isForeign ? CaptureLibrary.freshFile(named: editor.file.deletingPathExtension().lastPathComponent) : editor.file
-                if (try? CaptureLibrary.writeNow(data, to: target, source: editor.source)) != nil {
-                    (editor.file, editor.isForeign, editor.flushed) = (target, false, editor.document.revision)
-                }
+            guard !editor.isTemporary, editor.document.revision != editor.flushed else { continue }
+            guard let image = editor.document.render() else {
+                failure = failure ?? "other"
+                continue
             }
-            editor.staged.forEach { try? FileManager.default.removeItem(at: $0) }
+            let target = editor.isForeign ? CaptureLibrary.freshFile(named: editor.file.deletingPathExtension().lastPathComponent) : editor.file
+            if let error = CaptureLibrary.writeNow(image, scale: editor.document.scale, to: target, source: editor.source, by: deadline) {
+                failure = (error as? CocoaError)?.code == .fileWriteOutOfSpace ? "disk full" : failure ?? "other"
+            } else {
+                (editor.file, editor.isForeign, editor.flushed) = (target, false, editor.document.revision)
+            }
         }
-        lent.forEach { try? FileManager.default.removeItem(at: $0) }
+        NotificationCenter.default.post(name: Notification.Name("ArtemisCapture.saves"), object: nil, userInfo: failure.map { ["failure": $0] })
+    }
+
+    /// removes every export made for a share or a drag, once nothing can use it
+    static func dropExports() {
+        for folder in open.reduce(lent, { $0.union($1.staged) }) { try? FileManager.default.removeItem(at: folder) }
     }
 
     func copyGuarded() { guarded("Copy") { [self] in Task { await copyImage() } } }
@@ -742,7 +805,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     /// copies the selection if there is one, else the whole capture
     func copyImage() async {
         let whole = selection == nil
-        guard let image = document.render(region: selection, outline: outline), let data = await CaptureExport().data(for: image, scale: document.scale)?.data
+        guard let image = await document.rendered(region: selection, outline: outline), let data = await CaptureExport().data(for: image, scale: document.scale)?.data
         else { return NSSound.beep() }
         CaptureLibrary.copy(data)
         toast = whole ? "Copied" : "Copied Selection"
@@ -754,7 +817,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
 
     /// the capture written as `export` asks, to `url`
     func write(to url: URL) async throws {
-        guard let image = document.render(), let result = await export.data(for: image, scale: document.scale) else {
+        guard let image = await document.rendered(), let result = await export.data(for: image, scale: document.scale) else {
             throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: url])
         }
         try await CaptureLibrary.write(result.data, to: url, source: source)
@@ -793,13 +856,15 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         }
     }
 
-    /// drops the exports and dragged-out files in the temporary folder that a crash left, once an hour old
-    static func sweep() {
-        let disk = FileManager.default, temp = disk.temporaryDirectory
-        let exports = ((try? disk.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil)) ?? []).filter {
-            $0.lastPathComponent.hasPrefix("capture-") && $0.lastPathComponent != "capture-drags"
-        }
-        for old in exports + ((try? disk.contentsOfDirectory(at: temp.appending(path: "capture-drags"), includingPropertiesForKeys: nil)) ?? []) {
+    /// this app's own folder in `temp`, which every app shares: each shared or dragged-out file in a folder of its own
+    nonisolated static func exports(in temp: URL = .temporaryDirectory) -> URL {
+        temp.appending(path: "\(Bundle.main.bundleIdentifier ?? "Artemis") Captures", directoryHint: .isDirectory)
+    }
+
+    /// drops what a crash left in `exports`, once an hour old
+    @concurrent static func sweep(in temp: URL = .temporaryDirectory) async {
+        let disk = FileManager.default
+        for old in (try? disk.contentsOfDirectory(at: exports(in: temp), includingPropertiesForKeys: nil)) ?? [] {
             let written = (try? old.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             if written.timeIntervalSinceNow < -3600 { try? disk.removeItem(at: old) }
         }
@@ -811,7 +876,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
             await flush()
             return file
         }
-        let folder = FileManager.default.temporaryDirectory.appending(path: "capture-\(UUID().uuidString)")
+        let folder = Self.exports().appending(path: UUID().uuidString)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         staged.insert(folder)
         let url = folder.appending(path: exportName)
@@ -827,8 +892,14 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         }
     }
 
-    /// closing deletes the capture, asking first until told not to
+    /// closing deletes a capture just taken, asking first until told not to
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isFromLibrary {
+            canvas.commitText()
+            guard document.revision != flushed else { return true }
+            Task { await saveAndClose() }
+            return false
+        }
         guard UserDefaults.standard.object(forKey: Self.asksToDeleteKey) as? Bool ?? true else {
             discard()
             return false
@@ -846,6 +917,28 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
             discard()
         }
         return false
+    }
+
+    /// closes once the marks are written: a first failure is only said, a later one asks whether to close without them
+    private func saveAndClose() async {
+        guard let error = await flush() else { return window.close() }
+        guard window.attachedSheet == nil else { return }
+        guard saidUnsaved else {
+            saidUnsaved = true
+            window.presentError(error, modalFor: window, delegate: nil, didPresent: nil, contextInfo: nil)
+            return
+        }
+        let alert = NSAlert(), isFull = (error as? CocoaError)?.code == .fileWriteOutOfSpace
+        alert.messageText = "Some changes couldn't be saved"
+        alert.informativeText = (isFull ? "Your disk is full." : "Artemis couldn't write to disk.")
+            + " If you close now, your latest changes to this capture will be lost."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Close Anyway")
+        alert.beginSheetModal(for: window) { [self] answer in
+            guard answer == .alertSecondButtonReturn else { return }
+            flushed = document.revision
+            window.close()
+        }
     }
 
     private func discard() {
@@ -866,6 +959,7 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
         Task {
             await flush()
             staged.forEach { try? FileManager.default.removeItem(at: $0) }
+            NotificationCenter.default.post(name: CaptureLibrary.released, object: file)
         }
     }
 }

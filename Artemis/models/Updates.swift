@@ -15,8 +15,8 @@ enum UpdateFlow: Equatable {
     case ready(String)
     case installing
     case failed(String)
-    /// Gatekeeper runs this copy from a read-only place no update can replace
-    case misplaced
+    /// this copy runs from a read-only place no update can replace
+    case misplaced(Misplacement)
 
     /// the press this state waits for, and the sidebar pill's words for it
     var offer: (symbol: String, title: String, pill: String)? {
@@ -24,6 +24,8 @@ enum UpdateFlow: Equatable {
         case .available: ("arrow.down", "Download", "Update Available")
         case .ready: ("arrow.clockwise", "Relaunch", "Relaunch to Update")
         case .failed: ("arrow.clockwise", "Try Again", "Update Failed")
+        case .misplaced(.released): ("arrow.clockwise", "Relaunch", "Relaunch to Fix Updates")
+        case .misplaced(.outside): ("folder", "Move", "Move to Applications")
         default: nil
         }
     }
@@ -39,8 +41,16 @@ enum UpdateFlow: Equatable {
         case .ready(let version): "Artemis \(version) ready"
         case .installing: "Installing"
         case .failed: "Update failed"
-        case .misplaced: "Move to Applications to update"
+        case .misplaced(.outside(nil)): "Not in Applications"
+        case .misplaced(.outside): "Couldn't move Artemis"
+        case .misplaced(.released): "Relaunch to turn updates back on"
+        case .misplaced: "Updates are off"
         }
+    }
+
+    var symbol: String {
+        if case .misplaced(.stuck) = self { return "exclamationmark.triangle" }
+        return offer?.symbol ?? "arrow.down"
     }
 
     /// the share of the one bar the download fills; unpacking fills the rest
@@ -61,7 +71,34 @@ enum UpdateFlow: Equatable {
     var phase: UpdateFlow? { progress == nil ? self : nil }
 
     /// worth the sidebar's pill: a press it waits for, or an update on its way
-    var showsPill: Bool { offer != nil || isBusy && self != .checking || self == .misplaced }
+    var showsPill: Bool {
+        if case .misplaced = self { return true }
+        return offer != nil || isBusy && self != .checking
+    }
+}
+
+enum Misplacement: Equatable {
+    /// the real copy, in Applications and free of its quarantine: its next launch runs in place
+    case released(URL)
+    /// on a disk image or in a folder like Downloads, with why the last move there failed
+    case outside(String?)
+    case stuck(String)
+
+    var info: String {
+        switch self {
+        case .released:
+            "macOS was opening Artemis from a read-only copy, which updates can't replace. That's fixed, and updates work again once you relaunch."
+        case .outside:
+            "Artemis can only update from the Applications folder. Move puts a copy there and opens it. Your download stays where it is."
+        case .stuck(let why): why
+        }
+    }
+
+    static let unknown =
+        "Artemis can't update from where macOS opened it. Quit it, then drag it into Applications in Finder. If it's already there, drag it out and back in."
+    static let altered = "This copy of Artemis is damaged or has been changed, so it can't update. Download it again from artemisbrowser.app."
+    static let refused =
+        "Your account can't change the copy of Artemis in Applications, so it can't update. An administrator of this Mac can replace it with a new download."
 }
 
 /// Sparkle behind Artemis's own update UI, for builds that carry a feed; a build
@@ -116,6 +153,9 @@ final class Updates: NSObject {
         case "downloading": .downloading(0.42)
         case "ready": .ready("1.2.0")
         case "failed": .failed("The update could not be downloaded.")
+        case "released": .misplaced(.released(Bundle.main.bundleURL))
+        case "outside": .misplaced(.outside(nil))
+        case "stuck": .misplaced(.stuck(Misplacement.unknown))
         case let fraction?: Double(fraction).map { UpdateFlow.downloading($0) } ?? .idle
         default: .idle
         }
@@ -144,15 +184,21 @@ final class Updates: NSObject {
     @ObservationIgnored private var reply: ((SPUUserUpdateChoice) -> Void)?
     /// installs the quietly downloaded update; does nothing once its session ends
     @ObservationIgnored private var install: (() -> Void)?
-    /// Update & restart was pressed: a download that turns ready relaunches once its finish has played
+    /// Update & restart was pressed on the offer that stands: its download relaunches once its finish has played
     @ObservationIgnored private var restartsWhenReady = false
     @ObservationIgnored private var updater: SPUUpdater?
+    /// watches the session a check waits behind, until it has closed
+    @ObservationIgnored private var sessionEnd: NSKeyValueObservation?
     @ObservationIgnored private var version = ""
     @ObservationIgnored private var expected: UInt64 = 0
     @ObservationIgnored private var received: UInt64 = 0
 
     /// fixed by the build, so the menu knows before the updater starts
     let isEnabled = !((Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String) ?? "").isEmpty
+    #if ARTEMIS_LAB
+        func pose(_ state: UpdateFlow) { flow = state }
+        func pose(updater posed: SPUUpdater?) { updater = posed }
+    #endif
 
     var checksAutomatically: Bool {
         get {
@@ -178,41 +224,146 @@ final class Updates: NSObject {
         }
         guard isEnabled else { return }
         Task {
-            guard await Self.ready(Bundle.main.bundleURL) else { return flow = .misplaced }
+            if let misplaced = await Self.misplacement(of: Bundle.main.bundleURL) { return flow = .misplaced(misplaced) }
             let updater = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
             do {
                 try updater.start()
                 self.updater = updater
+                if case .failed = flow { check() }
             } catch {
                 debugLog("updater did not start: \(error)")
+                flow = .failed(error.localizedDescription)
             }
         }
     }
 
-    /// false for a translocated copy. Otherwise clears the quarantine a disk image leaves on every
-    /// file, which keeps launchd from running Sparkle's installer, once `app`'s whole seal checks out
-    /// against this running app's designated requirement; a bundle that fails keeps its quarantine
-    @concurrent nonisolated static func ready(_ app: URL) async -> Bool {
-        guard !app.path.contains("/AppTranslocation/") else { return false }
-        let quarantine = "com.apple.quarantine"
-        let files = [app] + (FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
-        let held = files.filter { getxattr($0.path, quarantine, nil, 0, 0, XATTR_NOFOLLOW) >= 0 }
-        guard !held.isEmpty else { return true }
+    /// where an update can replace a copy; a self-test names its own folders
+    nonisolated(unsafe) static var applications = [
+        URL(filePath: "/Applications"), FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications"),
+    ]
+
+    /// nil for a copy an update can replace, its quarantine cleared so launchd runs Sparkle's installer
+    @concurrent nonisolated static func misplacement(
+        of app: URL, in folders: [URL] = applications, original: @Sendable (URL) -> URL? = Updates.original
+    ) async -> Misplacement? {
+        let isTranslocated = app.path.contains("/AppTranslocation/")
+        guard isTranslocated || (try? app.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true else {
+            _ = release(app)
+            return nil
+        }
+        guard let real = isTranslocated ? original(app) : app else { return .stuck(Misplacement.unknown) }
+        guard folders.contains(where: { real.path.hasPrefix($0.path + "/") }) else { return .outside(nil) }
+        return switch release(real) {
+        case nil: .released(real)
+        case errSecSuccess?: .stuck(Misplacement.refused)
+        default: .stuck(Misplacement.altered)
+        }
+    }
+
+    /// where a translocated `app` really is, by Security's private lookup; nil when it can't tell
+    nonisolated static func original(of app: URL) -> URL? {
+        typealias Lookup = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecTranslocateCreateOriginalPathForURL"),
+            let real = unsafeBitCast(symbol, to: Lookup.self)(app as CFURL, nil)?.takeRetainedValue() as URL?,
+            real.path != app.path, !real.path.contains("/AppTranslocation/")
+        else { return nil }
+        return real
+    }
+
+    /// `app`'s whole seal against this running app's designated requirement
+    nonisolated static func seal(of app: URL) -> OSStatus {
         var running: SecCode?, me: SecStaticCode?, own: SecRequirement?, code: SecStaticCode?
         let flags = SecCSFlags(
             rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode | kSecCSRestrictSymlinks)
         guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
             SecCodeCopyStaticCode(running, [], &me) == errSecSuccess, let me,
-            SecCodeCopyDesignatedRequirement(me, [], &own) == errSecSuccess,
-            SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
-            SecStaticCodeCheckValidity(code, flags, own) == errSecSuccess
-        else {
-            debugLog("update: \(app.path) fails its seal, quarantine kept on \(held.count) files")
-            return true
+            SecCodeCopyDesignatedRequirement(me, [], &own) == errSecSuccess, let own,
+            SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code
+        else { return errSecCSInternalError }
+        return SecStaticCodeCheckValidity(code, flags, own)
+    }
+
+    /// nil once no file of `app` is quarantined; only a bundle whose seal checks out loses its quarantine.
+    /// otherwise the seal's verdict: success when it holds but a file couldn't be changed
+    nonisolated private static func release(_ app: URL) -> OSStatus? {
+        let quarantine = "com.apple.quarantine"
+        let files = [app] + (FileManager.default.enumerator(at: app, includingPropertiesForKeys: nil)?.allObjects as? [URL] ?? [])
+        let held = files.filter { getxattr($0.path, quarantine, nil, 0, 0, XATTR_NOFOLLOW) >= 0 }
+        guard !held.isEmpty else { return nil }
+        let verdict = seal(of: app)
+        guard verdict == errSecSuccess else {
+            debugLog("update: \(app.path) fails its seal (\(verdict)), quarantine kept on \(held.count) files")
+            return verdict
         }
         let cleared = held.filter { removexattr($0.path, quarantine, XATTR_NOFOLLOW) == 0 }.count
         debugLog("update: quarantine cleared from \(cleared) of \(held.count) files")
-        return true
+        return cleared == held.count ? nil : errSecSuccess
+    }
+
+    enum Move: Equatable {
+        case open(URL), failed(String)
+    }
+
+    /// a copy of `app` in the first of `folders` that takes one, checked before it gets its name. An Artemis
+    /// already in either stays unless it is ours, older and not running; one as new is the copy to open
+    @concurrent nonisolated static func move(
+        _ app: URL, into folders: [URL] = applications,
+        running: Set<URL> = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.standardizedFileURL }),
+        build: @Sendable (URL) -> String = {
+            NSDictionary(contentsOf: $0.appending(path: "Contents/Info.plist"))?["CFBundleVersion"] as? String ?? "0"
+        },
+        check: @Sendable (URL) -> OSStatus = Updates.seal
+    ) async -> Move {
+        let files = FileManager.default
+        let places = folders.map { $0.appending(path: "Artemis.app") }
+        let old = places.first { files.fileExists(atPath: $0.path) }
+        if let old {
+            guard check(old) == errSecSuccess else {
+                return .failed("A different app called Artemis is already in Applications. Move it somewhere else, then try again.")
+            }
+            if SUStandardVersionComparator.default.compareVersion(build(old), toVersion: build(app)) != .orderedAscending {
+                return release(old) == nil ? .open(old) : .failed(Misplacement.refused)
+            }
+            guard !running.contains(old.standardizedFileURL) else {
+                return .failed("An older Artemis is open from Applications. Quit it, then try again.")
+            }
+        }
+        if let home = folders.last { try? files.createDirectory(at: home, withIntermediateDirectories: true) }
+        guard let place = old ?? places.first(where: { files.isWritableFile(atPath: $0.deletingLastPathComponent().path) }) else {
+            return .failed("Your account can't add apps to Applications.")
+        }
+        let fresh = place.deletingLastPathComponent().appending(path: ".Artemis-\(UUID().uuidString).app")
+        var isSpare = true
+        defer { if isSpare { try? files.removeItem(at: fresh) } }
+        do { try files.copyItem(at: app, to: fresh) } catch { return .failed("Artemis couldn't be copied: \(error.localizedDescription)") }
+        guard check(fresh) == errSecSuccess, release(fresh) == nil else { return .failed(Misplacement.altered) }
+        guard renamex_np(fresh.path, place.path, UInt32(old == nil ? RENAME_EXCL : RENAME_SWAP)) == 0 else {
+            return .failed("Artemis couldn't be moved into Applications: \(String(cString: strerror(errno))).")
+        }
+        // after a swap the old copy waits under `fresh`'s name until the new one checks out in place
+        guard check(place) == errSecSuccess else {
+            if old == nil {
+                try? files.removeItem(at: place)
+            } else {
+                isSpare = renamex_np(fresh.path, place.path, UInt32(RENAME_SWAP)) == 0
+            }
+            return .failed(Misplacement.altered)
+        }
+        return .open(place)
+    }
+
+    /// quits, then opens `app` once this process is gone; `terminate` returns only from a cancelled quit
+    private func relaunch(into app: URL) {
+        let waiter = Process()
+        waiter.executableURL = URL(filePath: "/bin/sh")
+        waiter.arguments = ["-c", "while kill -0 $1 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$2\"", "sh", "\(getpid())", app.path]
+        flow = .installing
+        do {
+            try waiter.run()
+            NSApp.terminate(nil)
+            waiter.terminate()
+        } catch { debugLog("update: no relaunch: \(error)") }
+        flow = .misplaced(.released(app))
     }
 
     private func play() {
@@ -230,13 +381,33 @@ final class Updates: NSObject {
 
     /// the press an offer waits for: download it, or relaunch into it; with no offer, a check
     func act() {
-        if flow == .misplaced { return SettingsView.open(.about) }
+        switch flow {
+        case .misplaced(.released(let app)): return relaunch(into: app)
+        case .misplaced(.outside):
+            flow = .installing
+            Task {
+                switch await Self.move(Bundle.main.bundleURL) {
+                case .open(let app): relaunch(into: app)
+                case .failed(let why):
+                    flow = .misplaced(.outside(why))
+                    SettingsView.open(.about)
+                }
+            }
+            return
+        case .misplaced: return SettingsView.open(.about)
+        default: break
+        }
         if let install { return install() }
         if let reply {
             self.reply = nil
             return reply(.install)
         }
         check()
+    }
+
+    /// the update waits for the next quit, or for a press that asks again
+    func quitCancelled() {
+        if flow == .installing { flow = .ready(version) }
     }
 
     /// one press for the whole way: download if need be, then relaunch into it
@@ -251,11 +422,29 @@ final class Updates: NSObject {
         check()
     }
 
+    /// Sparkle takes no check while a session is open: one in the background shows as checking, and its end asks again
     private func check() {
         switch flow {
-        case .idle, .upToDate, .failed: updater?.checkForUpdates()
+        case .failed where updater == nil: start()
+        case .idle, .upToDate, .failed:
+            guard let updater else { return }
+            guard updater.sessionInProgress else { return updater.checkForUpdates() }
+            flow = .checking
+            sessionEnd = updater.observe(\.sessionInProgress) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.sessionChanged() }
+            }
         default: break
         }
+    }
+
+    /// Sparkle closes a session that only looked for an update to resume without telling its delegate:
+    /// a check still waiting once the watched session has closed is asked here
+    private func sessionChanged() {
+        guard updater?.sessionInProgress != true else { return }
+        sessionEnd = nil
+        guard flow == .checking else { return }
+        flow = .idle
+        check()
     }
 
     /// a background check, so leaving or joining Beta doesn't wait for the next schedule
@@ -269,6 +458,7 @@ final class Updates: NSObject {
         self.version = version
         self.channel = channel
         self.reply = reply
+        restartsWhenReady = false
         flow = downloaded ? .ready(version) : .available(version)
     }
 }
@@ -295,7 +485,9 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         if let error = error as NSError?, error.code != Int(SUError.noUpdateError.rawValue) { debugLog("update check failed: \(error)") }
+        let waited = flow == .checking && updateCheck == .updatesInBackground
         dismissUpdateInstallation()
+        if waited { check() }
     }
 }
 
@@ -365,6 +557,7 @@ extension Updates: @preconcurrency SPUUserDriver {
         withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void
     ) {
         flow = .installing
+        if !applicationTerminated { install = retryTerminatingApplication }
     }
 
     func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
@@ -391,7 +584,7 @@ struct UpdatePill: View {
     var body: some View {
         if flow.showsPill {
             Button { Updates.shared.act() } label: {
-                Label(flow.offer?.pill ?? flow.title ?? "", systemImage: flow.offer?.symbol ?? "arrow.down")
+                Label(flow.offer?.pill ?? flow.title ?? "", systemImage: flow.symbol)
                     .font(.system(size: 12, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(ink.opacity(0.9))
@@ -468,15 +661,22 @@ struct UpdateStatus: View {
 
 /// About's toolbar press for an update on offer, laid out as `UpdateStatus` is
 struct UpdateRestart: View {
-    private var failed: Bool { if case .failed = Updates.shared.flow { true } else { false } }
+    private var press: (symbol: String, title: String) {
+        switch Updates.shared.flow {
+        case .failed: ("arrow.clockwise.circle.fill", "Try Again")
+        case .misplaced(.released): ("arrow.clockwise.circle.fill", "Relaunch")
+        case .misplaced: ("folder.circle.fill", "Move to Applications")
+        default: ("arrow.down.circle.fill", "Update & restart")
+        }
+    }
 
     var body: some View {
         Button { Updates.shared.updateAndRestart() } label: {
             HStack(spacing: 6) {
-                Image(systemName: failed ? "arrow.clockwise.circle.fill" : "arrow.down.circle.fill")
+                Image(systemName: press.symbol)
                     .font(.system(size: UpdateStatus.bar.height))
                     .padding(.leading, -1)
-                Text(failed ? "Try Again" : "Update & restart")
+                Text(press.title)
             }
             .font(.callout.weight(.medium))
             .foregroundStyle(.tint)

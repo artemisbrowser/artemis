@@ -61,8 +61,18 @@ extension SelfTest {
 
     /// a nightly-packed lab against its served catalogue: the first launch installs Developer tools from the site through
     /// Settings and the offer card; the second finds it still there, then takes the site's failure paths
-    /// the element labelled `label` in a visible window, sheets first, or in `window`
-    static func labelled(_ label: String, in window: NSWindow? = nil) -> NSObject? {
+    /// SwiftUI builds its accessibility tree only while an assistive client has this set, as VoiceOver does
+    static func setAssistive(_ isOn: Bool) {
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: isOn)) }
+    }
+
+    /// the element named `label` in a visible window, sheets first, or in `window`, that `fits`; a plain text holds its words
+    /// in `accessibilityValue`
+    static func labelled(
+        _ label: String, in window: NSWindow? = nil, by keys: [String] = ["accessibilityLabel", "accessibilityTitle"],
+        where fits: (NSObject) -> Bool = { _ in true }
+    ) -> NSObject? {
         func elements(_ e: NSObject, _ depth: Int = 0) -> [NSObject] {
             guard depth < 60 else { return [] }
             let children = (e.responds(to: Selector(("accessibilityChildren"))) ? e.value(forKey: "accessibilityChildren") as? [Any] : nil) ?? []
@@ -70,7 +80,7 @@ extension SelfTest {
         }
         let windows = window.map { [$0] } ?? NSApp.windows.filter(\.isVisible).sorted { $0.isSheet && !$1.isSheet }
         return windows.compactMap(\.contentView).lazy.flatMap { elements($0) }.first {
-            $0.responds(to: Selector(("accessibilityLabel"))) && $0.value(forKey: "accessibilityLabel") as? String == label
+            element in keys.contains { element.responds(to: Selector($0)) && element.value(forKey: $0) as? String == label } && fits(element)
         }
     }
 

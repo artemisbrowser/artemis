@@ -108,11 +108,36 @@ extension SelfTest {
             record("toolbar address: switching space closes the bar", !manager.isCommandBarVisible)
             manager.selectSpace(home, animatePosition: false)
         }
+        // so does deleting the space on screen, as its context menu's Delete Space… does
+        let doomed = manager.createSpace(name: "Toolbar Address", icon: "star", appearance: home.appearance, profileID: home.profileID)
+        if let page = manager.selectedTab { await load(page, html: "<html><body>doomed</body></html>") }
+        manager.isCommandBarVisible = false
+        manager.editAddress()
+        let editing = manager.isCommandBarVisible && manager.commandBarEditsAddress
+        manager.deleteSpace(doomed)
+        record(
+            "toolbar address: deleting the space on screen closes the bar", editing && !manager.isCommandBarVisible,
+            "editing \(editing), bar up after \(manager.isCommandBarVisible)")
+        manager.isCommandBarVisible = false
+        manager.selectSpace(home, animatePosition: false)
+        // the delete snapped both positions to its fallback's slot
+        manager.spacePagePosition = Double(manager.spaces.firstIndex { $0.id == home.id } ?? 0)
+        manager.backdropPosition = manager.spacePagePosition
         manager.focus(tab)
         manager.editAddress()
         manager.close(tab)
         record("toolbar address: closing the page closes the bar", !manager.isCommandBarVisible)
         if let previous { manager.focus(previous) }
+        // so does a backup restore, which rebuilds every page under the bar
+        let before = manager.sessionSnapshot()
+        manager.editAddress()
+        let restoring = manager.isCommandBarVisible && manager.commandBarEditsAddress
+        SessionStore.save(before)
+        manager.reloadFromDisk()
+        record(
+            "toolbar address: a backup restore closes the bar", restoring && !manager.isCommandBarVisible,
+            "editing \(restoring), bar up after \(manager.isCommandBarVisible)")
+        manager.isCommandBarVisible = false
         UserDefaults.standard.set(shown, forKey: BrowserToolbar.shownKey)
     }
 }

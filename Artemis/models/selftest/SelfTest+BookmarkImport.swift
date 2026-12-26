@@ -60,6 +60,21 @@ extension SelfTest {
         record(
             "import: a bookmarklet is not a page and doesn't come across",
             parsed.folders.first?.links.allSatisfy { $0.url.scheme == "https" } == true)
+        let chain = "<DL>" + String(repeating: "<DT><H3>f</H3><DL>", count: 200) + "<DT><A HREF=\"https://deep.example/\">d</A>"
+        var level = BookmarkImport.parse(Data(chain.utf8))?.tree ?? [], depth = 0, deep: [String] = []
+        while let node = level.first {
+            switch node {
+            case .folder(_, let children): (level, depth) = (children, depth + 1)
+            case .link(let link): (level, deep) = ([], [link.url.host() ?? ""])
+            }
+        }
+        record("import: folders nested past 64 deep give their links to the 64th", depth == 64 && deep == ["deep.example"], "\(depth) \(deep)")
+        let unclosed = "<DL><DT><A HREF=\"https://a.example/\">One<DT><H3>Kept<DL><DT><A HREF=\"https://b.example/\">Two</A></DL>"
+        let cut = BookmarkImport.parse(Data(unclosed.utf8))
+        record(
+            "import: a title ends at the next tag, also where its own closing tag is missing",
+            cut?.loose.map(\.title) == ["One"] && cut?.folders.map(\.name) == ["Kept"] && cut?.folders.first?.links.map(\.title) == ["Two"],
+            "\(cut?.loose.map(\.title) ?? []) \(cut?.folders.map(\.name) ?? []) \(cut?.folders.first?.links.map(\.title) ?? [])")
         // a Safari export's bookmarks file keeps its nesting as the file had it
         let file = FileManager.default.temporaryDirectory.appending(path: "bookmarks-\(UUID().uuidString).html")
         try? Data(html.utf8).write(to: file)

@@ -162,6 +162,18 @@ extension SelfTest {
         record(
             "pinned home: a home page taking itself to another site long after loading is off home",
             late.url?.host() == "localhost" && late.isOffPinnedURL, place(late))
+
+        let home = URL(string: "https://closed-pin.selftest.example/home")!
+        let atHome = BrowserTab(restoring: home, pinned: true)
+        atHome.adopt(restoredTitle: "Home Page Title")
+        atHome.closeToPinned()
+        let away = BrowserTab(restoring: home.appending(path: "elsewhere"), pinned: true, pinnedURL: home)
+        away.adopt(restoredTitle: "Elsewhere Title")
+        away.closeToPinned()
+        record(
+            "pinned home: a pin closed back to its page keeps the page's title, and one closed from elsewhere takes its host",
+            atHome.title == "Home Page Title" && away.title == "closed-pin.selftest.example",
+            "at home \(atHome.title), from elsewhere \(away.title)")
     }
 }
 #endif

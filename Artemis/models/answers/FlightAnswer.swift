@@ -3,6 +3,7 @@
 
 import CoreLocation
 import Foundation
+import ImageIO
 
 /// a flight number or callsign, as a card that opens its live track; airborne flights say where they are
 nonisolated enum FlightAnswer {
@@ -13,6 +14,8 @@ nonisolated enum FlightAnswer {
         let airline: String
         /// typed tight or after "flight", so it's no search
         let leads: Bool
+        /// its airline flies this number, or gives out callsigns with letters too freely to say it doesn't
+        let isLikely: Bool
     }
 
     private struct Airline {
@@ -34,6 +37,36 @@ nonisolated enum FlightAnswer {
         }
         return (iata, icao)
     }()
+
+    /// each airline's flight numbers, as `tools/airlines.py` packs them
+    private static let numbers: [UInt8] = {
+        guard let url = Bundle.main.url(forResource: "flights", withExtension: "bin"), let packed = try? NSData(contentsOf: url),
+            let data = try? packed.decompressed(using: .zlib)
+        else { return [] }
+        return [UInt8](data as Data)
+    }()
+
+    private static func flies(_ icao: String, _ number: Int) -> Bool {
+        var at = 0
+        while at + 6 <= numbers.count {
+            let start = at + 6, end = start + numbers[at + 3..<start].reduce(0) { $0 << 8 | Int($1) }
+            guard numbers[at..<at + 3].elementsEqual(icao.utf8), end <= numbers.count else {
+                at = end
+                continue
+            }
+            var (last, step, shift) = (-1, 0, 0)
+            for byte in numbers[start..<end] {
+                step |= Int(byte & 127) << shift
+                shift += 7
+                guard byte < 128 else { continue }
+                last += step
+                guard last < number else { return last == number }
+                (step, shift) = (0, 0)
+            }
+            return false
+        }
+        return false
+    }
 
     /// codes that with a number are more often something else: `ai 2027`, `os 26`, `to 1000`
     private static let words: Set<String> = [
@@ -59,7 +92,8 @@ nonisolated enum FlightAnswer {
         let digits = compact.dropFirst(2)
         if digits.count <= 4, digits.allSatisfy(\.isWholeNumber), let number = Int(digits), let airline = airlines.iata[String(compact.prefix(2))],
             named || (digits.count >= 3 && !words.contains(String(compact.prefix(2))) && (tight || airline.major)) {
-            return Flight(code: compact.prefix(2).uppercased() + String(number), callsign: airline.icao + String(number), airline: airline.name, leads: leads)
+            return Flight(code: compact.prefix(2).uppercased() + String(number), callsign: airline.icao + String(number), airline: airline.name, leads: leads,
+                isLikely: flies(airline.icao, number))
         }
         let prefix = String(compact.prefix(3)), rest = compact.dropFirst(3)
         guard let airline = airlines.icao[prefix], rest.first?.isWholeNumber == true, rest.count <= 4,
@@ -67,7 +101,8 @@ nonisolated enum FlightAnswer {
             named || (rest.count >= 3 && (tight || airline.major)
                 && Int(rest).map({ airline.major && !wordy.contains(prefix) && !(1900...2099).contains($0) }) ?? true)
         else { return nil }
-        return Flight(code: compact.uppercased(), callsign: compact.uppercased(), airline: airline.name, leads: leads)
+        return Flight(code: compact.uppercased(), callsign: compact.uppercased(), airline: airline.name, leads: leads,
+            isLikely: Int(rest).map { flies(airline.icao, $0) } ?? airline.major)
     }
 
     /// `live`, `leg` and the aircraft's `type` are known once the flight is heard
@@ -82,6 +117,11 @@ nonisolated enum FlightAnswer {
         return answer
     }
 
+    /// nil when nobody has recorded this callsign flying
+    @MainActor static func route(_ flight: Flight, profile: Profile.ID) async -> [String: Any]? {
+        await WebAnswers.json(WebAnswers.routes + "/routes/\(flight.callsign.prefix(2))/\(flight.callsign).json", [:], profile: profile)
+    }
+
     /// nil when the flight isn't in the air, or isn't being heard
     @MainActor static func live(_ flight: Flight, profile: Profile.ID) async -> Answer? {
         guard let reply = await WebAnswers.json(WebAnswers.flights + "/v2/callsign/" + flight.callsign, [:], profile: profile),
@@ -89,9 +129,8 @@ nonisolated enum FlightAnswer {
         else { return nil }
         var facts = [(craft["alt_baro"] as? Double).map { "\(Answer.number($0, digits: 0)) ft" } ?? "On the ground", "\(Int(speed.rounded())) kt"]
         var leg: Answer.Leg?
-        let folder = flight.callsign.prefix(2)
         if let lat = craft["lat"] as? Double, let lon = craft["lon"] as? Double,
-            let route = await WebAnswers.json(WebAnswers.routes + "/routes/\(folder)/\(flight.callsign).json", [:], profile: profile),
+            let route = await Self.route(flight, profile: profile),
             let stops = (route["_airports"] as? [[String: Any]])?.compactMap(Airport.init), stops.count >= 2 {
             let here = CLLocation(latitude: lat, longitude: lon)
             /// metres the plane is off the straight line between two stops
@@ -112,7 +151,12 @@ nonisolated enum FlightAnswer {
                 facts.insert("about \(time)", at: 1)
             }
         }
-        return answer(flight, live: (facts + ["adsb.lol"]).joined(separator: " · "), leg: leg, type: craft["t"] as? String)
+        let type = craft["t"] as? String
+        var card = answer(flight, live: (facts + ["adsb.lol"]).joined(separator: " · "), leg: leg, type: type)
+        if let type, let photo = PlanePhoto.all.first(where: { $0.types[type] != nil }), let plane = photo.types[type] {
+            (card.thumbnail, card.plane, card.credit) = (photo.image, plane, "\(plane). Photo: \(photo.author), \(photo.licence)")
+        }
+        return card
     }
 
     private struct Airport {
@@ -126,5 +170,25 @@ nonisolated enum FlightAnswer {
             else { return nil }
             (self.code, self.city, at) = (code, city, CLLocation(latitude: lat, longitude: lon))
         }
+    }
+}
+
+/// a bundled photo standing for the aircraft types that look like it, cropped to 16:9
+nonisolated struct PlanePhoto: Decodable, Identifiable, Sendable {
+    /// its file is `plane-<id>.heic`
+    let id: String
+    let name: String
+    /// the plane's name by its ICAO type designator
+    let types: [String: String]
+    let author: String
+    let licence: String
+    let link: URL
+
+    static let all: [PlanePhoto] = bundledList("planes")
+
+    var image: CGImage? {
+        Bundle.main.url(forResource: "plane-" + id, withExtension: "heic")
+            .flatMap { CGImageSourceCreateWithURL($0 as CFURL, nil) }
+            .flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
     }
 }

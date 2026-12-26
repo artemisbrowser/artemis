@@ -12,12 +12,17 @@ enum SearchSuggest {
     /// false when the engine has no endpoint; another engine's is never substituted
     static func supports(_ engine: SearchEngine) -> Bool { endpoint(engine) != nil }
 
-    /// sent through `profile`'s extension proxy, the way its pages are
-    static func suggestions(
-        for query: String, profile: Profile.ID, engine: SearchEngine = .current, limit: Int = 3
-    ) async -> [String] {
+    #if ARTEMIS_LAB
+        static var asked: [SearchEngine] = []
+    #endif
+
+    /// sent through `profile`'s extension proxy, the way its pages are; the caller checks the profile allows it
+    static func suggestions(for query: String, profile: Profile.ID, engine: SearchEngine, limit: Int = 3) async -> [String] {
+        #if ARTEMIS_LAB
+            asked.append(engine)
+        #endif
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard isEnabled, trimmed.count >= 2, let url = url(for: trimmed, engine: engine)
+        guard trimmed.count >= 2, let url = url(for: trimmed, engine: engine)
         else { return [] }
         // the timeout keeps a reply within one keystroke's life
         let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)

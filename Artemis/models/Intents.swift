@@ -221,9 +221,9 @@ struct GetCurrentPageIntent: AppIntent {
         await page.wake()
         // again once awake: the wake can take 15 s, and the space may lock meanwhile
         guard Scripting.tabs(incognito: false).contains(where: { $0 === page }) else { throw IntentFailure.notFound }
-        guard !page.holdsAgentFill else { throw IntentFailure.concealed }
+        guard !page.isBare else { throw IntentFailure.concealed }
         let entity = await PageEntity(page)
-        guard !page.holdsAgentFill else { throw IntentFailure.concealed }
+        guard !page.isBare else { throw IntentFailure.concealed }
         return .result(value: entity)
     }
 }

@@ -5,14 +5,17 @@ import AppKit
 import SwiftUI
 
 /// the favourites grid at the top of the sidebar, shared across every space:
-/// favicon tiles in balanced rows (see `BalancedTileLayout`)
+/// favicon tiles in rows (see `EssentialsGridMath`)
 struct EssentialsGrid: View {
     @Environment(TabManager.self) private var tabManager
     private let metrics = SidebarMetrics.standard
     @Environment(SidebarDragState.self) private var drag
-    @State private var frames: [EssentialFrame] = []
+    @State private var frames = ReportedFrames<BrowserTab.ID, CGRect>()
+    @AppStorage(EssentialsGridMath.inFoursKey) private var inFours = false
 
     let tabs: [BrowserTab]
+    /// the favourite its space shows
+    let shown: BrowserTab.ID?
     /// the slot the favourites open a gap at while a drag hovers (nil = none).
     /// the gap is empty — the floating ghost shows what lands there
     var previewIndex: Int?
@@ -50,12 +53,14 @@ struct EssentialsGrid: View {
         BalancedTileLayout(
             spacing: metrics.tabSpacing,
             tileHeight: metrics.essentialTileHeight,
-            minTileWidth: metrics.essentialTileMin
+            minTileWidth: metrics.essentialTileMin,
+            inFours: inFours
         ) {
             ForEach(slots) { slot in
                 switch slot {
                 case .tile(let tab):
-                    EssentialTile(tab: tab)
+                    EssentialTile(tab: tab, isSelected: tab.id == shown)
+                        .background { FrameReporter(key: tab.id, frames: frames) { $0 } }
                         // removal takes zero time: the tile must be gone the
                         // frame its ghost appears, or the two highlights flash
                         .transition(.asymmetric(
@@ -67,7 +72,6 @@ struct EssentialsGrid: View {
             }
         }
         .animation(Motion.pop, value: slotIDs)
-        .onPreferenceChange(EssentialFrameKey.self) { frames = $0 }
         .gesture(dragGesture)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Favourites")
@@ -94,12 +98,12 @@ struct EssentialsGrid: View {
         DragGesture(minimumDistance: 6, coordinateSpace: .named(SidebarDragState.contentSpace))
             .onChanged { value in
                 if drag.tab == nil {
-                    guard let hit = frames.first(where: { $0.rect.contains(value.startLocation) }),
-                        let tab = tabs.first(where: { $0.id == hit.id })
+                    guard let tab = items.first(where: { frames[$0.id]?.contains(value.startLocation) == true }),
+                        let rect = frames[tab.id]
                     else { return }
                     let grab = CGSize(
-                        width: value.startLocation.x - hit.rect.minX,
-                        height: value.startLocation.y - hit.rect.minY)
+                        width: value.startLocation.x - rect.minX,
+                        height: value.startLocation.y - rect.minY)
                     drag.begin(tab, fromEssentials: true, at: value.location, grab: grab)
                 } else {
                     drag.location = value.location
@@ -126,18 +130,17 @@ private enum GridSlot: Identifiable {
     }
 }
 
-/// balanced rows: the fewest rows that keep tiles at `minTileWidth` or wider and
-/// within `EssentialsGridMath`'s row limit, filled evenly (five that fit four a
-/// row go 3+2). one container for every tile, so a reorder glides tiles across rows
+/// rows as `EssentialsGridMath` counts them. one container for every tile, so a reorder glides tiles across rows
 private struct BalancedTileLayout: Layout {
     var spacing: CGFloat
     var tileHeight: CGFloat
     var minTileWidth: CGFloat
+    var inFours: Bool
 
     private func math(width: CGFloat, origin: CGPoint = .zero) -> EssentialsGridMath {
         EssentialsGridMath(
             width: width, origin: origin, spacing: spacing,
-            tileHeight: tileHeight, minTileWidth: minTileWidth)
+            tileHeight: tileHeight, minTileWidth: minTileWidth, inFours: inFours)
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -178,25 +181,41 @@ struct EssentialTile: View {
     @Environment(\.chromeInk) private var ink
     @Environment(SidebarDragState.self) private var drag
     let tab: BrowserTab
+    /// handed down by the grid, so a selection reruns only the tiles it lights or dims
+    let isSelected: Bool
+    /// read at the click: a double-click's second can come before the grid has drawn its first
+    private var isShown: Bool { tabManager.selectedTab?.id == tab.id }
     @State private var isHovering = false
     /// the last plain click switched to the tile or woke it, so its second never refreshes
     @State private var broughtUp = false
 
-    private var isSelected: Bool { tabManager.displayedContentTab?.id == tab.id }
     /// the ring matches the favicon's own colour, falling back to the space
     /// accent until the icon (and its colour) resolves
-    private var accent: Color { tab.faviconAccent ?? tabManager.blendedAccent }
+    private var accent: Color { tab.faviconAccent ?? spaceAccent }
+    @Environment(\.accentSpace) private var accentSpace
+    private var spaceAccent: Color { accentSpace?.appearance.accent ?? tabManager.blendedAccent }
     /// unlit while a drag is in flight
     private var showsHover: Bool { isHovering && !drag.isDragging }
 
     var body: some View {
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("EssentialTile")
+        #endif
         favicon
             .frame(maxWidth: .infinity)
             .frame(height: metrics.essentialTileHeight)
-            .background(
-                Color.clear
-                    .chromeGlass(in: RoundedRectangle(cornerRadius: Radius.row, style: .continuous), lit: isSelected || showsHover)
-                    .opacity(isSelected || showsHover ? 1 : 0.5))
+            .background {
+                // glass only on the selected tile; hover is the tab row's highlight
+                let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                if isSelected {
+                    Color.clear.chromeGlass(in: shape, lit: true)
+                } else {
+                    shape.fill(ink.opacity(ChromeGlassScheme.scheme(under: ink) == .light ? 0 : 0.03))
+                        .strokeBorder(ink.opacity(0.07), lineWidth: 0.5)
+                        .background(shape.fill(spaceAccent.opacity(0.08)))
+                        .overlay(RowHighlight(opacity: showsHover ? 0.09 : 0))
+                }
+            }
             .overlay(
                 RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
                     .strokeBorder(accent.opacity(isSelected ? 0.9 : 0), lineWidth: 1.5)
@@ -212,17 +231,6 @@ struct EssentialTile: View {
             .contentShape(RoundedRectangle(cornerRadius: Radius.row, style: .continuous))
             .animation(Motion.hover, value: isHovering)
             .animation(Motion.pop, value: isSelected)
-            // report each tile's frame in the shared drag space, so the grid can
-            // tell which tile was grabbed and where a drop would slot in
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: EssentialFrameKey.self,
-                        value: [EssentialFrame(
-                            id: tab.id,
-                            rect: proxy.frame(in: .named(SidebarDragState.contentSpace)))])
-                }
-            }
             .onTapGesture { click(NSApp.currentEvent) }
             .onHover { hovering in
                 isHovering = hovering
@@ -256,14 +264,14 @@ struct EssentialTile: View {
         let held = event?.modifierFlags.intersection([.shift, .control, .option, .command]) ?? []
         if held == .command, tab.isOffPinnedURL {
             tabManager.separateFromPinned(tab)
-        } else if held.isEmpty, (event?.clickCount ?? 1) >= 2, isSelected {
+        } else if held.isEmpty, (event?.clickCount ?? 1) >= 2, isShown {
             if tab.isOffPinnedURL {
                 tabManager.returnToPinnedURL(tab)
             } else if !broughtUp, !tab.isLoading {
                 tab.reload()
             }
         } else {
-            broughtUp = !isSelected || tab.pendingURL != nil
+            broughtUp = !isShown || tab.pendingURL != nil
             select()
         }
     }
@@ -273,7 +281,7 @@ struct EssentialTile: View {
         if isSelected { parts.append("selected") }
         if let unread = tab.unread { parts.append(UnreadBadge.spoken(unread)) }
         if tab.isMuted { parts.append("muted") }
-        else if tab.isPlayingMediaContent { parts.append("playing audio") }
+        else if tab.isAudible { parts.append("playing audio") }
         if let host = (tab.url ?? tab.pendingURL)?.host() { parts.append(host) }
         return parts.joined(separator: ", ")
     }

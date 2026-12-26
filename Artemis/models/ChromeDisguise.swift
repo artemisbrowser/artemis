@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
-import CryptoKit
 import Foundation
 import WebKit
 
@@ -99,30 +98,13 @@ static var clientHintBrands: String {
 /// a disguised navigation awaits this before it starts, so its first request has the headers
 static func attach(to controller: WKUserContentController) async {
     if let attachHold { await attachHold() }
-    guard !attached.contains(controller), let list = await headerRules.value,
-        !attached.contains(controller)
-    else { return }
-    controller.add(list)
-    attached.add(controller)
+    await rules.attach(to: controller)
 }
 
-private static let attached = NSHashTable<WKUserContentController>.weakObjects()
 /// self-test only: every `attach` awaits this first, as it would a cold rule compile
 static var attachHold: (() async -> Void)?
 
-/// lets the header rules act on this navigation and every request its page makes
-static func gate(_ preferences: WKWebpagePreferences, on: Bool) {
-    let getter = NSSelectorFromString("_activeContentRuleListActionPatterns")
-    let setter = NSSelectorFromString("_setActiveContentRuleListActionPatterns:")
-    guard preferences.responds(to: getter), preferences.responds(to: setter) else { return }
-    let current = preferences.perform(getter)?.takeUnretainedValue() as? [String: Set<String>] ?? [:]
-    guard (current[headerRulesID] != nil) != on else { return }
-    var patterns = current
-    patterns[headerRulesID] = on ? ["*://*/*"] : nil
-    _ = preferences.perform(setter, with: patterns as NSDictionary)
-}
-
-private static let encodedRules: String = {
+static let rules: LoadRules = {
     func rule(_ filter: String, _ headers: [String: String], types: [String]? = nil) -> [String: Any] {
         var trigger: [String: Any] = ["url-filter": filter]
         if let types { trigger["resource-type"] = types }
@@ -141,27 +123,8 @@ private static let encodedRules: String = {
         rule(".*", ["Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"], types: ["image"]),
         rule(".*", ["Accept": "text/css,*/*;q=0.1"], types: ["style-sheet"]),
     ]
-    let json = (try? JSONSerialization.data(withJSONObject: rules, options: .sortedKeys)) ?? Data()
-    return String(decoding: json, as: UTF8.self)
+    return LoadRules("chrome-disguise", rules)
 }()
-
-private static let headerRulesID = "artemis.chrome-disguise."
-    + SHA256.hash(data: Data(encodedRules.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
-
-/// `modify-headers` rules act only where `_activeContentRuleListActionPatterns` names this list
-static let headerRules = Task<WKContentRuleList?, Never> { @MainActor in
-    guard let store = WKContentRuleListStore.default() else { return nil }
-    for id in (try? await store.availableIdentifiers()) ?? [] where id.hasPrefix("artemis.chrome-disguise.") && id != headerRulesID {
-        try? await store.removeContentRuleList(forIdentifier: id)
-    }
-    if let list = try? await store.contentRuleList(forIdentifier: headerRulesID) { return list }
-    do {
-        return try await store.compileContentRuleList(forIdentifier: headerRulesID, encodedContentRuleList: encodedRules)
-    } catch {
-        Diagnostics.record(area: "chrome disguise", message: "header rules failed to compile: \(error)")
-        return nil
-    }
-}
 
 private static var script: String {
     let os = ProcessInfo.processInfo.operatingSystemVersion

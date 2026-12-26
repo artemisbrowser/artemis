@@ -6,10 +6,16 @@ import WebKit
 /// the browser-data namespaces' matching, shapes, website data and user-script files, which
 /// the bridge uses to answer from its profiles
 nonisolated enum ExtensionData {
-    /// WebKit drops the permission keys it doesn't implement, so the manifest is the record. only
-    /// required ones count: nothing grants an optional one WebKit doesn't know
-    static func declares(_ permission: String, _ context: WKWebExtensionContext) -> Bool {
-        ((context.webExtension.manifest["permissions"] as? [Any]) ?? []).contains { $0 as? String == permission }
+    /// WebKit drops the permission keys it doesn't implement, so the manifest is the record: a
+    /// required one, or an optional one the user granted since
+    @MainActor static func declares(_ permission: String, _ context: WKWebExtensionContext) -> Bool {
+        lists("permissions", permission, context)
+            || lists("optional_permissions", permission, context)
+                && ExtensionManager.shared.owner(of: context)?.extraPermissions.contains(permission) == true
+    }
+
+    static func lists(_ key: String, _ permission: String, _ context: WKWebExtensionContext) -> Bool {
+        ((context.webExtension.manifest[key] as? [Any]) ?? []).contains { $0 as? String == permission }
     }
 
     // MARK: - History
@@ -108,7 +114,7 @@ nonisolated enum ExtensionData {
         of context: WKWebExtensionContext, in profile: UUID
     ) -> (relative: String, folder: URL)? {
         guard let root = ExtensionInstaller.resourceURL(forStoredID: context.uniqueIdentifier) else { return nil }
-        let relative = "__artemis/user" + (profile == Profile.defaultID ? "" : "/" + profile.uuidString)
+        let relative = "__artemis/userscripts" + (profile == Profile.defaultID ? "" : "/" + profile.uuidString)
         return (relative, root.appendingPathComponent(relative, isDirectory: true))
     }
 

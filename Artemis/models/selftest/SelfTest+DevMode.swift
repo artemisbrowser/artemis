@@ -351,9 +351,11 @@ extension SelfTest {
         await settle(.seconds(8)) { !tab.isLoading && tab.madeWebView?.url != nil }
         tab.webView.removeFromSuperview()
         host.host(tab.webView, borrowed: false)
-        let woken = String((await inner()).suffix(5))
         let wokenPrint = try? await tab.webView.evaluateJavaScript("matchMedia('print').matches") as? Bool
-        (tab.devDark, tab.devPrint) = (nil, false)
+        // WebKit styles print media light whatever the appearance, so the scheme is read with print off
+        tab.devPrint = false
+        let woken = await scheme(awaiting: flipped)
+        tab.devDark = nil
         record(
             "devmode: a tab that sleeps and wakes keeps its appearance and print overrides",
             woken == flipped && wokenPrint == true, "woke\(woken), print \(String(describing: wokenPrint))")
@@ -428,23 +430,25 @@ extension SelfTest {
         try? await Task.sleep(for: .seconds(1))
         let quiet = await mainTurns(5)
         var flooded = (steady: Int.max, worst: 0), samples = [footprint()]
+        let (firstRow, floodStart) = (tab.devLog.last?.id ?? 0, ContinuousClock.now)
         _ = try? await tab.webView.evaluateJavaScript(Self.floodSource)
         for _ in 0..<8 {
             let second = await mainTurns(1)
             flooded = (min(flooded.steady, second.steady), max(flooded.worst, second.worst))
             samples.append(footprint())
         }
+        let taken = Int(Double((tab.devLog.last?.id ?? 0) - firstRow) / ((ContinuousClock.now - floodStart) / .seconds(1)))
         tab.devOpen = .console
         let kept = tab.devLog.count
         _ = try? await tab.webView.evaluateJavaScript("clearInterval(window.flood); 0")
         // MB a second the flood holds on to: the median second, so a one-off step elsewhere in the app can't count
         let growth = zip(samples, samples.dropFirst()).map { $1 - $0 }.sorted()[samples.count / 2 - 1]
         record(
-            "devmode: a page logging 10,000 lines a second keeps 500 rows and leaves the window its turns",
-            kept == 500 && flooded.steady <= quiet.steady + 12 && flooded.worst < 500 && growth < 1,
+            "devmode: a page logging 10,000 lines a second keeps 500 rows, takes them four batches of 100 a second, and leaves the window its turns",
+            kept == 500 && taken <= 450 && flooded.steady <= quiet.steady + 12 && flooded.worst < 500 && growth < 1,
             "longest turn, calmest second / worst second: quiet \(quiet.steady) / \(quiet.worst) ms; flooded \(flooded.steady) / \(flooded.worst) ms; "
                 + "app memory each second \(samples.map { String(Int($0)) }.joined(separator: " ")) MB, "
-                + "median \(String(format: "%.2f", growth)) MB/s; \(kept) rows")
+                + "median \(String(format: "%.2f", growth)) MB/s; \(kept) rows, \(taken) taken a second")
 
         tab.webViewWebContentProcessDidTerminate(tab.webView)
         await settle(.seconds(8)) { !tab.isLoading && counts() == "3 errors, 2 warnings" }

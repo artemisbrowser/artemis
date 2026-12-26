@@ -5,7 +5,8 @@ import SwiftUI
 
 /// a site's camera, microphone or location question, over the page that asked. no dismiss:
 /// WebKit's handler is answered by a button, or refused when the tab closes. input already
-/// on its way as it appears must not grant: no key allows, and Allow is dead for `armDelay`
+/// on its way as it appears must not grant: no key allows, and Allow is dead for `armDelay`.
+/// give it the request's id, or the next question inherits its checkbox and live Allow
 struct PermissionPrompt: View {
     static let armDelay = Duration.milliseconds(600)
 
@@ -43,12 +44,12 @@ struct PermissionPrompt: View {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 Button("Don't Allow") {
-                    tabManager.answerPermission(.deny, remember: remember)
+                    tabManager.answer(request, .deny, remember: remember)
                 }
                 .keyboardShortcut(.cancelAction)
                 .buttonStyle(.glass)
                 Button("Allow") {
-                    tabManager.answerPermission(.allow, remember: remember)
+                    tabManager.answer(request, .allow, remember: remember)
                 }
                 .buttonStyle(.glassProminent)
                 .disabled(!armed)
@@ -66,7 +67,57 @@ struct PermissionPrompt: View {
             armed = !Task.isCancelled
         }
         .onAppear { AccessibilityNotification.Announcement("\(host) wants to \(request.summary).").post() }
-        // a fresh question never inherits the last one's checkbox or its armed Allow
-        .id(request.id)
+    }
+}
+
+extension View {
+    /// a page's waiting question at the top left of the page that asked, a permission before an agent's fill.
+    /// `panes` is the split on show here, if any
+    func pageQuestions(permission: PermissionRequest?, fill: AgentFillRequest?, panes: SplitNode? = nil) -> some View {
+        overlay {
+            OverAskingPane(panes: panes) {
+                if let permission {
+                    PermissionPrompt(request: permission).asked(by: permission.tabID).id(permission.id)
+                } else if let fill {
+                    AgentFillPrompt(request: fill).asked(by: fill.tabID).id(fill.id)
+                }
+            }
+            .environment(\.layoutDirection, .leftToRight)
+        }
+        .animation(Motion.panel, value: permission?.id)
+        .animation(Motion.panel, value: fill?.id)
+    }
+
+    /// on the question itself, so one sliding out stays over its own pane
+    fileprivate func asked(by tab: BrowserTab.ID?) -> some View {
+        padding(14)
+            .transition(Motion.slide(.top))
+            .layoutValue(key: AskingTab.self, value: tab)
+    }
+}
+
+private struct AskingTab: LayoutValueKey {
+    static let defaultValue: BrowserTab.ID? = nil
+}
+
+/// puts a question at the top left of its tab's pane, moved in as far as it takes to fit the card
+private struct OverAskingPane: Layout {
+    let panes: SplitNode?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let frames = panes?.paneFrames(in: bounds, gap: splitPaneGap) ?? []
+        for question in subviews {
+            let pane = frames.first { $0.tab == question[AskingTab.self] }?.rect ?? bounds
+            let size = question.sizeThatFits(.unspecified)
+            question.place(
+                at: CGPoint(
+                    x: max(min(pane.minX, bounds.maxX - size.width), bounds.minX),
+                    y: max(min(pane.minY, bounds.maxY - size.height), bounds.minY)),
+                proposal: .unspecified)
+        }
     }
 }

@@ -156,11 +156,11 @@ final class TooltipState {
 }
 
 extension View {
-    /// show a styled tooltip after a brief hover. `style` picks cursor-attached
-    /// (default) or a pill centred above the control. `keys` are keycap glyphs for
-    /// the control's shortcut (e.g. ["⌘", "S"]) shown as space-tinted caps.
-    func tooltip(_ text: String, keys: [String] = [], style: TooltipStyle = .cursor) -> some View {
-        modifier(TooltipModifier(text: text, keys: keys, style: style))
+    /// a styled tooltip after a brief hover: `style` picks cursor-attached or a pill centred above the control, and
+    /// `keys` are keycap glyphs for the control's shortcut. `spoken` is the control's own value, for VoiceOver to
+    /// say in place of the tooltip's words, which it then hears as the hint
+    func tooltip(_ text: String, keys: [String] = [], style: TooltipStyle = .cursor, spoken: String? = nil) -> some View {
+        modifier(TooltipModifier(text: text, keys: keys, style: style, spoken: spoken))
     }
 }
 
@@ -170,6 +170,7 @@ private struct TooltipModifier: ViewModifier {
     let text: String
     let keys: [String]
     let style: TooltipStyle
+    let spoken: String?
 
     /// identifies this control as the owner of the shown tooltip, so leaving it
     /// only clears the bubble if it's still ours (not a neighbour's that took over)
@@ -185,7 +186,7 @@ private struct TooltipModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        // the tooltip's words are also the control's accessibility label
+        // the tooltip's words are also the control's accessibility label, unless it has a value to say
         labelled(decorated(content))
     }
 
@@ -197,8 +198,8 @@ private struct TooltipModifier: ViewModifier {
 
     private func labelled(_ view: some View) -> some View {
         view
-            .accessibilityLabel(text)
-            .accessibilityHint(keys.isEmpty ? "" : keys.joined(separator: " "))
+            .accessibilityLabel(spoken ?? text)
+            .accessibilityHint(spoken == nil ? keys.joined(separator: " ") : text)
     }
 
     @ViewBuilder
@@ -443,19 +444,15 @@ private struct TooltipPlacement: Layout {
 /// over a popover, a sheet, or the page.
 @MainActor
 private final class TooltipPresenter {
-    /// `nonisolated(unsafe)` only so `deinit` can reach it: a presenter dies
-    /// with the window whose state owned it, and a panel left on screen then has
-    /// nothing left alive to take it down
-    nonisolated(unsafe) private var panel: NSPanel?
+    private var panel: NSPanel?
 
-    deinit {
-        panel?.orderOut(nil)
-    }
+    /// a presenter dies with the window whose state owned it, and nothing else takes the panel down
+    isolated deinit { hide() }
 
     /// one hosting view for the life of the panel: the bubble follows the pointer,
     /// so this is re-rooted on every move, and a fresh view each time would restart
-    /// the keycap tracker as fast as the mouse reports
-    private var host: NSHostingView<TooltipBubble>?
+    /// the keycap tracker as fast as the mouse reports. empty while hidden, so no keys are watched
+    private var host: NSHostingView<TooltipBubble?>?
 
     /// gap above a `.centered` bubble's control
     private nonisolated static let gap: CGFloat = 6
@@ -465,11 +462,16 @@ private final class TooltipPresenter {
     /// when flipped to the cursor's left, sit this much closer to the pointer
     private nonisolated static let flippedNudge: CGFloat = 5
 
+    private func hide() {
+        guard measuredKey != nil else { return }
+        measuredKey = nil
+        panel?.orderOut(nil)
+        host?.rootView = nil
+        host?.layout()
+    }
+
     func update(_ active: TooltipState.Active?, accent: Color, light: Bool) {
-        guard let active else {
-            panel?.orderOut(nil)
-            return
-        }
+        guard let active else { return hide() }
         let panel = panel ?? makePanel()
         self.panel = panel
         let mouse = NSEvent.mouseLocation
@@ -562,7 +564,7 @@ private final class TooltipPresenter {
 
     /// re-root the bubble and size the panel to it
     private func fit(_ bubble: TooltipBubble, in panel: NSPanel) -> CGSize {
-        let view: NSHostingView<TooltipBubble>
+        let view: NSHostingView<TooltipBubble?>
         if let host {
             host.rootView = bubble
             view = host

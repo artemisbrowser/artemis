@@ -285,6 +285,15 @@ private struct AddEngineSheet: View {
                 Text(draft.isOnThisMac ? "Stays on this Mac." : "Features you point here send their text to \(draft.host).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            } else if !address.trimmingCharacters(in: .whitespaces).isEmpty {
+                Text("Enter the whole address, like https://example.com/v1.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if draft?.isUnencrypted == true {
+                Label("Not encrypted: your key and page text can be read on the network.", systemImage: "lock.open")
+                    .font(.caption)
+                    .foregroundStyle(.warning)
             }
         }
         .formStyle(.grouped)

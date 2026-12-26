@@ -53,7 +53,7 @@ struct BrowserToolbar: View {
         }
         .frame(height: Self.height)
         .environment(\.chromeInk, tabManager.blendedInk)
-        .environment(\.spaceAccent, tabManager.blendedAccent)
+        .environment(\.accentSpace, nil)
     }
 }
 

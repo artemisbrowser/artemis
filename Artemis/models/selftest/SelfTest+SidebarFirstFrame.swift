@@ -20,7 +20,7 @@ extension SelfTest {
             let start = ContinuousClock.now
             while shown() == nil, ContinuousClock.now - start < .seconds(3) { try? await Task.sleep(for: .milliseconds(1)) }
         }
-        let later = await Bench.bodies { try? await Task.sleep(for: .milliseconds(500)) }
+        let later = await Bench.bodies { try? await Task.sleep(for: .seconds(1)) }
         if let opened = await opening.value { BrowserWindows.shared.window(of: opened)?.close() }
         try? await Task.sleep(for: .milliseconds(300))
         func built(_ counts: [String: Int]) -> [String] {

@@ -20,8 +20,8 @@ nonisolated struct BrowsingSession: Codable {
     /// false in a file from a build that missed where pinned pages land: a pinned row with
     /// no landing there is at home, wherever it is
     var landingsKnown = true
-    /// spaces in the file that failed to decode; never written
-    var droppedSpaces = 0
+    /// spaces, tabs, favourites and profile ids in the file that failed to decode; never written
+    var droppedRecords = 0
 
     private enum CodingKeys: String, CodingKey {
         case version, profiles, spaces, essentialURLs, selectedSpaceID, namesOnTabs, landingsKnown
@@ -41,11 +41,14 @@ nonisolated struct BrowsingSession: Codable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
         profiles = try c.decodeIfPresent([ProfileData].self, forKey: .profiles) ?? []
+        let unnamed = profiles.filter(\.hasLostID).count
         let stored = try c.decodeIfPresent([Lossy<SpaceData>].self, forKey: .spaces) ?? []
         spaces = stored.compactMap(\.value)
-        droppedSpaces = stored.count - spaces.count
-        essentialURLs = try c.decodeIfPresent([String].self, forKey: .essentialURLs) ?? []
-        selectedSpaceID = try c.decodeIfPresent(UUID.self, forKey: .selectedSpaceID)
+        droppedRecords = stored.count - spaces.count + unnamed
+            + spaces.reduce(0) { $0 + $1.droppedTabs } + profiles.reduce(0) { $0 + $1.droppedFavourites }
+        if unnamed > 0 { reclaimProfiles() }
+        essentialURLs = (try? c.decodeIfPresent([String].self, forKey: .essentialURLs)) ?? []
+        selectedSpaceID = try? c.decodeIfPresent(UUID.self, forKey: .selectedSpaceID)
         namesOnTabs = try c.decodeIfPresent(Bool.self, forKey: .namesOnTabs) ?? false
         if try c.decodeIfPresent(Bool.self, forKey: .landingsKnown) != true {
             for s in spaces.indices {
@@ -55,6 +58,21 @@ nonisolated struct BrowsingSession: Codable {
             }
         }
         migrateToProfiles()
+    }
+
+    /// an id only spaces still name is a profile whose own id was lost: a lone one takes it back, else each
+    /// gets a bare profile, so no space moves to another's logins
+    private mutating func reclaimProfiles() {
+        let known = Set(profiles.map(\.id))
+        let orphaned = Set(spaces.compactMap(\.profileID) + [Profile.defaultID]).subtracting(known)
+        let unnamed = profiles.indices.filter { profiles[$0].hasLostID }
+        if let id = orphaned.first, orphaned.count == 1, unnamed.count == 1 {
+            profiles[unnamed[0]].id = id
+            return
+        }
+        for id in orphaned {
+            profiles.append(id == Profile.defaultID ? .makeDefault() : ProfileData(id: id, name: "Profile", icon: "person.crop.circle"))
+        }
     }
 
     /// a file from before profiles: the favourites become the default profile's,
@@ -79,14 +97,6 @@ nonisolated struct BrowsingSession: Codable {
             spaces[i].profileID = Profile.defaultID
         }
     }
-}
-
-/// an array element that decodes to nil instead of throwing, so one bad record
-/// costs only itself
-private nonisolated struct Lossy<Element: Decodable>: Decodable {
-    let value: Element?
-
-    init(from decoder: Decoder) throws { value = try? Element(from: decoder) }
 }
 
 /// one persisted tab. `id` is stable across relaunches, so a session blob or a
@@ -234,6 +244,8 @@ nonisolated struct SpaceData: Codable {
     var todayEntries: [EntryData]
     var requiresUnlock: Bool
     var pinnedCollapsed: Bool
+    /// tabs in the file that failed to decode; never written
+    var droppedTabs = 0
 
     init(
         id: UUID, name: String, icon: String, appearance: SpaceAppearance,
@@ -284,6 +296,7 @@ nonisolated struct SpaceData: Codable {
 
         if let records = try c.decodeIfPresent([Lossy<TabRecord>].self, forKey: .tabs) {
             tabs = records.compactMap(\.value)
+            droppedTabs = records.count - tabs.count
             selectedTabID = try c.decodeIfPresent(UUID.self, forKey: .selectedTabID)
         } else {
             // a v1 file: build records from the parallel arrays, minting the ids
@@ -367,6 +380,10 @@ nonisolated struct ProfileData: Codable {
     var searchEngine: String?
     var searchSuggestions: Bool?
     var archiveAfterHours: Double?
+    /// favourites in the file that failed to decode; never written
+    var droppedFavourites = 0
+    /// its id failed to decode, and `id` is a new one; never written
+    var hasLostID = false
 
     static func makeDefault(favourites: [TabRecord] = []) -> ProfileData {
         ProfileData(id: Profile.defaultID, name: "Default", icon: "person.crop.circle.fill", favourites: favourites)
@@ -378,16 +395,19 @@ nonisolated struct ProfileData: Codable {
     }
 }
 
-// in an extension so the memberwise init survives. every field but `id` has a fallback, and a
-// bad `id` fails the whole session: a profile is never dropped while its spaces and jar remain
+// in an extension so the memberwise init survives. every field has a fallback, and `BrowsingSession`
+// settles a lost `id`: a profile is never dropped while its spaces and jar remain
 nonisolated extension ProfileData {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
+        let saved = try? c.decode(UUID.self, forKey: .id)
+        id = saved ?? UUID()
+        hasLostID = saved == nil
         name = (try? c.decode(String.self, forKey: .name)) ?? "Profile"
         icon = (try? c.decode(String.self, forKey: .icon)) ?? "person.crop.circle"
         if let records = try? c.decode([Lossy<TabRecord>].self, forKey: .favourites) {
             favourites = records.compactMap(\.value)
+            droppedFavourites = records.count - favourites.count
         } else {
             // an older build's file: its favourites never had ids, and their page is their home
             let urls = (try? c.decode([String].self, forKey: .essentialURLs)) ?? []

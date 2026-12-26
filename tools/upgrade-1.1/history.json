@@ -1,0 +1,16 @@
+[
+ {
+  "url": "https://today.upgrade.example/",
+  "title": "Read today",
+  "lastVisited": "@-300",
+  "visitCount": 4,
+  "typedCount": 2
+ },
+ {
+  "url": "https://old.upgrade.example/page",
+  "title": "Read last month",
+  "lastVisited": "@-2592000",
+  "visitCount": 1,
+  "typedCount": 0
+ }
+]

@@ -45,6 +45,7 @@ final class BoostEditorHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
     /// the controller holds its handler strongly: without this the host never goes away
     func close() {
         webView.configuration.userContentController.removeScriptMessageHandler(forName: Self.handler)
+        webView.closePage()
     }
 
     func set(_ new: String) {

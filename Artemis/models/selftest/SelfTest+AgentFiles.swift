@@ -91,6 +91,11 @@ extension SelfTest {
             unset.failed && link.failed && dots.failed && two.failed && !up.failed && got == "hello.txt:hello upload" && !tab.isChoosingFile,
             "\(unset.text.prefix(90)) | \(link.text.prefix(90)) | \(dots.text.prefix(90)) | \(two.text.prefix(60)) | \(up.text) \(got)")
 
+        let cut = await call("upload_files", "Attach", ["files": ["hello.txt\u{0}.png"]])
+        record(
+            "agent files: upload_files refuses a name with a control character in it",
+            cut.failed && cut.text.contains("isn't a file of its own"), String(cut.text.prefix(90)))
+
         let saved = await call("download", "Get report")
         let listed = await agentCall(fd, "list_downloads", ["tab": id])
         let landed = disk.fileExists(atPath: files.appendingPathComponent("report.txt").path)
@@ -129,6 +134,9 @@ extension SelfTest {
             "\(viaLink.text.prefix(70)) | \(atHome.text.prefix(70)) | \(hard.text.prefix(70)) | \(copied.text.prefix(50)) '\(reread)' | \(again.text) wrote \(wrote) | \(swapped.text.prefix(80)) other \(other) asked \(askedOther)")
 
         while let index = core.permissionQueue.firstIndex(where: { $0.tabID == tab.id }) { core.permissionQueue.remove(at: index).answer(.deny) }
+        let (sent, arrived) = await interruptedWrite()
+        record("agent files: a write that a signal cuts short goes on to the end", sent && arrived, "said \(sent), whole \(arrived)")
+
         let uploads = AppStorageLocation.directory.appendingPathComponent("Agent uploads")
         let partials = AppStorageLocation.directory.appendingPathComponent("Agent downloads")
         let temporary = disk.temporaryDirectory.appendingPathComponent("Agent uploads")
@@ -160,6 +168,29 @@ extension SelfTest {
             nested.failed && !kept.failed && held > 0 && tempAfter == inTemp && left == 0
                 && !partialHere && partialAway && slowSaved.text.contains("finished") && landedSlow,
             "\(nested.text.prefix(80)) | \(kept.text.prefix(40)) held \(held) temp \(inTemp)→\(tempAfter) left \(left) | partial here \(partialHere) away \(partialAway) | \(slowSaved.text.prefix(80)) landed \(landedSlow)")
+    }
+
+    /// writes more than a pipe holds and signals the blocked writer, which cuts its write short
+    @concurrent private nonisolated static func interruptedWrite() async -> (sent: Bool, arrived: Bool) {
+        var ends: [Int32] = [0, 0]
+        guard pipe(&ends) == 0 else { return (false, false) }
+        var quiet = sigaction(), before = sigaction()
+        quiet.__sigaction_u.__sa_handler = { _ in }
+        sigaction(SIGUSR2, &quiet, &before)
+        defer { sigaction(SIGUSR2, &before, nil) }
+        let data = Data((0..<1_000_000).map { UInt8(truncatingIfNeeded: $0) }), into = ends[1]
+        let writer = OSAllocatedUnfairLock<UInt?>(initialState: nil), sent = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        Thread.detachNewThread {
+            writer.withLock { $0 = UInt(bitPattern: pthread_self()) }
+            let isWhole = AgentSocket.writeAll(into, data)
+            sent.withLock { $0 = isWhole }
+            close(into)
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        if let thread = writer.withLock({ $0 }).flatMap({ pthread_t(bitPattern: $0) }) { pthread_kill(thread, SIGUSR2) }
+        try? await Task.sleep(for: .milliseconds(100))
+        let got = FileHandle(fileDescriptor: ends[0], closeOnDealloc: true).readDataToEndOfFile()
+        return (sent.withLock { $0 } == true, got == data)
     }
 
     /// the uid on the outline line naming `label`

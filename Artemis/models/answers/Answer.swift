@@ -33,6 +33,10 @@ nonisolated struct Answer: Sendable {
     var trails = false
     /// a card's picture, at its trailing edge
     var thumbnail: CGImage?
+    /// the plane `thumbnail` shows; set, the picture is a wide one, left out where it would cut the card's text
+    var plane: String?
+    /// the plane, who took `thumbnail` and its licence
+    var credit: String?
     /// what was typed is plainly this and no search, so the row sits above the search row
     var leads = false
     /// a card's journey, drawn above its text
@@ -100,6 +104,21 @@ nonisolated struct Answer: Sendable {
 
     /// whose conventions numbers, dates and units follow; the self-test injects others
     @TaskLocal static var locale = Locale.autoupdatingCurrent
+
+    /// the calendar every date is read, counted and written in: Gregorian whatever the Mac's is, as typed years are,
+    /// with the person's language, weekend and first day of the week
+    static func calendar(in zone: TimeZone) -> Calendar {
+        let own = locale.calendar
+        var calendar = Calendar(identifier: .gregorian)
+        (calendar.locale, calendar.timeZone) = (locale, zone)
+        (calendar.firstWeekday, calendar.minimumDaysInFirstWeek) = (own.firstWeekday, own.minimumDaysInFirstWeek)
+        return calendar
+    }
+
+    /// a date in `calendar`, for its fields to be chosen
+    static func date(in zone: TimeZone) -> Date.FormatStyle {
+        Date.FormatStyle(locale: locale, calendar: calendar(in: zone), timeZone: zone)
+    }
 
     /// numbers as the parsers read them: `1.234,5` is `1234.5` where the comma is the decimal mark.
     /// nil when a number's separators aren't the locale's, as `1,5` isn't in English

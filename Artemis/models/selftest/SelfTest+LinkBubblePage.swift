@@ -65,7 +65,9 @@ extension SelfTest {
         let before = manager.hoveredLinkURL != nil
         await load(moved, html: "<html><body>elsewhere</body></html>")
         let navigated = await gone()
-        record("link bubble: it goes when its page loads another", before && navigated)
+        record(
+            "link bubble: it goes when its page loads another", before && navigated,
+            "before \(before), now \(String(describing: manager.hoveredLinkURL)), in a window \(moved.webView.window != nil)")
         manager.hoveredLinkURL = nil
         manager.close(moved)
 

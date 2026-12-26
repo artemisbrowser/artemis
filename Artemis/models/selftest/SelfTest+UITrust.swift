@@ -163,9 +163,18 @@ extension SelfTest {
             let gone = !noticed()
             let again = await enter("page") && noticed()
             let againAt = placed()
+            let height = NSApp.windows.first { $0.isVisible && $0.ignoresMouseEvents && labels(in: $0).contains { $0.contains("is full screen") } }?.frame.height ?? 0
+            record("trust: a full-screen notice that fits on one line stays on it", (20..<45).contains(height), "\(height) pt high")
             record(
                 "trust: a page taking the whole screen is named over it, out of its reach, each time it enters",
                 first && gone && again, "first \(first), gone after \(gone), again \(again) at \(againAt)")
+            let named = NSApp.windows.first { $0.isVisible && $0.ignoresMouseEvents && labels(in: $0).contains { $0.contains("is full screen") } }
+            await LinkCopy.copyHighlighted(or: shown)
+            let copied = CopyNotice.shown?.panel
+            record(
+                "trust: ⇧⌘C over a page that is full screen puts its notice under the site's name, and the name stays",
+                noticed() && copied != nil && named.map { $0.isVisible && copied?.frame.intersects($0.frame) == false } == true,
+                "\(placed())")
             for type in [NSEvent.EventType.keyDown, .keyUp] {
                 guard let esc = NSEvent.keyEvent(
                     with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,

@@ -73,6 +73,8 @@ extension SelfTest {
             let scout = BrowserWindows.shared.manager(for: window)
             if let tab = scout?.selectedTab { await tab.settle() }
             try? await Task.sleep(for: .milliseconds(300))
+            // a menu opened over the Scout builds its items while that window has focus
+            NSApp.mainMenu.map(AppDelegate.refresh)
             refs += [Held("scout manager \(round)", scout), Held("scout window \(round)", window)]
                 + (scout?.selectedTab.map { pageRefs($0, "scout \(round)") } ?? [])
             window.performClose(nil)
@@ -89,6 +91,30 @@ extension SelfTest {
             window?.performClose(nil)
         }
         await expectGone("leaks: a second browser window closed takes its manager with it", refs)
+
+        // a covered window drops the handlers a visible one keeps
+        NSApp.activate(ignoringOtherApps: true)
+        BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(for: .milliseconds(600))
+        do {
+            let home = manager.currentSpace
+            var made: [Space] = []
+            for round in 0..<3 {
+                made.append(manager.createSpace(
+                    name: "Leak \(round)", icon: "star", appearance: SpaceAppearance(), profileID: Profile.defaultID))
+                await manager.newTab(url: page("leak-space\(round)"), select: true).settle()
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            manager.selectSpace(home)
+            try? await Task.sleep(for: .milliseconds(900))
+            refs = made.enumerated().flatMap { round, space in
+                [Held("space \(round)", space)] + space.tabs.flatMap { pageRefs($0, "space \(round)") }
+            }
+            for space in made { manager.deleteSpace(space) }
+            manager.forgetClosed { _, _ in true }
+            manager.clearAllUndo()
+        }
+        await expectGone("leaks: deleted spaces take their pages with them", refs)
 
         do {
             let incognito = await Scripting.openWindow(incognito: true)
@@ -123,7 +149,7 @@ extension SelfTest {
             var finished = false
             if let tab {
                 let download = await tab.webView.startDownload(using: URLRequest(url: page("leak-private-download").appendingPathComponent("file")))
-                DownloadManager.shared.register(download, into: folder)
+                DownloadManager.shared.register(download, into: folder, isPrivate: tab.isPrivate)
                 await settle(.seconds(10)) { DownloadManager.shared.items.first?.state == .finished }
                 finished = DownloadManager.shared.items.first?.state == .finished
             }

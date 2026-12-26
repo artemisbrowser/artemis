@@ -102,13 +102,17 @@ nonisolated enum BookmarkImport {
             }
         }
 
+        /// folders nested past 64 deep give their links to the 64th: the tree is walked by recursion
+        var skipped = 0
         for token in tags(in: text) {
             switch token {
-            case .folder(let name, let isRoot): open.append((name, isRoot, []))
+            case .folder(let name, let isRoot):
+                if open.count < 64 { open.append((name, isRoot, [])) } else { skipped += 1 }
             case .link(let link, let favourite):
                 add(.link(link))
                 if favourite { favourites.append(link) }
-            case .closeFolder: close()
+            case .closeFolder:
+                if skipped > 0 { skipped -= 1 } else { close() }
             }
         }
         // an unclosed folder still counts
@@ -138,7 +142,7 @@ nonisolated enum BookmarkImport {
             let after = text.index(after: close)
 
             if lower.hasPrefix("h3") {
-                let name = innerText(of: text, from: after, until: "</h3")
+                let name = innerText(of: text, from: after)
                 let isRoot = attribute("personal_toolbar_folder", in: tag)?.lowercased() == "true"
                     || attribute("unfiled_bookmarks_folder", in: tag)?.lowercased() == "true"
                     || safariRoots.contains(name)
@@ -146,7 +150,7 @@ nonisolated enum BookmarkImport {
             } else if lower.hasPrefix("a "), let href = attribute("href", in: tag),
                 let url = URL(string: href), isWeb(url)
             {
-                let title = innerText(of: text, from: after, until: "</a")
+                let title = innerText(of: text, from: after)
                 out.append(
                     .link(
                         Link(title: title.isEmpty ? (url.host() ?? href) : title, url: url),
@@ -159,12 +163,9 @@ nonisolated enum BookmarkImport {
         return out
     }
 
-    private static func innerText(
-        of text: String, from start: String.Index, until terminator: String
-    ) -> String {
-        guard let end = text.range(of: terminator, options: .caseInsensitive, range: start..<text.endIndex)
-        else { return "" }
-        return decodeEntities(String(text[start..<end.lowerBound]))
+    /// the text from `start` up to the next tag, whichever tag that is
+    private static func innerText(of text: String, from start: String.Index) -> String {
+        decodeEntities(String(text[start..<(text[start...].firstIndex(of: "<") ?? text.endIndex)]))
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

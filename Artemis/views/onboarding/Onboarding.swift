@@ -8,7 +8,7 @@ enum Onboarding {
     fileprivate static let doneKey = "onboarded"
 
     /// read once before anything saves a session; `-onboarded NO` forces it.
-    /// the key is false while it shows, so a quit part-way through shows it again
+    /// the key is false while it shows, so a quit part-way through shows it again, from the card it was on
     fileprivate(set) static var isDue: Bool = {
         guard !AppStorageLocation.isTestRun else { return false }
         let defaults = UserDefaults.standard, done = defaults.object(forKey: doneKey) == nil ? nil : defaults.bool(forKey: doneKey)
@@ -62,10 +62,11 @@ struct OnboardingOverlay: View {
                 if Onboarding.replay.target === tabManager { Onboarding.replay.target = nil }
                 if Onboarding.claims(tabManager) {
                     UserDefaults.standard.set(true, forKey: Onboarding.doneKey)
+                    OnboardingCards.Progress.saved = nil
                     Onboarding.isDue = false
                 }
                 isShowing = false
-                if tabManager.selectedTab?.url == nil { tabManager.openNewTabBar() }
+                if !ActiveCount.ask(in: tabManager) { tabManager.openNewTabBarIfBlank() }
             }
             // the launch's blank tab opens ⌘T; it waits until the onboarding ends
             .onChange(of: tabManager.isCommandBarVisible, initial: true) { _, shown in
@@ -97,10 +98,19 @@ final class IntroShow {
     private(set) var landed = 0.0
     @ObservationIgnored private weak var browser: NSWindow?
 
+    /// `progress` left by a quit goes straight to the cards, under the sky as the intro leaves it
+    init(resuming progress: OnboardingCards.Progress? = nil) {
+        guard progress != nil else { return }
+        (phase, isMarked, startedAt) = (.cards, false, Date(timeIntervalSinceNow: -IntroBeat.shrink))
+    }
+
     /// the music begins, the screen fades to night, the A forms and the comet sweeps round it, then the sky shrinks onto the window
     /// over another app or under VoiceOver it goes straight to the cards
     func play(over window: NSWindow, reduceMotion: Bool) async throws {
-        guard phase == .intro else { return }
+        guard phase == .intro else {
+            window.alphaValue = 1
+            return
+        }
         if reduceMotion {
             startedAt = Date(timeIntervalSinceNow: -IntroBeat.title - 2)
             try await Task.sleep(for: .seconds(2.5))
@@ -233,7 +243,13 @@ private struct OnboardingView: View {
     let finish: () -> Void
     @Environment(TabManager.self) private var tabManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var show = IntroShow()
+    @State private var show: IntroShow
+
+    init(isReplay: Bool, finish: @escaping () -> Void) {
+        self.isReplay = isReplay
+        self.finish = finish
+        _show = State(initialValue: IntroShow(resuming: isReplay ? nil : .saved))
+    }
 
     var body: some View {
         ZStack {
@@ -462,6 +478,7 @@ private struct IntroChrome: View {
             if !Task.isCancelled { isAwake = false }
         }
         .onAppear {
+            monitor.map(NSEvent.removeMonitor)
             monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .keyDown, .keyUp, .leftMouseDown, .scrollWheel]) { event in
                 let isKey = event.type == .keyDown || event.type == .keyUp
                 if event.type != .keyUp { stirs += 1 }
@@ -483,7 +500,9 @@ private struct IntroChrome: View {
         }
         .onDisappear {
             monitor.map(NSEvent.removeMonitor)
+            monitor = nil
             hold?.cancel()
+            hold = nil
         }
     }
 }

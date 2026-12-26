@@ -64,7 +64,7 @@ extension SelfTest {
             seen)
         record("passwords: the page world can't see the fill hook", await read("return typeof __artemisPasswords") == "undefined")
         let foreign = await read(
-            "return __artemisPasswords.fill('https://evil.example', 'a', 'b', false, 0)", world: PasswordPage.world)
+            "__artemisPasswords.expectFill('m', origin); return __artemisPasswords.fill('m', Date.now() + 9e3, 'https://evil.example', 'a', 'b', false, 0)", world: PasswordPage.world)
         record("passwords: a frame on another origin is never filled", foreign == "false", foreign)
 
         for (label, page) in [
@@ -165,8 +165,8 @@ extension SelfTest {
             }
             let middle = servers[0].map { "http://127.0.0.1:\($0.port)/" } ?? "about:blank"
             let bounce = servers[1].map { "http://127.0.0.1:\($0.port)/go" } ?? "about:blank"
-            func fills(_ body: String, spoof: Bool = false) async -> Bool {
-                await load(tab, html: "<html><body>\(body)</body></html>", at: "http://127.0.0.1:1/")
+            func fills(_ body: String, at base: String = "http://127.0.0.1:1/", spoof: Bool = false) async -> Bool {
+                await load(tab, html: "<html><body>\(body)</body></html>", at: base)
                 var found: WKFrameInfo?
                 await settle(.seconds(5)) {
                     for frame in await PageTranslation.allFrames(in: tab.webView) ?? []
@@ -197,6 +197,8 @@ extension SelfTest {
             let nested = await fills(#"<iframe src="\#(middle)" width=320 height=180></iframe>"#)
             record("passwords: a shown login frame fills, nested in a cross-origin frame or not", shownFrame && nested,
                 "direct \(shownFrame), nested \(nested)")
+            let elsewhere = await fills(#"<iframe src="\#(loginURL)" width=300 height=160></iframe>"#, at: "http://localhost:1/")
+            record("passwords: a shown login frame fills inside a page of another site too", elsewhere)
             var hidden: [String: Bool] = [:]
             for (label, body) in [
                 ("transparent", #"<iframe src="\#(loginURL)" width=300 height=160 style="opacity:0"></iframe>"#),
@@ -217,6 +219,23 @@ extension SelfTest {
             let relay = servers[2].map { "http://127.0.0.1:\($0.port)/" } ?? "about:blank"
             let relayed = await fills(#"<iframe src="\#(relay)" width=320 height=180></iframe>"#)
             record("passwords: a shown frame's own script can't pass on the nonce of a hidden login frame inside it", !relayed)
+
+            let origin = "http://127.0.0.1:\(login.port)"
+            let kept = PasswordStore.shared.save(origin: origin, username: "selftest-redirect", password: "r3d", in: tab.loginProfile)
+            defer { PasswordStore.shared.delete(kept) }
+            func offered() -> Bool { tab.topOrigin == origin && PasswordAutofill.shared.logins(in: tab).contains { $0.id == kept.id } }
+            tab.webView.load(URLRequest(url: URL(string: bounce)!))
+            await settle(.seconds(5)) { tab.committedURL?.port == Int(login.port) }
+            let atCommit = offered()
+            await settle { tab.loginTarget?.frame?.isMainFrame == true }
+            record(
+                "passwords: a sign-in page reached through a redirect is offered its saved login from its commit on",
+                atCommit && offered(), "at commit \(atCommit), top \(tab.topOrigin ?? "nil")")
+            _ = await read("history.pushState({}, '', '/account/sign-in'); return 1")
+            await settle { tab.committedURL?.path == "/account/sign-in" }
+            record(
+                "passwords: an in-page address change keeps the offer",
+                tab.committedURL?.path == "/account/sign-in" && offered(), tab.committedURL?.absoluteString ?? "nil")
         } else {
             record("passwords: the login-frame server starts", false)
         }

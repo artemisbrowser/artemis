@@ -28,9 +28,9 @@ extension SelfTest {
         defaults.set(false, forKey: ask)
         Intelligence.adoptSwitches()
         record(
-            "engines: a profile with the master switch on keeps what it had on, and off",
-            Intelligence.isOn(Intelligence.tidyTitlesKey) && Intelligence.isOn(Intelligence.iconIdeasKey)
-                && !Intelligence.isOn(ask) && defaults.object(forKey: master) == nil)
+            "engines: the master switch on carries over to the two features it had, each as stored; newer ones start as in a fresh profile",
+            Intelligence.featureKeys.filter(Intelligence.isOn) == [Intelligence.tidyTitlesKey, Intelligence.sortTabsKey]
+                && defaults.object(forKey: master) == nil)
         Intelligence.featureKeys.forEach(defaults.removeObject)
         defaults.set(false, forKey: master)
         Intelligence.adoptSwitches()

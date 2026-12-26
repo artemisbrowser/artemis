@@ -40,7 +40,7 @@ final class ImportModel {
     var selection: Set<ImportCategory> = []
     /// the CSV a browser without readable passwords exported
     var passwordFile: URL?
-    /// Yab's spaces are on their way over AppleScript
+    /// a browser's data is being read again; the sheet waits
     private(set) var reading = false
     /// the search for other browsers is under way
     private(set) var looking = false
@@ -66,15 +66,26 @@ final class ImportModel {
     }
 
     /// File ▸ Import from Browser…, the command bar, General settings and onboarding, which passes what it
-    /// `found`. `adding` is a browser already read, shown chosen in place of the detected one.
-    static func open(in manager: TabManager, adding extra: ImportedBrowser? = nil, found: [ImportedBrowser]? = nil) {
+    /// `found` without looking in containers. `adding` is a browser already read, shown chosen in place of the detected one.
+    static func open(
+        in manager: TabManager, adding extra: ImportedBrowser? = nil, found: [ImportedBrowser]? = nil, home: URL = .homeDirectory
+    ) {
         guard manager.importer == nil else { return }
         let model = ImportModel(browsers: [])
         manager.importer = model
-        if let found { return model.found(found, adding: extra) }
+        if let found {
+            model.found(found, adding: extra)
+            guard !found.contains(where: { $0.family == .browsa }) else { return }
+            Task {
+                let late = await Task.detached { BrowsaImport.detect(home: home) }.value
+                model.browsers += late
+                if model.browser == nil, let first = late.first { model.choose(first) }
+            }
+            return
+        }
         if let extra { model.found([], adding: extra) }
         model.looking = true
-        Task { model.found(await Task.detached { Importers.detect(home: .homeDirectory) }.value, adding: extra) }
+        Task { model.found(await Task.detached { Importers.detect(home: home) }.value, adding: extra) }
     }
 
     private func found(_ found: [ImportedBrowser], adding extra: ImportedBrowser?) {
@@ -83,11 +94,10 @@ final class ImportModel {
         if browser == nil, let first = extra ?? Self.preferred(browsers) { choose(first) }
     }
 
-    /// the default browser, else the one whose history changed last; never Yab, which reading sends an Apple Event
+    /// the default browser, else the one whose history changed last
     nonisolated static func preferred(_ browsers: [ImportedBrowser], default usual: String? = usualBrowser) -> ImportedBrowser? {
-        let readable = browsers.filter { $0.family != .yab }
-        if let hit = readable.first(where: { $0.bundleID == usual || $0.aliases.contains(usual ?? "") }) { return hit }
-        return readable.max { lastUsed($0) < lastUsed($1) }
+        if let hit = browsers.first(where: { $0.bundleID == usual || $0.aliases.contains(usual ?? "") }) { return hit }
+        return browsers.max { lastUsed($0) < lastUsed($1) }
     }
 
     nonisolated static var usualBrowser: String? {
@@ -100,7 +110,7 @@ final class ImportModel {
             let file: URL? =
                 switch profile.history {
                 case .chromium(let url), .gecko(let url), .safari(let url), .orion(let url), .safariExport(let url),
-                    .yab(let url), .nook(let url, _, _), .refrax(let url, _): url
+                    .yab(let url), .browsa(let url), .zigzag(let url), .tacet(let url), .zephium(let url), .atelier(let url), .kudium(let url), .ressac(let url), .nook(let url, _, _), .refrax(let url, _, _): url
                 case nil: nil
                 }
             return file.map { [$0, URL(fileURLWithPath: $0.path + "-wal")] } ?? []
@@ -112,18 +122,14 @@ final class ImportModel {
     func choose(_ pick: ImportedBrowser) {
         guard phase == .choosing, !reading else { return }
         select(pick)
-        if pick.family == .yab, pick.wall == nil { readLive() }
     }
 
-    /// reads Yab over Apple Events, which may raise the Automation prompt, or Safari again once Full Disk Access is on
+    /// reads Safari again once Full Disk Access is on
     func readLive() {
-        guard let pick = browser, pick.family == .yab || pick.family == .safari, !reading else { return }
+        guard let pick = browser, pick.family == .safari, !reading else { return }
         reading = true
         Task {
-            let live =
-                pick.family == .yab
-                ? await YabImport.live(pick)
-                : await Task.detached { SafariImport.detect(home: .homeDirectory).first { $0.bundleID == pick.bundleID } ?? pick }.value
+            let live = await Task.detached { SafariImport.detect(home: .homeDirectory).first { $0.bundleID == pick.bundleID } ?? pick }.value
             reading = false
             guard browser?.id == pick.id else { return }
             replace(pick, with: live)
@@ -148,7 +154,25 @@ final class ImportModel {
 
     // MARK: - What there is
 
-    var chosen: [ImportedProfile] { browser?.profiles.filter { included.contains($0.id) } ?? [] }
+    var chosen: [ImportedProfile] { browser.map { Self.sharing($0, included).filter { included.contains($0.id) } } ?? [] }
+
+    /// what `profiles` held that couldn't be read, as one sentence without its full stop
+    static func unread(_ profiles: [ImportedProfile]) -> String? {
+        let names = profiles.flatMap(\.unreadable).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        return names.isEmpty ? nil : "Couldn't read \(names.formatted(.list(type: .and)))"
+    }
+
+    /// Safari's bookmarks belong to no one profile: they ride with the default, else the first profile chosen
+    private static func sharing(_ browser: ImportedBrowser, _ included: Set<UUID>) -> [ImportedProfile] {
+        var profiles = browser.profiles
+        guard browser.family == .safari, let from = profiles.firstIndex(where: \.isDefault), !included.contains(profiles[from].id),
+            let to = profiles.firstIndex(where: { included.contains($0.id) })
+        else { return profiles }
+        profiles[to].bookmarks = profiles[from].bookmarks
+        profiles[to].bookmarksKey = profiles[from].key
+        profiles[to].unreadable += profiles[from].unreadable.filter { !profiles[to].unreadable.contains($0) }
+        return profiles
+    }
 
     /// what the included profiles have, or keep behind the browser's key
     var available: [ImportCategory] {
@@ -173,7 +197,7 @@ final class ImportModel {
         case .passwords:
             switch profile.logins {
             case .chromium: profile.loginCount > 0
-            case .csv, .csvOnly: true
+            case .atelier, .csv, .csvOnly: true
             case nil: false
             }
         }
@@ -198,8 +222,13 @@ final class ImportModel {
         let taking = taking
         let profiles = chosen
         let locked = profiles.reduce(into: Set<Locked>()) { $0.formUnion($1.locked) }.intersection(Self.locks(taking))
-        let cookies = profiles.contains { profile in profile.cookies.contains { if case .chromium = $0 { true } else { false } } }
-        let logins = profiles.contains { profile in if case .chromium = profile.logins { true } else { false } }
+        let cookies = profiles.contains { profile in profile.cookies.contains(where: \.sealed) }
+        let logins = profiles.contains { profile in
+            switch profile.logins {
+            case .chromium, .atelier: true
+            case .csv, .csvOnly, nil: false
+            }
+        }
         let words: [(Bool, String)] = [
             (taking.contains(.cookies) && cookies, "sign-ins"), (taking.contains(.passwords) && logins, "passwords"),
             (taking.contains(.cards) && profiles.contains { $0.cardCount > $0.cards.count }, "cards"),
@@ -287,7 +316,7 @@ final class ImportModel {
             return
         }
         let alert = NSAlert()
-        alert.messageText = "Import \(parsed.linkCount) bookmarks?"
+        alert.messageText = "Import \(Self.count(parsed.linkCount, "bookmark"))?"
         alert.informativeText =
             "They go into one folder pinned in your first space, with their folders inside it as they were. "
             + "Nothing you already have is touched, and no page loads."
@@ -358,6 +387,8 @@ final class ImportModel {
     /// The key, then profiles, which the cookies need for their jars, and cookies before spaces:
     /// a page that loads before its cookies is signed out. Only a refused key or Stop ends it early.
     private func perform(_ source: ImportedBrowser, into manager: TabManager, withoutKey: Bool) async {
+        var source = source
+        source.profiles = Self.sharing(source, included)
         let taking = taking
         let keyed = keyed
         let name = source.name
@@ -393,6 +424,7 @@ final class ImportModel {
             } catch {}
         }
         if stopped(before: .cookies) { return }
+        let unreadAt = landed.count
         if !keyed.isEmpty, key == nil {
             landed.append(.warning("Without \(name)'s key, its \(keyed.formatted(.list(type: .and))) stayed behind"))
         }
@@ -404,28 +436,37 @@ final class ImportModel {
             var sealed = 0
             var unsealed = 0
             var expected = 0
+            var (unread, shut) = ([String](), [String]())
             for profile in source.profiles where routes[profile.id] != nil {
                 expected += profile.cookieCount
+                let before = (rows: rows, sealed: sealed, unsealed: unsealed)
                 for jar in profile.cookies {
                     let read = await Task.detached { Importers.cookies(jar, key: key) }.value
                     rows += max(read.rows, read.cookies.count)
-                    if case .chromium = jar {
-                        sealed += read.rows
-                        unsealed += read.unsealed
-                    }
+                    sealed += read.sealed
+                    unsealed += read.unsealed
                     jars.append((profile, read))
                 }
+                if rows == before.rows, profile.cookieCount > 0 { unread.append(profile.name) }
+                if key != nil, sealed > before.sealed, unsealed == before.unsealed { shut.append(profile.name) }
             }
             if rows == 0, expected > 0 {
                 landed.append(.failed("\(name)'s cookies couldn't be read. Quit \(name) and import again to bring them."))
                 jars = []
-            } else if key != nil, sealed > 0, unsealed == 0 {
+            } else if key != nil, sealed > 0, unsealed == 0, jars.allSatisfy(\.read.cookies.isEmpty) {
                 landed.append(.failed("\(name)'s key didn't open any of its cookies"))
                 jars = []
+            } else {
+                if !unread.isEmpty {
+                    landed.append(
+                        .warning("\(unread.formatted(.list(type: .and)))'s cookies couldn't be read. Quit \(name) and import again to bring them."))
+                }
+                if !shut.isEmpty {
+                    landed.append(.warning("\(name)'s key didn't open any of \(shut.formatted(.list(type: .and)))'s cookies"))
+                }
             }
         }
 
-        var source = source
         let locks = Self.locks(taking)
         if let key, source.profiles.contains(where: { routes[$0.id] != nil && !$0.locked.isDisjoint(with: locks) }) {
             phase = .working("Unsealing \(name)…")
@@ -434,6 +475,16 @@ final class ImportModel {
                 landed.append(.warning("Some of \(name)'s tabs couldn't be opened and stayed behind"))
             }
         }
+        // after the unlock: what only the key shows to be unreadable is named too
+        if let unread = Self.unread(source.profiles.filter { routes[$0.id] != nil }) { landed.insert(.warning(unread), at: unreadAt) }
+
+        // a profile Remove took away moments ago comes back empty, or not at all
+        for profile in source.profiles where routes[profile.id] == profile.id && manager.core.profile(profile.id) == nil {
+            if await ProfileStore.revive(profile.id) { continue }
+            routes[profile.id] = nil
+            jars.removeAll { $0.profile.id == profile.id }
+            landed.append(.failed("\(profile.name) couldn't be brought back. Restart Artemis and import again."))
+        }
 
         let names = Set(manager.profiles.map(\.name))
         let structure = taking.intersection([.spaces, .favourites, .bookmarks, .extensions, .archive])
@@ -441,13 +492,14 @@ final class ImportModel {
             ImportBuilder.haul(source, into: routes, taking: structure, names: names)
         }.value
         // a new profile only when something lands in it; a password CSV lands in one profile
-        let filled = Set(haul.spaces.compactMap(\.profileID))
+        let filled = Set((haul.spaces + haul.bookmarks).compactMap(\.profileID))
             .union(haul.favourites.filter { !$0.value.isEmpty }.keys).union(haul.archive.filter { !$0.value.isEmpty }.keys)
         let routed = source.profiles.filter { routes[$0.id] != nil }
         let csvTarget = (routed.first(where: \.isDefault) ?? routed.first)?.id
         func readable(_ profile: ImportedProfile) -> Bool {
             switch profile.logins {
             case .chromium: key != nil && profile.loginCount > 0
+            case .atelier(let file): key.flatMap { AtelierImport.logins(file, key: $0) }?.isEmpty == false
             case .csv: true
             case .csvOnly, nil: false
             }
@@ -541,9 +593,14 @@ final class ImportModel {
             var added = 0
             var read = 0
             var expected = 0
+            var unread: [String] = []
             for profile in source.profiles where routes[profile.id] != nil {
                 guard let history = profile.history else { continue }
-                let entries = await Task.detached { ImportBuilder.history(Importers.history(history)) }.value
+                let (entries, isEmpty) = await Task.detached {
+                    let visits = Importers.history(history)
+                    return (ImportBuilder.history(visits), visits.isEmpty)
+                }.value
+                if isEmpty, profile.historyCount > 0 { unread.append(profile.name) }
                 read += entries.count
                 expected += profile.historyCount
                 let store = home(profile).history
@@ -558,6 +615,9 @@ final class ImportModel {
                 added > 0
                     ? .ok("\(Self.count(added, "page")) of history")
                     : read == 0 && expected > 0 ? .failed("\(name)'s history couldn't be read") : .ok("History was already here"))
+            if read > 0, !unread.isEmpty {
+                landed.append(.warning("\(unread.formatted(.list(type: .and)))'s history couldn't be read"))
+            }
         }
 
         let profiles = source.profiles.filter { routes[$0.id] != nil }
@@ -701,8 +761,13 @@ final class ImportModel {
         var skipped = 0
         var kept = 0
         var failed = false
+        var unopened = 0
+        /// the profiles and files that gave nothing
+        var shut: [String] = []
         var reason: String?
         var extras: [String] = []
+        /// an export that holds passwords in plain text was read
+        var plain = false
         var (written, passkeyIDs) = (Set<UUID>(), Set<String>())
         func count(_ summary: PasswordStore.ImportSummary) {
             taken += summary.added + summary.updated
@@ -713,6 +778,7 @@ final class ImportModel {
         func land(_ text: String, into profile: ImportedProfile) async {
             guard let summary = await store.importCSV(text, into: home(profile).id) else {
                 failed = true
+                shut.append(profile.name)
                 return
             }
             count(summary)
@@ -721,10 +787,26 @@ final class ImportModel {
             switch profile.logins {
             case .chromium(let files):
                 guard let key else { continue }
-                let logins = await Task.detached { ChromiumData.logins(files, key: key) }.value
+                let (logins, sealed) = await Task.detached { ChromiumData.logins(files, key: key) }.value
+                unopened += sealed
                 if !logins.isEmpty { await land(Self.csv(logins), into: profile) } else if profile.loginCount > 0 { failed = true }
+            case .atelier(let file):
+                guard let key else { continue }
+                guard let logins = await Task.detached(operation: { AtelierImport.logins(file, key: key) }).value else {
+                    failed = true
+                    shut.append(profile.name)
+                    reason = "Atelier's password vault didn't open"
+                    continue
+                }
+                if !logins.isEmpty { await land(Self.csv(logins), into: profile) }
             case .csv(let file):
-                if let text = Self.text(file) { await land(text, into: profile) } else { failed = true }
+                if let text = Self.text(file) {
+                    await land(text, into: profile)
+                    plain = true
+                } else {
+                    failed = true
+                    shut.append(profile.name)
+                }
             case .csvOnly, nil:
                 break
             }
@@ -739,20 +821,24 @@ final class ImportModel {
                 if !report.passkeys.isEmpty { extras.append(Self.count(report.passkeys.count, "passkey")) }
                 if !report.cards.isEmpty { extras.append(Self.count(report.cards.count, "card")) }
                 receipt?.cards += AutofillStore.shared.cards.filter { card in report.cards.contains { $0.id == card.id } }
+                plain = true
             } catch {
                 failed = true
+                shut.append(passwordFile.lastPathComponent)
                 reason = (error as? ApplePasswordsImport.Failure)?.message
             }
         }
         // only what this step wrote, as it leaves them: a later source may update a login an earlier one added
         receipt?.logins = store.logins.filter { written.contains($0.id) }
         receipt?.passkeys = store.passkeys.filter { passkeyIDs.contains($0.id) }
-        if failed, taken == 0, extras.isEmpty { return .failed(reason ?? "No passwords came in") }
+        if failed, taken + skipped + kept == 0, extras.isEmpty { return .failed(reason ?? "No passwords came in") }
         var line = ([Self.count(taken, "password")] + extras).joined(separator: ", ") + " into Artemis Passwords"
         if skipped > 0 { line += " (\(skipped) already there or unusable)" }
         if kept > 0 { line += ", \(kept) kept as is where yours differ" }
-        if passwordFile != nil, taken > 0 || !extras.isEmpty { line += ". Now delete the exported file" }
-        return .ok(line)
+        if unopened > 0 { line += ", \(unopened) couldn't be opened" }
+        if !shut.isEmpty { line += ", none from \(shut.formatted(.list(type: .and)))" }
+        if plain, taken + skipped + kept > 0 || !extras.isEmpty { line += ". Now delete the exported file" }
+        return unopened > 0 || !shut.isEmpty ? .warning(line) : .ok(line)
     }
 
     private static func text(_ file: URL) -> String? {

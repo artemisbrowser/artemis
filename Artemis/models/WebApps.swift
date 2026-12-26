@@ -106,7 +106,7 @@ final class WebApps {
         : FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications/Artemis Apps")
 
     private init() {
-        apps = AppStorageLocation.loadDurable([WebApp].self, from: fileURL) ?? []
+        apps = AppStorageLocation.loadRows([WebApp].self, from: fileURL) ?? []
     }
 
     func app(_ id: UUID?) -> WebApp? { apps.first { $0.id == id } }

@@ -47,6 +47,19 @@ extension SelfTest {
             "page stack: the window renders in named Display P3",
             stack.window?.colorSpace == .displayP3, stack.window?.colorSpace?.localizedName ?? "none")
 
+        // as from this page to an empty space: only a page that has shown fades out
+        stack.update(tabs: [second], shownID: nil, isCovered: false)
+        let leaving = second.webHost?.layer?.animation(forKey: "fade")
+        record(
+            "page stack: a page fading out alone shows until its fade begins", leaving?.fillMode == .backwards,
+            leaving.map { $0.fillMode.rawValue } ?? "no fade")
+        stack.update(tabs: [second], shownID: nil, isCovered: false)
+        record(
+            "page stack: a page fading out alone stays gone when its fade ends", second.webHost?.alphaValue == 0,
+            "opacity after its fade \(second.webHost?.alphaValue ?? -1)")
+        stack.update(tabs: [second], shownID: second.id, isCovered: false)
+        try? await Task.sleep(for: .milliseconds(300))
+
         manager.selectedTabID = first.id
         try? await Task.sleep(for: .milliseconds(500))
         let host = first.webHost

@@ -27,9 +27,10 @@ struct FolderRow: View {
     @Environment(TabManager.self) private var tabManager
     private let metrics = SidebarMetrics.standard
     @Environment(\.chromeInk) private var ink
-    /// the accent of the space this row is drawn for — the carousel shows two at
-    /// once, so the manager's current space is the wrong one to ask
-    @Environment(\.spaceAccent) private var accent
+    /// the space this row is drawn for — the carousel shows two at once, so the
+    /// manager's current space is the wrong one to ask
+    @Environment(\.accentSpace) private var accentSpace
+    private var accent: Color { accentSpace?.appearance.accent ?? tabManager.blendedAccent }
     /// the space whose panel draws this row, and that panel's selected tab
     let space: Space
     let selectedID: BrowserTab.ID?
@@ -48,19 +49,6 @@ struct FolderRow: View {
     @AppStorage(FolderTabCount.storageKey) private var countStyleRaw = FolderTabCount.count.rawValue
 
     private var showsHover: Bool { isHovering && !dragInProgress }
-
-    /// every tab under it, nested folders included — the count the row shows and
-    /// the one "Close N Tabs" acts on
-    private var tabCount: Int {
-        space.tabIDs(under: .folder(folder.id)).count
-    }
-
-    /// folded, with the tab you are on filed somewhere inside — the state the
-    /// row draws that tab for
-    private var holdsCurrentTab: Bool {
-        guard !folder.isExpanded, let selectedID else { return false }
-        return space.tabIDs(under: .folder(folder.id)).contains(selectedID)
-    }
 
     /// the folder's name, or the field that is renaming it — the same gesture as
     /// a tab: enter or click-away commits, escape discards
@@ -98,8 +86,6 @@ struct FolderRow: View {
         // the hover panel would take the keyboard the moment it appeared
         onHoverChanged?(false)
     }
-
-    private var unread: Int { folder.live?.foldedUnread(of: folder, in: space) ?? 0 }
 
     private func refresh() {
         Task { await tabManager.refreshLive(folder, in: space) }
@@ -164,9 +150,14 @@ struct FolderRow: View {
     }
 
     var body: some View {
+        // walks the folder's whole tree
+        let filed = space.tabIDs(under: .folder(folder.id))
+        let tabCount = filed.count
+        let unread = folder.live?.foldedUnread(of: folder, in: space) ?? 0
         HStack(spacing: 6) {
             FolderMark(
-                open: folder.isExpanded ? 1 : 0, color: accent, marked: holdsCurrentTab)
+                open: folder.isExpanded ? 1 : 0, color: accent,
+                marked: !folder.isExpanded && selectedID.map(filed.contains) == true)
             name
             Spacer(minLength: 4)
             if let problem = folder.live?.problemText {
@@ -237,6 +228,10 @@ extension AnyTransition {
     /// a folder's children come out from under its header: they start a row
     /// above, behind it, and the rows below make room as they drop
     static var folderUnfurl: AnyTransition { Motion.slide(.top) }
+    /// gone before the row below reaches its title
+    static var closedRow: AnyTransition {
+        .asymmetric(insertion: .identity, removal: .opacity.animation(.easeOut(duration: 0.1)))
+    }
 }
 
 /// the folder's row, floating under the cursor while it's dragged

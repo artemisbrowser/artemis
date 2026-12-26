@@ -17,7 +17,7 @@ final class ZoomStore {
     /// host → zoom factor; only non-default levels are kept
     private(set) var levels: [String: Double] = [:]
 
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored let fileURL: URL
     @ObservationIgnored private var saveTask: Task<Void, Never>?
 
     /// `fileURL` is for the test suite
@@ -58,8 +58,9 @@ final class ZoomStore {
 
     /// forget every per-site zoom
     func clear() {
+        // a backup or a lost file can hold levels that aren't listed
+        guard AppStorageLocation.isOnDisk(fileURL) || !levels.isEmpty else { return }
         AppStorageLocation.discardUnreadable(of: fileURL)
-        guard !levels.isEmpty else { return }
         levels = [:]
         saveNow(keepsBackup: false)
     }
@@ -73,6 +74,7 @@ final class ZoomStore {
         AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
     }
 
+    /// willWrite and the snapshot share one step after the debounce
     private func scheduleSave() {
         saveTask?.cancel()
         let url = fileURL

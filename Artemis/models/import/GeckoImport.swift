@@ -4,16 +4,22 @@
 import Foundation
 import SQLite3
 
-/// Firefox, LibreWolf, Waterfox, Mullvad, Zen and Floorp.
+/// Firefox, LibreWolf, Waterfox, Mullvad, Zen, Floorp, Sval, Hilal, Arcla, Swell and Ressac.
 nonisolated enum GeckoImport {
     /// detected by data root under Application Support; `bundleID` names every namespace, whichever build is installed
     private static let browsers: [(name: String, bundleID: String, root: String, flavour: GeckoSession.Flavour)] = [
         ("Firefox", "org.mozilla.firefox", "Firefox", .firefox),
         ("Zen", "app.zen-browser.zen", "zen", .zen),
         ("Floorp", "app.floorp.Floorp", "Floorp", .floorp),
+        ("Floorp Daylight", "app.floorp.FloorpDaylight", "Floorp-Daylight", .floorp),
         ("LibreWolf", "net.librewolf.librewolf", "librewolf", .firefox),
-        ("Waterfox", "net.waterfox.waterfox", "Waterfox", .firefox),
+        ("Waterfox", "net.waterfox.waterfox", "Waterfox", .waterfox),
         ("Mullvad Browser", "net.mullvad.mullvadbrowser", "MullvadBrowser", .firefox),
+        ("Sval", "app.sval.sval", "Sval", .sval),
+        ("Hilal Browser", "org.hilal.browser", "Hilal", .hilal),
+        ("Arcla", "app.arcla.arcla", "Arcla", .arcla),
+        ("Swell", "dev.swell.browser", "Swell", .swell),
+        ("Ressac", "fr.ressac.ressac", "Ressac", .ressac),
     ]
 
     /// other builds sharing a data root, for the icon
@@ -23,6 +29,7 @@ nonisolated enum GeckoImport {
         "app.floorp.Floorp": ["one.ablaze.floorp"],
         "net.librewolf.librewolf": ["io.gitlab.librewolf-community.librewolf"],
         "net.waterfox.waterfox": ["org.waterfoxproject.waterfox"],
+        "net.mullvad.mullvadbrowser": ["net.mullvad.mullvadbrowseralpha", "net.mullvad.mullvadbrowsernightly"],
     ]
 
     /// Firefox's profile-manager avatars
@@ -41,9 +48,10 @@ nonisolated enum GeckoImport {
         let support = home.appending(path: "Library/Application Support")
         return (browsers + others(home: home)).compactMap { browser in
             let root = support.appending(path: browser.root)
-            guard let ini = try? String(contentsOf: root.appending(path: "profiles.ini"), encoding: .utf8) else {
-                return nil
-            }
+            // Sval keeps one profile, Data, and no profiles.ini
+            guard let ini = (try? String(contentsOf: root.appending(path: "profiles.ini"), encoding: .utf8))
+                ?? (browser.flavour == .sval ? "[Profile0]\nName=\(browser.name)\nPath=Data\nDefault=1" : nil)
+            else { return nil }
             let profiles = found(ini, root: root).flatMap { found in
                 let key = found.folder.lastPathComponent
                 let layout = GeckoSession.layout(
@@ -169,46 +177,152 @@ nonisolated enum GeckoImport {
         var unread = layout.unreadable
         let engines = searches(found.folder, unread: &unread)
         let saved = addresses(found.folder, unread: &unread)
+        let perms = permissions(found.folder.appending(path: "permissions.sqlite"))
+        var stays = notImported(found.folder) + (layout.branches > 0 ? ["tab trees"] : []) + layout.left
+        // librewolf.cfg turns sanitizeOnShutdown on; cookiesAndStorage is on by Firefox's default
+        // a jar that can't be read counts 0, so only a readable empty table counts 1
+        let prefs = (try? String(contentsOf: found.folder.appending(path: "prefs.js"), encoding: .utf8)) ?? ""
+        if browser.root == "librewolf", SQLiteCopy.count(cookies, "SELECT count(*) + 1 FROM moz_cookies;") == 1,
+            !["privacy.sanitize.sanitizeOnShutdown", "privacy.clearOnShutdown_v2.cookiesAndStorage"].contains(where: { GeckoSession.pref($0, in: prefs) == "false" })
+        {
+            stays.append("sign-ins (LibreWolf clears them when it quits)")
+        }
+        let visited = SQLiteCopy.count(places, "SELECT count(*) FROM moz_places WHERE hidden = 0 AND last_visit_date > 0 AND visit_count > 0;")
+        let signedIn = jar ? cookieCount(cookies, container: 0) : 0
+        // 001-base-profile.js browses privately by default and locks saved sign-ins off; selective saving clears at quit
+        let mullvad = browser.root == "MullvadBrowser"
+        if mullvad, visited == 0, signedIn == 0, layout.spaces.isEmpty {
+            if GeckoSession.pref("browser.privatebrowsing.autostart", in: prefs) != "false" {
+                stays.append("history, sign-ins and open tabs (Mullvad Browser keeps none while it browses privately)")
+            } else if GeckoSession.pref("privacy.sanitize.sanitizeOnShutdown", in: prefs) == "true" {
+                stays.append("history, sign-ins and open tabs (Mullvad Browser clears them when it quits)")
+            }
+        }
+        // SwellLoginStorage.sys.mjs seals them with a Keychain secret per container, and Swell has no export
+        if browser.flavour == .swell { stays.append("saved passwords") }
         let source = ImportedProfile(
             id: Importers.stableID("\(browser.bundleID)/profile/\(key)"), key: key, name: found.name, icon: found.icon,
             isDefault: found.isDefault, folder: found.folder, spaces: layout.spaces[0] ?? [],
-            favourites: layout.favourites[0] ?? [], bookmarks: bookmarks(places), archive: layout.archive,
-            history: FileManager.default.fileExists(atPath: places.path) ? .gecko(places) : nil,
+            favourites: layout.favourites[0] ?? [], bookmarks: layout.bookmarks ?? bookmarks(places, feeds: liveBookmarks(found.folder)),
+            archive: layout.archive,
+            history: layout.history?.source ?? (FileManager.default.fileExists(atPath: places.path) ? .gecko(places) : nil),
             cookies: jar ? [.gecko(cookies, container: 0)] : [],
-            logins: .csvOnly(
-                hint: "In \(browser.name), open about:logins and choose Export Passwords from the menu. Then choose the saved file here."
-            ),
+            logins: mullvad || browser.flavour == .swell
+                ? nil
+                : .csvOnly(hint: "In \(browser.name), open about:logins and choose Export Passwords from the menu. Then choose the saved file here."),
             searches: engines, addresses: saved,
-            permissions: permissions(found.folder.appending(path: "permissions.sqlite")),
-            historyCount: SQLiteCopy.count(
-                places, "SELECT count(*) FROM moz_places WHERE hidden = 0 AND last_visit_date > 0 AND visit_count > 0;"),
-            cookieCount: jar ? cookieCount(cookies, container: 0) : 0, unreadable: unread)
+            permissions: perms[0] ?? [:],
+            historyCount: layout.history?.count ?? visited, cookieCount: signedIn, unreadable: unread, notImported: stays)
         return [source]
             + layout.containers.sorted { $0.key < $1.key }.compactMap { n, container in
-                guard layout.spaces[n] != nil || layout.favourites[n] != nil else { return nil }
+                let count = jar ? cookieCount(cookies, container: n) : 0
+                let answers = perms[n] ?? [:]
+                guard layout.spaces[n] != nil || layout.favourites[n] != nil || count > 0 || !answers.isEmpty else { return nil }
                 return ImportedProfile(
                     id: Importers.stableID("\(browser.bundleID)/\(key)/container/\(n)"), key: "\(key)/container/\(n)",
                     name: container.name, icon: container.icon, folder: found.folder, spaces: layout.spaces[n] ?? [],
                     favourites: layout.favourites[n] ?? [], cookies: jar ? [.gecko(cookies, container: n)] : [],
-                    cookieCount: jar ? cookieCount(cookies, container: n) : 0)
+                    permissions: answers, cookieCount: count)
             }
     }
 
-    /// the user's lasting answers, each for one origin; a container's carry `^userContextId=` and stay behind
-    static func permissions(_ file: URL) -> [String: [SitePermission: Bool]] {
+    /// camera, microphone, location and notification answers per container; private-browsing rows stay out
+    static func permissions(_ file: URL) -> [Int: [String: [SitePermission: Bool]]] {
         let kinds: [String: SitePermission] = [
             "camera": .camera, "microphone": .microphone, "geo": .location, "desktop-notification": .notifications,
         ]
-        var out: [String: [SitePermission: Bool]] = [:]
+        var out: [Int: [String: [SitePermission: Bool]]] = [:]
         SQLiteCopy.withDatabase(at: file) { db in
             SQLiteCopy.rows(db, "SELECT origin, type, permission FROM moz_perms WHERE expireType = 0 AND permission IN (1, 2);") { row in
-                guard let origin = SQLiteCopy.text(row, 0), !origin.contains("^"), let kind = SQLiteCopy.text(row, 1).flatMap({ kinds[$0] }),
+                guard let text = SQLiteCopy.text(row, 0), let (origin, attributes) = split(text),
+                    let container = Int(attributes["userContextId"] ?? "0"), attributes["privateBrowsingId"] ?? "0" == "0", let kind = SQLiteCopy.text(row, 1).flatMap({ kinds[$0] }),
                     let url = URL(string: origin), ["http", "https"].contains(url.scheme), let key = SitePermissionStore.originString(url)
                 else { return }
-                out[key, default: [:]][kind] = sqlite3_column_int(row, 2) == 1
+                out[container, default: [:]][key, default: [:]][kind] = sqlite3_column_int(row, 2) == 1
             }
         }
         return out
+    }
+
+    /// `origin^key=value&key=value` as the origin and its attributes; nil for a pair with no key, as Firefox rejects it
+    private static func split(_ text: String) -> (String, [Substring: String])? {
+        let parts = text.split(separator: "^", maxSplits: 1)
+        var attributes: [Substring: String] = [:]
+        for pair in parts.dropFirst().first?.split(separator: "&") ?? [] {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard !kv[0].isEmpty else { return nil }
+            attributes[kv[0]] = kv.dropFirst().first.map(String.init) ?? ""
+        }
+        return (parts.first.map(String.init) ?? "", attributes)
+    }
+
+    /// what the profile holds that no reader brings, as the sheet names it
+    private static func notImported(_ folder: URL) -> [String] {
+        func count(_ file: String, _ sql: String) -> Int { SQLiteCopy.count(folder.appending(path: file), sql) }
+        func counts(_ file: String, _ sql: [String]) -> [Int] {
+            SQLiteCopy.reading(folder.appending(path: file)) { db in sql.map { SQLiteCopy.scalar(db, $0) } } ?? sql.map { _ in 0 }
+        }
+        func json(_ file: String) -> [String: Any] {
+            (try? Data(contentsOf: folder.appending(path: file))).flatMap { file.hasSuffix("lz4") ? SQLiteCopy.mozLz4($0) : $0 }
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+        }
+        let perms = "SELECT count(*) FROM moz_perms WHERE expireType = 0 AND permission IN (1, 2) AND type = "
+        // Waterfox prunes a subscription whose folder is gone, so only live folders count
+        let guids = liveBookmarks(folder).keys.map { "'\($0.replacingOccurrences(of: "'", with: "''"))'" }.joined(separator: ",")
+        let liveFeeds = guids.isEmpty ? 0 : count("places.sqlite", "SELECT count(*) FROM moz_bookmarks WHERE type = 2 AND guid IN (\(guids));")
+        // the app's own distribution add-ons are copied into the profile tagged source "distribution" (XPIInstall.sys.mjs)
+        let extensions = (json("extensions.json")["addons"] as? [[String: Any]] ?? []).filter {
+            $0["type"] as? String == "extension" && $0["location"] as? String == "app-profile"
+                && ($0["installTelemetryInfo"] as? [String: Any])?["source"] as? String != "distribution"
+        }
+        let boosts = json("zen-boosts.jsonlz4").values.compactMap { ($0 as? [String: Any])?["boostEntries"] as? [String: Any] }
+        let cards = (json("autofill-profiles.json")["creditCards"] as? [[String: Any]] ?? []).filter { $0["deleted"] == nil }
+        let prefs = (try? String(contentsOf: folder.appending(path: "prefs.js"), encoding: .utf8)) ?? ""
+        func pref(_ name: String) -> [String: Any]? {
+            GeckoSession.pref(name, in: prefs).flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } as? [String: Any]
+        }
+        // Floorp 12's panels, else 11's, whose kind is in the url
+        let legacy = pref("floorp.browser.sidebar2.data")
+        let panels =
+            (pref("floorp.panelSidebar.data")?["data"] as? [[String: Any]])?.filter { $0["type"] as? String == "web" }.count
+            ?? (legacy?["index"] as? [String] ?? []).filter { key in
+                let url = ((legacy?["data"] as? [String: Any])?[key] as? [String: Any])?["url"] as? String ?? ""
+                return !url.isEmpty && !url.hasPrefix("extension") && !url.hasPrefix("floorp//")
+            }.count
+        let places = counts("places.sqlite", [
+            """
+            SELECT count(*) FROM moz_bookmarks b JOIN moz_bookmarks t ON t.id = b.parent JOIN moz_bookmarks r ON r.id = t.parent
+            WHERE r.guid = 'tags________' AND b.type = 1;
+            """,
+            "SELECT count(*) FROM moz_keywords WHERE ifnull(post_data, '') != '';",
+            """
+            SELECT count(*) FROM moz_annos a JOIN moz_anno_attributes n ON n.id = a.anno_attribute_id
+            WHERE n.name = 'downloads/destinationFileURI';
+            """,
+        ])
+        let exceptions = counts("permissions.sqlite", ["popup", "autoplay-media", "cookie", "waterfox-blocker"].map { perms + "'\($0)';" })
+        return [
+            ("bookmark tags", places[0]),
+            ("keyword searches that post a form", places[1]),
+            ("extensions", extensions.count),
+            ("zoom levels per site", count("content-prefs.sqlite", """
+                SELECT count(*) FROM prefs p JOIN settings s ON s.id = p.settingID
+                WHERE s.name = 'browser.content.full-zoom' AND p.groupID IS NOT NULL;
+                """)),
+            ("form history", count("formhistory.sqlite", "SELECT count(*) FROM moz_formhistory;")),
+            ("saved cards", cards.count),
+            ("the downloads list", places[2]),
+            ("pop-up exceptions", exceptions[0]),
+            ("autoplay exceptions", exceptions[1]),
+            ("cookie exceptions", exceptions[2]),
+            ("blocker exceptions", exceptions[3]),
+            ("live bookmark feeds", liveFeeds),
+            ("boosts", boosts.filter { !$0.isEmpty }.count),
+            ("mods", json("zen-themes.json").count),
+            ("web panels", panels),
+            ("notes", (pref("floorp.browser.note.memos")?["titles"] as? [Any])?.count ?? 0),
+            ("installed web apps", json("ssb/ssb.json").count),
+        ].filter { $0.1 > 0 }.map { $0.0 }
     }
 
     // MARK: - Site searches and addresses
@@ -283,11 +397,20 @@ nonisolated enum GeckoImport {
 
     // MARK: - Bookmarks
 
-    /// the toolbar, menu, other and mobile roots, each a folder when it holds anything; tags stay out
-    private static func bookmarks(_ places: URL) -> [ImportedItem] {
+    /// Waterfox's Live Bookmarks (LiveBookmarks.sys.mjs): folder guid → the feed's site, if it named one
+    private static func liveBookmarks(_ folder: URL) -> [String: String?] {
+        let file = (try? Data(contentsOf: folder.appending(path: "waterfox-live-bookmarks.json")))
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        let subscriptions = file?["subscriptions"] as? [[String: Any]] ?? []
+        return Dictionary(subscriptions.compactMap { entry in (entry["guid"] as? String).map { ($0, entry["siteURL"] as? String) } }) { first, _ in first }
+    }
+
+    /// the toolbar, menu, other and mobile roots, each a folder when it holds anything; tags stay out;
+    /// a live bookmark's folder gains a bookmark to its feed's site, or becomes one when it holds nothing else
+    private static func bookmarks(_ places: URL, feeds: [String: String?]) -> [ImportedItem] {
         SQLiteCopy.withDatabase(at: places) { db in
             var roots: [String: Int64] = [:]
-            var children: [Int64: [(id: Int64, type: Int32, title: String, url: String?)]] = [:]
+            var children: [Int64: [(id: Int64, type: Int32, title: String, url: String?, guid: String?)]] = [:]
             SQLiteCopy.rows(
                 db,
                 """
@@ -296,18 +419,24 @@ nonisolated enum GeckoImport {
                 """
             ) { row in
                 let id = sqlite3_column_int64(row, 0)
-                if let guid = SQLiteCopy.text(row, 5) { roots[guid] = id }
+                let guid = SQLiteCopy.text(row, 5)
+                if let guid { roots[guid] = id }
                 children[sqlite3_column_int64(row, 1), default: []].append(
-                    (id, sqlite3_column_int(row, 2), SQLiteCopy.text(row, 3) ?? "", SQLiteCopy.text(row, 4)))
+                    (id, sqlite3_column_int(row, 2), SQLiteCopy.text(row, 3) ?? "", SQLiteCopy.text(row, 4), guid))
             }
             // bounded, since a corrupt parent chain can cycle
             func items(_ parent: Int64, depth: Int = 0) -> [ImportedItem] {
                 guard depth < 32 else { return [] }
-                return (children[parent] ?? []).compactMap { child in
+                return (children[parent] ?? []).compactMap { child -> ImportedItem? in
+                    let title = child.title.isEmpty ? nil : child.title
                     switch child.type {
-                    case 1: child.url.map { .tab(ImportedTab(url: $0, title: child.title.isEmpty ? nil : child.title)) }
-                    case 2: .folder(name: child.title, expanded: false, items(child.id, depth: depth + 1))
-                    default: nil
+                    case 1: return child.url.map { .tab(ImportedTab(url: $0, title: title)) }
+                    case 2:
+                        let inside = items(child.id, depth: depth + 1)
+                        guard let feed = child.guid.flatMap({ feeds[$0] }) else { return .folder(name: child.title, expanded: false, inside) }
+                        let site = feed.map { ImportedItem.tab(ImportedTab(url: $0, title: title)) }
+                        return inside.isEmpty ? site : .folder(name: child.title, expanded: false, (site.map { [$0] } ?? []) + inside)
+                    default: return nil
                     }
                 }
             }
@@ -428,13 +557,17 @@ nonisolated enum GeckoImport {
         } ?? ImportedCookies()
     }
 
-    /// a cheap count of `cookies(_:container:)`'s rows, expired ones included
+    /// a cheap count of `cookies(_:container:)`'s unexpired rows; `expiry` past 10^11 is milliseconds, below it seconds
     private static func cookieCount(_ file: URL, container: Int) -> Int {
+        let now = Int64(Date().timeIntervalSince1970)
         let jar =
             container == 0
             ? "originAttributes NOT LIKE '%userContextId=%'"
             : "(originAttributes = '^userContextId=\(container)' OR originAttributes LIKE '^userContextId=\(container)&%')"
         return SQLiteCopy.count(
-            file, "SELECT count(*) FROM moz_cookies WHERE \(jar) AND originAttributes NOT LIKE '%partitionKey=%';")
+            file, """
+                SELECT count(*) FROM moz_cookies WHERE \(jar) AND originAttributes NOT LIKE '%partitionKey=%'
+                AND (expiry > \(now * 1000) OR expiry BETWEEN \(now + 1) AND 99999999999);
+                """)
     }
 }

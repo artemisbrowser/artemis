@@ -63,6 +63,24 @@ extension SelfTest {
 
         await loadAutofill(tab, """
             <html><body><form>
+            <input id=no autocomplete=cc-number><input id=ex autocomplete=cc-exp>
+            <input id=vc name=verification autocomplete=one-time-code><input id=sc name=securityCode autocomplete=cc-csc>
+            </form></body></html>
+            """)
+        let typed = try? await tab.webView.callAsyncJavaScript(
+            """
+            for (const el of [vc, sc]) { el.focus(); document.execCommand('insertText', false, '12'); }
+            await new Promise(done => setTimeout(done, 100));
+            return [vc, sc].map(el => el.value + el.getAttribute('autocomplete')).join(' ');
+            """, contentWorld: .page) as? String
+        f = await autofillFields(tab)
+        record(
+            "autofill: a one-time code being typed doesn't turn into a card's security code, and a security code stays one",
+            typed == "12off 12off" && f["no"]?.type == "cc-number" && f["vc"] == nil && f["sc"]?.type == "cc-csc",
+            "\(typed ?? "nothing typed") \(describe(f))")
+
+        await loadAutofill(tab, """
+            <html><body><form>
             <label for=f>First name</label><input id=f name=fname>
             <label for=l>Last name</label><input id=l name=lname>
             <label>Street address <input id=s name=street></label>

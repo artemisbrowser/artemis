@@ -45,7 +45,7 @@ extension SelfTest {
         let onMount = await focused(shown)
         record(
             "page focus: a page shown in the key window takes the keyboard",
-            window.isKeyWindow && onMount, "key \(window.isKeyWindow), shown \(manager.displayedContentTab === shown)")
+            window.isKeyWindow && onMount, "key \(window.isKeyWindow), shown \(manager.selectedTab === shown)")
 
         let warm = WebHostView(frame: window.contentView?.bounds ?? .zero)
         warm.tab = quiet
@@ -122,13 +122,9 @@ extension SelfTest {
 
         manager.selectedTabID = shown.id
         _ = await focused(shown)
-        manager.beginContentSwitch(toSpaceAt: manager.spaces.firstIndex { $0 === away } ?? 0)
-        let released = await focused(beyond)
         manager.selectSpace(away, animatePosition: false)
         let landed = await focused(beyond)
-        record(
-            "page focus: a released swipe gives the keyboard to the page it brings in, which keeps it once the swipe settles",
-            window.isKeyWindow && released && landed, "released \(released), settled \(landed)")
+        record("page focus: a swipe's switch gives the keyboard to the page it brings in", window.isKeyWindow && landed, "landed \(landed)")
 
         manager.selectSpace(start, animatePosition: false)
         for tab in [shown, quiet, beyond] { manager.close(tab) }

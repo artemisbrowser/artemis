@@ -132,7 +132,14 @@ extension SelfTest {
                 (report["activated"] as? String).map { ($0, report["previous"] as? String ?? "") }
             }.filter { $0.0 != "ready" }
         }
-        await settle(.seconds(25)) { ExtensionProxyBridge.shared.probeReports.contains { $0["activated"] as? String == "ready" } }
+        // the probe's background can run an event over a minute after WebKit sent it, so each wait ends on the
+        // report itself; the bound only stops a missing one hanging the suite
+        func waited(for arrived: () -> Bool) async -> Int {
+            let start = ContinuousClock.now
+            await settle(.seconds(180)) { arrived() }
+            return Int((ContinuousClock.now - start) / .milliseconds(1))
+        }
+        _ = await waited { ExtensionProxyBridge.shared.probeReports.contains { $0["activated"] as? String == "ready" } }
 
         let home = manager.currentSpace
         let hidden = URL(string: "https://vaultactive.selftest.example/")!
@@ -141,27 +148,26 @@ extension SelfTest {
         let other = manager.newTab(url: plain, select: false)
         var mark = ExtensionProxyBridge.shared.probeReports.count
         manager.focus(shown)
-        await settle(.seconds(25)) { heard(mark).contains { $0.0 == hidden.absoluteString } }
+        let openMs = await waited { heard(mark).contains { $0.0 == hidden.absoluteString } }
         let opened = heard(mark).contains { $0.0 == hidden.absoluteString }
 
         SpaceLock.shared.relock()
         mark = ExtensionProxyBridge.shared.probeReports.count
         manager.focus(other)
-        await settle(.seconds(25)) { heard(mark).contains { $0.0 == plain.absoluteString } }
+        let leftMs = await waited { heard(mark).contains { $0.0 == plain.absoluteString } }
         let left = heard(mark)
         mark = ExtensionProxyBridge.shared.probeReports.count
         manager.selectSpace(vault)
         try? await Task.sleep(for: .seconds(3))
         // the probe hears onCreated for a tab outside the vault only after every onActivated sent before it
         let sentinel = manager.newTab(url: URL(string: "https://vaultsentinel.selftest.example/")!, select: false, in: home)
-        await settle(.seconds(40)) { ExtensionProxyBridge.shared.probeReports.dropFirst(mark).contains { $0["created"] != nil } }
+        let fenceMs = await waited { ExtensionProxyBridge.shared.probeReports.dropFirst(mark).contains { $0["created"] != nil } }
         let fenced = ExtensionProxyBridge.shared.probeReports.dropFirst(mark).contains { $0["created"] != nil }
         let whileLocked = ExtensionProxyBridge.shared.probeReports.dropFirst(mark).compactMap { $0["named"] as? String }
 
         SpaceLock.shared.requireUnlock(for: vault)
         manager.prepareCurrentSpace()
-        // a starved background process has run onActivated up to 29 s after WebKit sent it
-        await settle(.seconds(40)) { heard(mark).contains { $0.0 == hidden.absoluteString } }
+        let unlockMs = await waited { heard(mark).contains { $0.0 == hidden.absoluteString } }
         let unlocked = heard(mark)
         manager.selectSpace(home)
         manager.close(shown)
@@ -171,7 +177,8 @@ extension SelfTest {
             "locked space: selecting it tells no extension its page became active; opening it does, and leaving it names no previous tab",
             opened && fenced && whileLocked.isEmpty && unlocked.contains { $0.0 == hidden.absoluteString }
                 && left.contains { $0.0 == plain.absoluteString && ["undefined", "-1"].contains($0.1) },
-            "open \(opened), left \(left), while locked \(fenced ? "" : "unfenced ")\(whileLocked), unlocked \(unlocked)")
+            "open \(opened), left \(left), while locked \(fenced ? "" : "unfenced ")\(whileLocked), unlocked \(unlocked); "
+                + "heard in \(openMs), \(leftMs), \(fenceMs), \(unlockMs) ms")
     }
 
     /// chrome.sessions, tabs and search while `vault` is locked, then once it opens; leaves it unlocked

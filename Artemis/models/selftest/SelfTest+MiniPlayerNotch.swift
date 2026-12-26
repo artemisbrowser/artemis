@@ -108,7 +108,7 @@ extension SelfTest {
         }
         func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
         func button(in e: NSObject, depth: Int = 0) -> NSObject? {
-            if ax(e, "accessibilityLabel") as? String == "Show Mini Player" { return e }
+            if ax(e, "accessibilityLabel") as? String == "Show Mini-Player" { return e }
             guard depth < 20 else { return nil }
             for case let child as NSObject in ax(e, "accessibilityChildren") as? [Any] ?? [] {
                 if let found = button(in: child, depth: depth + 1) { return found }

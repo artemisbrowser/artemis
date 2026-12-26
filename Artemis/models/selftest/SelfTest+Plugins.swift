@@ -185,7 +185,7 @@ extension SelfTest {
         _ = await (plugin, file)
         record(
             "plugins: a validly signed bundle whose cdhash isn't the pinned one never loads; two add-ons failing at once both say so",
-            !addons.installed.contains(.devTools) && addons.failed == [.devTools, .boosts] && plugins.commands.isEmpty
+            !addons.installed.contains(.devTools) && Set(addons.failed.keys) == [.devTools, .boosts] && plugins.commands.isEmpty
                 && addons.installing.isEmpty, "\(addons.failed)")
         addons.forgive(.boosts)
         Addons.manifest[.boosts] = manifest[.boosts]
@@ -195,13 +195,13 @@ extension SelfTest {
         let devFolder = Addons.folder(.devTools)
         record(
             "plugins: a pinned zip holding anything beside its one bundle is refused and leaves nothing",
-            !addons.installed.contains(.devTools) && addons.failed.contains(.devTools) && plugins.commands.isEmpty
+            !addons.installed.contains(.devTools) && addons.failed[.devTools] != nil && plugins.commands.isEmpty
                 && !FileManager.default.fileExists(atPath: devFolder.path))
         try? FileManager.default.createDirectory(at: work.appending(path: "big"), withIntermediateDirectories: true)
         try? FileManager.default.copyItem(at: zip, to: work.appending(path: "big/ArtemisDevTools.zip"))
-        let bigRefused = !(await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "ArtemisDevTools.bundle", cap: 1000))
+        let bigRefused = await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "ArtemisDevTools.bundle", cap: 1000) != nil
         try? FileManager.default.copyItem(at: zip, to: work.appending(path: "big/ArtemisDevTools.zip"))
-        let misnamed = !(await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "Other.bundle"))
+        let misnamed = await AddonDownload.unzip(work.appending(path: "big/ArtemisDevTools.zip"), root: "Other.bundle") != nil
         record(
             "plugins: a zip that unpacks past its size limit, or whose bundle has another name, is refused",
             bigRefused && misnamed && !FileManager.default.fileExists(atPath: work.appending(path: "big/Other.bundle").path))
@@ -233,7 +233,8 @@ extension SelfTest {
         let plist = installed.appending(path: "Contents/Info.plist")
         let original = try? Data(contentsOf: plist)
         try? ((original ?? Data()) + Data(" ".utf8)).write(to: plist)
-        let tamperedRefused = !AddonPlugins.valid(installed, cdhash: cdhash) && !Addons.settled().contains(.devTools)
+        let settledTampered = await Addons.settled()
+        let tamperedRefused = !AddonPlugins.valid(installed, cdhash: cdhash) && !settledTampered.contains(.devTools)
         await addons.update()
         let leftover = Addons.file(.devTools, "ArtemisDevTools.zip", entry)
         record(
@@ -245,7 +246,7 @@ extension SelfTest {
         try? FileManager.default.createDirectory(at: installed.appending(path: "Contents"), withIntermediateDirectories: true)
         try? original?.write(to: plist)
         try? Data("PK".utf8).write(to: leftover)
-        let halfRefused = !Addons.settled().contains(.devTools)
+        let halfRefused = await !Addons.settled().contains(.devTools)
         await addons.update()
         record(
             "plugins: a half-unpacked bundle and its zip, as quitting mid-install leaves them, stay off at launch and the next update replaces them",
@@ -285,8 +286,8 @@ extension SelfTest {
         defaults.removeObject(forKey: Addons.migratedKey)
         Addons.migrate(existing: true)
         record(
-            "plugins: someone who used Artemis before add-ons keeps the Web Inspector, once; a new install starts basic",
-            freshStaysBasic && Addons.added == [.devTools])
+            "plugins: someone who used Artemis before add-ons keeps the Web Inspector and Capture, once; a new install starts basic",
+            freshStaysBasic && Addons.added.subtracting([.boosts]) == [.devTools, .capture])
         defaults.set(migrated, forKey: Addons.migratedKey)
         await addons.install(.devTools)
 

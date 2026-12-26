@@ -60,7 +60,7 @@ struct KeyCombo: Hashable {
     var description: String { caps.joined() }
 
     /// what two combinations on one physical key share: SwiftUI's "+" is the "=" key
-    fileprivate var slot: KeyCombo { key == "+" ? KeyCombo("=", modifiers) : self }
+    var slot: KeyCombo { key == "+" ? KeyCombo("=", modifiers) : self }
 
     fileprivate func shortcut(localized: Bool) -> KeyboardShortcut {
         KeyboardShortcut(KeyEquivalent(key), modifiers: EventModifiers(modifiers), localization: localized ? .automatic : .custom)
@@ -110,10 +110,10 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
         case .reopenClosed: ("Reopen Closed Tab", .file, "⇧⌘T")
         case .pin: ("Pin Tab", .file, "⌘D")
         case .duplicate: ("Duplicate Tab", .file, nil)
-        case .clearToday: ("Clear Today's Tabs", .file, "⇧⌘K")
+        case .clearToday: ("Clear Unpinned Tabs", .file, "⇧⌘K")
         case .sortTabs: ("Tidy Tabs", .file, "⌃⌘K")
         case .openFile: ("Open File…", .file, "⌘O")
-        case .copyURL: ("Copy Page Link", .file, "⇧⌘C")
+        case .copyURL: (LinkCopy.title(shift: true), .file, "⇧⌘C")
         case .copyMarkdown: ("Copy Page Link as Markdown", .file, "⌥⇧⌘C")
         case .openLocation: ("Open Location…", .file, "⌘L")
         case .find: ("Find…", .file, "⌘F")
@@ -149,13 +149,13 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
         case .closePane: ("Close Split Pane", .view, "⌃⇧-")
         case .nextPane: ("Focus Next Pane", .view, "⌥⌘]")
         case .previousPane: ("Focus Previous Pane", .view, "⌥⌘[")
-        case .pip: ("Picture in Picture", .view, "⇧⌘P")
+        case .pip: ("Mini-Player", .view, "⇧⌘P")
         case .developerMode: ("Toggle Developer Mode for This Site", .view, nil)
         case .devConsole: ("Show Page Console", .view, "⌥⌘C")
         case .devViewport: ("Toggle Responsive Viewport", .view, "⌃⌘R")
         case .nextExtension: ("Next Extension", .view, "⌘E")
         case .reload: ("Reload Page", .navigate, "⌘R")
-        case .reloadFromOrigin: ("Reload From Origin", .navigate, "⌥⌘R")
+        case .reloadFromOrigin: ("Reload from Origin", .navigate, "⌥⌘R")
         case .back: ("Back", .navigate, "⌘[")
         case .backAlternate: ("Back", .navigate, "⌘←")
         case .forward: ("Forward", .navigate, "⌘]")
@@ -186,6 +186,15 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
     }
 
     var title: String { spec.title }
+
+    /// the title, and the other words a search finds the command by
+    var searchText: String {
+        switch self {
+        case .pip: title + " picture in picture"
+        case .clearToday: title + " today"
+        default: title
+        }
+    }
     var group: Group { spec.group }
     var standard: KeyCombo? { spec.standard.flatMap(KeyCombo.init) }
 
@@ -221,13 +230,16 @@ enum ShortcutVerdict: Equatable {
     case kept(String)
     case taken(ShortcutCommand)
 
+    /// a menu title's "…" stays out of the sentence
     func message(for combo: KeyCombo) -> String? {
-        switch self {
-        case .free: nil
-        case .needsModifier: "Add ⌘ or ⌃."
-        case .kept(let owner): "\(combo.description) is kept for \(owner)."
-        case .taken(let command): "\(combo.description) is \(command.title)."
-        }
+        let text: String? =
+            switch self {
+            case .free: nil
+            case .needsModifier: "Add ⌘ or ⌃."
+            case .kept(let owner): "\(combo.description) is kept for \(owner)."
+            case .taken(let command): "\(combo.description) is \(command.title)."
+            }
+        return text?.replacingOccurrences(of: "…", with: "")
     }
 }
 

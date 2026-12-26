@@ -93,6 +93,9 @@ extension SelfTest {
         bridge.isEnabled = false
         let off = await shimCall("list_tabs")
         record("agent waits: with agents off in an open Artemis, the stdio server says to ask for the switch", off == AgentBridge.agentsOff, off)
+        record(
+            "agent waits: that message points to the switch by the card Settings shows it in",
+            off.contains("the switch under \(SettingID.agentsEnabled.entry.section ?? "no section") in Artemis › Settings › Agent"), off)
 
         bridge.isEnabled = true
         AgentBridge.approvalPatience = .seconds(1)

@@ -21,6 +21,13 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
+extension TabManager {
+    /// answers the site's question this window shows
+    func answerPermission(_ decision: PermissionDecision, remember: Bool) {
+        if let currentPermissionRequest { answer(currentPermissionRequest, decision, remember: remember) }
+    }
+}
+
 extension SelfTest {
     /// the capture wiring, not the hardware: a real page's request reaches the app, a
     /// refusal reaches the page, and an answer is remembered. opening the camera itself

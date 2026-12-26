@@ -1,0 +1,28 @@
+{
+ "https://blocked.upgrade.example": {
+  "origin": "https://blocked.upgrade.example",
+  "decisions": [
+   "camera",
+   "deny"
+  ],
+  "updated": "@-86400"
+ },
+ "https://granted.upgrade.example": {
+  "origin": "https://granted.upgrade.example",
+  "decisions": [
+   "camera",
+   "allow"
+  ],
+  "updated": "@-86400"
+ },
+ "https://both.upgrade.example": {
+  "origin": "https://both.upgrade.example",
+  "decisions": [
+   "location",
+   "allow",
+   "notifications",
+   "deny"
+  ],
+  "updated": "@-86400"
+ }
+}

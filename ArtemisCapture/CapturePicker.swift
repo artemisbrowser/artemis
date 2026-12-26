@@ -37,7 +37,10 @@ enum PageCaptureFlow {
         var across = tab.webView.bounds.width
         if case .rect(let chosen) = area { across = chosen.integral.width }
         let scale = max(1, min(screen, CGFloat(image.width) / max(1, across)))
-        guard let data = CaptureLibrary.encoded(image, scale: scale) else {
+        // the default export is the plain PNG at `scale`
+        async let matched = CaptureDocument.matched(image, to: (NSApp.keyWindow?.screen ?? NSScreen.main)?.colorSpace?.cgColorSpace)
+        guard let data = await CaptureExport().data(for: image, scale: scale)?.data else {
+            NotificationCenter.default.post(name: CaptureLibrary.released, object: file)
             NSSound.beep()
             return nil
         }
@@ -48,14 +51,17 @@ enum PageCaptureFlow {
                 do {
                     try await CaptureLibrary.write(data, to: file, source: source)
                 } catch {
+                    NotificationCenter.default.post(name: CaptureLibrary.released, object: file)
                     if let window = tab.webView.window { window.presentError(error, modalFor: window, delegate: nil, didPresent: nil, contextInfo: nil) }
                     return nil
                 }
             }
             CaptureLibrary.copy(data)
         }
-        CaptureEditor.sweep()
+        Task { await CaptureEditor.sweep() }
+        let shown = await matched
         let editor = CaptureEditor(image: image, scale: scale, file: file, source: source, isTemporary: isPrivate, copied: !redacting, written: !redacting)
+        editor.document.matched = shown
         if let preset = CapturePreset.standing {
             await editor.apply(preset)
             await editor.copyImage()

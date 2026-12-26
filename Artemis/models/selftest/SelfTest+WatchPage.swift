@@ -13,6 +13,8 @@ extension SelfTest {
         let state = OSAllocatedUnfairLock(initialState: (html: "", hits: 0))
         var hits: Int { state.withLock { $0.hits } }
 
+        func serve(html: String) { state.withLock { $0.html = html } }
+
         /// the price in static markup; the seats line written by script after load
         func show(price: String, seats: Int, time: String) {
             state.withLock {
@@ -132,6 +134,31 @@ extension SelfTest {
             "watch: a read blocks what a tab would, here a listed ad script",
             blocker.ruleCount > 0 && text(ad.id) == "blocked", "\(text(ad.id) ?? "nil"), \(blocker.ruleCount) rules")
         store.remove(ad.id)
+        // a socket that accepts and never answers, so the first redirect is still waiting when the second comes
+        let silent = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(silent) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(silent, $0, length) == 0 && listen(silent, 8) == 0 && getsockname(silent, $0, &length) == 0 }
+        }
+        site.serve(html: """
+            <main>Settled</main><script>
+            const slow = 'http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))/';
+            if (!sessionStorage.sent) {
+              sessionStorage.sent = 1; new Image().src = slow; location.href = slow; setTimeout(() => location.reload(), 300);
+            }
+            </script>
+            """)
+        let moving = PageWatch(url: url, title: "Concert Tickets", space: space.id)
+        store.add(moving)
+        await watcher.check(moving.id, in: profile)
+        record("watch: a page that sends the reader on twice before it finishes is still read",
+            text(moving.id) == "Settled", text(moving.id) ?? "nil")
+        store.remove(moving.id)
+        site.show(price: "$40", seats: 12, time: "10:01")
         let rtc = PageWatch(url: url, title: "Concert Tickets", space: space.id, selector: "#rtc")
         store.add(rtc)
         await watcher.check(rtc.id, in: profile)
@@ -167,6 +194,7 @@ extension SelfTest {
             opened != nil && manager.selectedTabID == opened?.id, "\(space.tabs.map { $0.url ?? $0.pendingURL })")
         if let opened {
             record("watch: a watched page's tab is marked", PageWatcher.isWatched(opened))
+            await testWatchedRows(store, opened, seats: seats.id, whole: whole.id, in: profile)
             record(
                 "watch: Watch for Changes is offered for the page", manager.watchableSpace(for: opened) === space)
             manager.watchForChanges()
@@ -182,6 +210,7 @@ extension SelfTest {
             record(
                 "watch: a locked space's watch neither reads nor offers",
                 site.hits == hits && manager.watchableSpace(for: opened) == nil, "\(site.hits - hits) reads")
+            await testWatchBehindLock(store, url: url, locked: space, watch: seats.id, reads: { site.hits }, manager: manager)
             SpaceLock.shared.requireUnlock(for: space)
         }
 
@@ -198,6 +227,63 @@ extension SelfTest {
         record("watch: a removed watch stops checking", site.hits == hits && text(seats.id) == nil)
         store.remove(whole.id)
         record("watch: with no watch left the tab is unmarked", opened.map(PageWatcher.isWatched) == false)
+    }
+
+    /// the watch longest due is in a locked space, and a later one in an open space
+    private static func testWatchBehindLock(
+        _ store: PageWatchStore, url: URL, locked: Space, watch held: PageWatch.ID, reads: () -> Int, manager: TabManager
+    ) async {
+        let open = Space(name: "SelfTest Watch Open", icon: "eye", profileID: locked.profileID)
+        manager.spaces.append(open)
+        var free = PageWatch(url: url, title: "Concert Tickets", space: open.id)
+        free.checked = Date(timeIntervalSinceNow: -86_400)
+        store.add(free)
+        store.update(held) { $0.checked = nil }
+        defer {
+            store.remove(free.id)
+            manager.deleteSpace(open)
+        }
+        func checked(_ id: PageWatch.ID) -> Date? { store.watches.first { $0.id == id }?.checked }
+        let stale = free.checked, before = reads()
+        PageWatcher.shared.tick()
+        await settle(.seconds(10)) { checked(free.id) != stale }
+        PageWatcher.shared.tick()
+        try? await Task.sleep(for: .milliseconds(500))
+        let whileLocked = reads() - before, heldBack = checked(held) == nil
+        record(
+            "watch: one in a locked space doesn't hold up the others, and is itself left unread",
+            checked(free.id) != stale && whileLocked == 1 && heldBack, "\(whileLocked) reads, the locked one read \(!heldBack)")
+        locked.requiresUnlock = false
+        PageWatcher.shared.tick()
+        await settle(.seconds(10)) { checked(held) != nil }
+        record("watch: and it is read again once its space is open", checked(held) != nil && reads() == before + whileLocked + 1)
+        locked.requiresUnlock = true
+    }
+
+    /// a finished check reruns no sidebar row; a watch that comes or goes reruns them
+    private static func testWatchedRows(
+        _ store: PageWatchStore, _ tab: BrowserTab, seats: PageWatch.ID, whole: PageWatch.ID, in profile: Profile
+    ) async {
+        func rows(_ work: () async -> Void) async -> Int {
+            await Bench.bodies {
+                await work()
+                try? await Task.sleep(for: .milliseconds(400))
+            }["TabRow"] ?? 0
+        }
+        try? await Task.sleep(for: .seconds(1))
+        let before = store.watches.first { $0.id == seats }?.checked
+        let checked = await rows { await PageWatcher.shared.check(seats, in: profile) }
+        let after = store.watches.first { $0.id == seats }?.checked
+        record("watch: a finished check reruns no sidebar row", checked == 0 && before != after, "\(checked) rows")
+
+        let kept = store.watches.filter { [seats, whole].contains($0.id) }
+        guard kept.count == 2 else { return record("watch: both watches are kept", false, "\(kept.count)") }
+        let one = await rows { store.remove(kept[0].id) }
+        record("watch: a page still watched keeps its mark", one == 0 && PageWatcher.isWatched(tab), "\(one) rows")
+        let gone = await rows { store.remove(kept[1].id) }
+        record("watch: the last watch's end unmarks the row", gone > 0 && !PageWatcher.isWatched(tab), "\(gone) rows")
+        let back = await rows { kept.forEach(store.add) }
+        record("watch: a new watch marks the row", back > 0 && PageWatcher.isWatched(tab), "\(back) rows")
     }
 
     /// `watchpageshots`: the sheet with a part picked, the Settings list and the notification, Light then Dark

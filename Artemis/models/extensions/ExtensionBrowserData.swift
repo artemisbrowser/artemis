@@ -11,10 +11,10 @@ extension ExtensionAPIBridge {
         _ type: String, _ message: [String: Any], for context: WKWebExtensionContext
     ) async -> [String: Any]? {
         let manager = BrowserWindows.shared.browserScope ?? ExtensionManager.shared.tabManager
-        let profileID = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
+        let profileID = Self.profile(of: context)
         let profile = profileID.flatMap { id in manager?.core.profile(id) }
         let closedTabs = (manager?.reopenable ?? []).filter { closed in
-            manager?.spaces.first { $0.id == closed.spaceID }?.profileID == profileID
+            closed.browsedAs == profileID && manager?.spaces.contains { $0.id == closed.spaceID } == true
         }
         switch type {
         case "history.search":
@@ -56,7 +56,9 @@ extension ExtensionAPIBridge {
             let gone = profile.history.entries.filter(forgotten).map(\.url)
             profile.history.forget(where: forgotten)
             // the command bar lists a page's indexed text as history
-            if !gone.isEmpty { await profile.pageIndex.forget(gone) }
+            if !gone.isEmpty, await !profile.pageIndex.forget(gone) {
+                return ["urls": doomed.map(\.absoluteString), "error": "Some of history could not be cleared."]
+            }
             return ["urls": doomed.map(\.absoluteString)]
 
         case "topSites.get":
@@ -77,11 +79,9 @@ extension ExtensionAPIBridge {
             guard ExtensionData.declares("sessions", context), let manager else { return [:] }
             let wanted: ClosedTab? = (message["sessionId"] as? String).map { id in closedTabs.first { $0.id.uuidString == id } }
                 ?? closedTabs.first
-            guard let tab = wanted.map({ manager.reopen($0) }) ?? nil,
-                let url = tab.url ?? tab.pendingURL
-            else { return [:] }
+            guard let wanted, let tab = manager.reopen(wanted) else { return [:] }
             return ["session": ["lastModified": Int(Date().timeIntervalSince1970),
-                "tab": ExtensionData.sessionTab(id: tab.id.uuidString, url: url, title: tab.title, pinned: tab.isPinned)]]
+                "tab": ExtensionData.sessionTab(id: tab.id.uuidString, url: wanted.url, title: tab.title, pinned: tab.isPinned)]]
 
         case "browsingData.remove":
             guard ExtensionData.declares("browsingData", context), let profile, let manager else { return ["ok": false] }
@@ -175,8 +175,7 @@ extension ExtensionAPIBridge {
         guard !incognito || context.hasAccessToPrivateData else {
             return ["ok": false, "error": "You do not have permission to access incognito preferences."]
         }
-        let profile = Self.profile(of: context)
-        guard let store = BrowserCore.shared.profile(profile)?.sitePermissions else {
+        guard let profile = Self.profile(of: context), let store = BrowserCore.shared.profile(profile)?.sitePermissions else {
             return ["ok": false, "error": "This extension's profile is gone."]
         }
         let key = [context.uniqueIdentifier, profile.uuidString, permission.rawValue].joined(separator: "|")
@@ -274,14 +273,19 @@ extension ExtensionAPIBridge {
         let key = Self.key(of: context, in: profile.id)
         Self.added[key] = Self.added[key]?.filter { entry in since.map { entry.value.lastVisited < $0 } ?? false }
         let locked = SpaceLock.shared.lockedIDs
+        let lockedAway = ArchiveStore.filed(by: manager.spaces.filter { locked.contains($0.id) })
+        profile.archive.forgetClosedByHand(since: since ?? .distantPast, keeping: lockedAway)
         var cleared = true
-        if profile.history.entries.contains(where: { $0.isHidden(by: locked) }) {
+        if profile.history.entries.contains(where: { $0.isHidden(by: locked) })
+            || profile.archive.entries.contains(where: { $0.isManual == true && lockedAway($0) })
+        {
             let forgotten = { (entry: HistoryEntry) in
                 !entry.isHidden(by: locked) && entry.lastVisited >= since ?? .distantPast
             }
             let gone = profile.history.entries.filter(forgotten).map(\.url)
             profile.history.forget(where: forgotten)
-            await profile.pageIndex.forget(gone)
+            profile.history.saveNow(keepsBackup: false)
+            cleared = await profile.pageIndex.forget(gone)
         } else if let since {
             profile.history.clear(since: since)
             cleared = await profile.pageIndex.clear(since: since)
@@ -289,7 +293,7 @@ extension ExtensionAPIBridge {
             return await PrivacyCleaner.clear(.history, range: .all, in: profile, manager: manager).isEmpty
         }
         SpotlightIndex.forget(.profile(profile.id))
-        return cleared
+        return cleared && AppStorageLocation.unsavedClears().isDisjoint(with: [profile.history.fileURL, profile.archive.fileURL])
     }
 
     // MARK: - Displays

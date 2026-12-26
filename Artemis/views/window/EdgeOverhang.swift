@@ -98,32 +98,54 @@ struct EdgeOverhang: NSViewRepresentable {
     final class Watch: NSView {
         var onHover: ((Bool, Bool) -> Void)?
         var approach = EdgeApproach(strip: 0)
-        private var monitors: [Any] = []
+        private var local: Any?
+        private var global: Any?
+        private var activity: [NSObjectProtocol] = []
         private var inside = false
         private var rest: DispatchWorkItem?
 
         deinit {
             rest?.cancel()
-            monitors.forEach(NSEvent.removeMonitor)
+            [local, global].compactMap { $0 }.forEach(NSEvent.removeMonitor)
+            activity.forEach(NotificationCenter.default.removeObserver)
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            monitors.forEach(NSEvent.removeMonitor)
-            monitors = []
+            [local, global].compactMap { $0 }.forEach(NSEvent.removeMonitor)
+            (local, global) = (nil, nil)
+            activity.forEach(NotificationCenter.default.removeObserver)
+            activity = []
             inside = false
             rest?.cancel()
             guard window != nil else { return }
-            // off the window, the move belongs to whatever is under it: only a global monitor sees it
-            monitors = [
-                NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in self?.moved() },
-                NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-                    self?.moved()
-                    return event
-                },
-            ].compactMap { $0 }
+            local = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                self?.moved()
+                return event
+            }
+            let center = NotificationCenter.default
+            activity = [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification].map {
+                center.addObserver(forName: $0, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.watchElsewhere() }
+                }
+            }
+            watchElsewhere()
+        }
+
+        /// off the window, the move belongs to whatever is under it: only a global monitor sees it.
+        /// in the background nothing reveals, so none runs; leaving counts as one move
+        private func watchElsewhere() {
+            if NSApp.isActive {
+                if global == nil {
+                    global = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in self?.moved() }
+                }
+            } else {
+                global.map(NSEvent.removeMonitor)
+                global = nil
+                moved()
+            }
         }
 
         private func moved() {

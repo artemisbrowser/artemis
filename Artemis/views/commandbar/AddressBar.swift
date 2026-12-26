@@ -81,7 +81,7 @@ struct AddressBar: View {
     }
 
     private var host: String {
-        origin.isEmpty ? "" : UrlField.displayText(for: tabManager.displayedContentTab)
+        origin.isEmpty ? "" : UrlField.displayText(for: tabManager.selectedTab)
     }
 
     /// the pill's text, gliding onto the same text in the field's url
@@ -99,7 +99,7 @@ struct AddressBar: View {
 
     /// the width of the url ahead of its domain, at the field's size
     private var hostOffset: CGFloat {
-        guard let url = tabManager.displayedContentTab?.url?.absoluteString,
+        guard let url = tabManager.selectedTab?.url?.absoluteString,
             let range = url.range(of: host)
         else { return 0 }
         return NSAttributedString(

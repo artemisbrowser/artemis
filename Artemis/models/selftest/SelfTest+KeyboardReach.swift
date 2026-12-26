@@ -15,7 +15,7 @@ extension SelfTest {
         let toolbar = UserDefaults.standard.object(forKey: BrowserToolbar.shownKey)
         UserDefaults.standard.set(false, forKey: BrowserToolbar.shownKey)
         defer { UserDefaults.standard.set(toolbar, forKey: BrowserToolbar.shownKey) }
-        let run = UUID().uuidString.prefix(4)
+        let run = UUID().uuidString.prefix(4), realWrites = LabClipboard.realWrites()
         func open(_ title: String) async -> BrowserTab {
             let tab = manager.newTab(url: nil, select: false)
             tab.webView.loadHTMLString(
@@ -139,18 +139,11 @@ extension SelfTest {
             "keyboard reach: Site settings' element is its own button, not the whole address pill",
             own(site), "\(site) finds \(site.map(found))")
         let board = NSPasteboard.general
-        let clipboard = (board.pasteboardItems ?? []).map { item in
-            let kept = NSPasteboardItem()
-            for type in item.types { item.data(forType: type).map { _ = kept.setData($0, forType: type) } }
-            return kept
-        }
         let count = board.changeCount
         let atCopy = await tab(to: "Copy URL")
         await key(" ", 49)
         await settle(.seconds(2)) { board.changeCount != count }
         let copied = board.string(forType: .string) == shown.url?.absoluteString
-        board.clearContents()
-        board.writeObjects(clipboard)
         record(
             "keyboard reach: Space on a focused Copy URL copies the page's address", atCopy && copied,
             "landed \(atCopy), copied \(copied)")
@@ -205,6 +198,30 @@ extension SelfTest {
             "keyboard reach: Tab goes on from an off-pinned row to its favicon, and Space takes it home",
             offRow && !pinned.isOffPinnedURL, "landed \(offRow), at \(pinned.url?.absoluteString ?? "nil")")
 
+        // a Library row takes Tab and Return as a sidebar row does
+        let archivedID = UUID(), archived = "KBArchived\(run)", defaults = UserDefaults.standard
+        let address = URL(string: "https://kb.selftest.example/archived")!
+        let lists = [LibraryMode.storageKey, ArchiveKind.storageKey], savedLists = lists.map(defaults.object(forKey:))
+        let before = (manager.selectedTabID, Set(manager.currentSpace.tabs.map(\.id)))
+        manager.archive.add(
+            id: archivedID, url: address, title: archived,
+            spaceName: manager.currentSpace.name, space: manager.currentSpace.id, name: nil)
+        manager.openLibrary(.archive, showing: .tabs)
+        try? await Task.sleep(for: .milliseconds(1500))
+        for _ in 0..<40 where !focused().contains(archived) { await key("\t", 48) }
+        let atArchived = focused().contains(archived)
+        await key("\r", 36)
+        await settle(.seconds(3)) { !manager.archive.entries.contains { $0.id == archivedID } }
+        record(
+            "keyboard reach: Tab reaches a Library row, and Return opens it",
+            atArchived && !manager.archive.entries.contains { $0.id == archivedID }, "landed \(atArchived), at \(focused())")
+        for tab in manager.currentSpace.tabs where !before.1.contains(tab.id) { manager.close(tab) }
+        manager.archive.forget { $0.url == address }
+        manager.isLibraryOpen = false
+        for (key, value) in zip(lists, savedLists) { defaults.set(value, forKey: key) }
+        manager.selectedTabID = before.0
+        try? await Task.sleep(for: .milliseconds(600))
+
         navigation(false)
         let off = await walk()
         record(
@@ -245,6 +262,9 @@ extension SelfTest {
         record(
             "keyboard reach: in the toolbar too, each button in the capsule is its own element as others join and leave",
             lockedOwn && apartAll, "\(steps.joined(separator: "; ")), \(locked) while locked finds \(lockedFound)")
+        record(
+            "keyboard reach: the Mac's clipboard was never written", LabClipboard.realWrites() == realWrites,
+            "\(LabClipboard.realWrites() - realWrites) writes")
     }
 
     /// with the toolbar up and Site settings alone in its capsule: what is open in the capsule stays open
@@ -343,7 +363,7 @@ extension SelfTest {
     /// HIToolbox's cached keyboard-navigation setting, which every key-view loop reads: bit 1 is the setting, the next
     /// byte marks it loaded. Found through `NSApp.isFullKeyboardAccessEnabled`'s code; writing it changes this process only.
     /// nil unless every step of the lookup reads mapped memory and ends in HIToolbox's writable data
-    private static func keyboardNavigationFlags() -> UnsafeMutablePointer<UInt8>? {
+    static func keyboardNavigationFlags() -> UnsafeMutablePointer<UInt8>? {
         func mapped(_ address: UInt, _ bytes: UInt, _ access: vm_prot_t = VM_PROT_READ) -> Bool {
             var start = vm_address_t(address), size = vm_size_t(0), object = mach_port_t(0)
             var info = vm_region_basic_info_data_64_t()

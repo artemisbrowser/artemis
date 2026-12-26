@@ -37,6 +37,8 @@ nonisolated struct IntelligenceEngine: Codable, Identifiable, Hashable, Sendable
 
     var host: String { baseURL.host() ?? baseURL.absoluteString }
     var isOnThisMac: Bool { ["localhost", "127.0.0.1", "::1"].contains(host) }
+    /// its key and the page text cross a network anyone on it can read
+    var isUnencrypted: Bool { !isOnThisMac && baseURL.scheme?.lowercased() != "https" }
 
     static let storageKey = "intelligenceEngines"
 

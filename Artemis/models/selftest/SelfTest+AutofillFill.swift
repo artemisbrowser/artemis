@@ -189,7 +189,8 @@ extension SelfTest {
         let paying = """
             <html><body><form><input id=fnum autocomplete="cc-number"><input id=fexp autocomplete="cc-exp" placeholder="MM/YY"></form></body></html>
             """
-        if let served = serveLoopback(paying) {
+        // a load of `/hold` stays unanswered long enough to be checked while it is pending
+        if let served = serveLoopback(paying, seen: { if $0.contains(" /hold ") { Thread.sleep(forTimeInterval: 20) } }) {
             defer {
                 shutdown(served.socket, SHUT_RDWR)
                 close(served.socket)
@@ -290,6 +291,29 @@ extension SelfTest {
                 filled && framed == "4242424242424242|" && reasons.count == 1
                     && reasons.first?.contains("on 127.0.0.1, inside a page of 127.0.0.1") == true,
                 "\(framed) / \(reasons)")
+
+            // the page on top is the committed one, whatever address the tab is loading
+            let held = URLRequest(url: URL(string: "http://127.0.0.1:\(served.port)/hold")!)
+            await loadAutofill(tab, shop, at: "http://127.0.0.1:1/")
+            await settle(.seconds(5)) { payFrame() != nil && target() != nil }
+            let inFrame = payFrame().map { AutofillTarget(frame: $0.frame, origin: $0.origin) }
+            OwnerUnlock.unlockedAt = Date()
+            tab.webView.load(held)
+            if let inFrame { _ = await Autofill.shared.fill(.card(card), into: inFrame, in: tab, by: .popover) }
+            record(
+                "autofill: another site's frame keeps its check while the tab loads that site",
+                reasons.count == 2 && reasons.last?.contains("inside a page of") == true, "\(reasons)")
+            tab.webView.stopLoading()
+            func offered() -> Int { inFrame.map { Autofill.shared.choices("card", for: $0, in: tab).count } ?? -1 }
+            await loadAutofill(tab, "<html></html>", at: "http://plain.autofill.example/")
+            let plain = offered()
+            tab.webView.load(held)
+            record(
+                "autofill: a frame in a page that isn't secure is offered no card, nor while the tab loads a secure address",
+                plain == 0 && offered() == 0, "\(plain) then \(offered())")
+            tab.webView.stopLoading()
+            await loadAutofill(tab, "<html></html>", at: "about:blank")
+            record("autofill: a frame in a page with no address of its own is offered no card", offered() == 0, "\(offered())")
             UserDefaults.standard.set(UnlockPolicy.everyTime.rawValue, forKey: OwnerUnlock.Kind.cards.key)
 
             await loadAutofill(tab, split, at: "http://127.0.0.1:1/")
@@ -384,7 +408,7 @@ extension SelfTest {
             "autofill: submitting a changed address offers to update it",
             offer?.updatesAddress == true && offer?.address?.city == "Palo Alto" && offer?.address?.id == address.id
                 && offer?.card == nil)
-        Autofill.shared.accept(in: tab)
+        await Autofill.shared.accept(in: tab)
         record(
             "autofill: accepting the offer saves it",
             store.addresses(in: tab.loginProfile).count == 2

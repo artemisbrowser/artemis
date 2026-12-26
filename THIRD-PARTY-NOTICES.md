@@ -301,6 +301,54 @@ THE SOFTWARE.
 
 The content blocker downloads EasyList, EasyPrivacy and the Fanboy lists when it runs. They aren't included in this repository. Thanks to the EasyList authors, who publish them under GPLv3 and CC BY-SA 3.0.
 
+## Browser import
+
+Importing from Browsa puts pinned tabs and folders back in order, and turns a space's theme hue into a colour, with logic adapted from [Browsa](https://github.com/jmaorr/Browsa), Copyright (c) 2026 Joshua Orr, under the MIT licence.
+
+Importing from Zigzag uses its palette's hue values, its table of renamed colours and its rule for where a pinned folder sits, adapted from [Zigzag](https://github.com/ZigaoWang/zigzag), Copyright 2026 Zigao Wang, under the Apache License 2.0 and rewritten for Artemis's import model. The Zigzag name, icon and logo are trademarks of Zigao Wang and are not part of that licence.
+
+Importing from Tacet matches its windows to spaces, and gathers the rest of a profile's tabs into one space, with logic adapted from [Tacet](https://github.com/scadavide55/Tacet), copyright its authors, under the GNU General Public License 3.0, the licence in `LICENSE`.
+
+Importing from Zephium uses its space colours, the order of its space icons and its rule for which profile or space an Essential belongs to, adapted from [Zephium](https://github.com/zephium-browser/Zephium), copyright its authors, under the Mozilla Public License 2.0.
+
+Importing from Cra reads its sidebar file by the shapes that file is saved in, with its starter container names and its rule for shared favourites, adapted from [Cra](https://github.com/VictorKildahl/cra), Copyright (c) 2026 Victor Kildahl, under the MIT licence.
+
+Importing from Crack reads the same sidebar file with its own profile names, per-profile favourites and space icons, adapted from [Crack](https://github.com/April-June-August/Crack-Browser), Copyright (c) 2026 Victor Kildahl and Copyright (c) 2026 May-June-July, under the MIT licence.
+
+Importing from Bay reads its session file by the shapes that file is saved in, with its colour presets, its rules for favourites, folders, groups and splits, and which profile each space signs in with, adapted from [Bay](https://github.com/krishkalaria12/bay), Copyright 2026 Krish Kalaria, under the Apache License 2.0 and rewritten for Artemis's import model.
+
+Importing from Compass reads its sidebar file by the shapes that file is saved in, with its colour palette, its rules for splits, the archive and favourites, and the order of its space switcher, adapted from [Compass](https://github.com/Compass-Browser/Compass), Copyright 2026 The Compass Authors, under the BSD 3-Clause licence and rewritten for Artemis's import model. The Compass name is not used to endorse or promote Artemis.
+
+```
+Copyright 2026 The Compass Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+   * Redistributions of source code must retain the above copyright notice,
+     this list of conditions and the following disclaimer.
+   * Redistributions in binary form must reproduce the above copyright
+     notice, this list of conditions and the following disclaimer in the
+     documentation and/or other materials provided with the distribution.
+   * Neither the name of the copyright holder nor the names of its
+     contributors may be used to endorse or promote products derived from
+     this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+```
+
+Importing from Atelier uses its project colour values, adapted from [Atelier](https://github.com/3SENN/atelier), Copyright (c) 2026 The Atelier Authors, under the Mozilla Public License 2.0. The Atelier name and marks are not part of that licence.
+
 ## Website screenshots and site icons
 
 The website shows real third-party pages and site icons inside its drawn browser window. These files aren't covered by LICENSE or LICENSE-ADDITIONAL-TERMS. Each stays under its owner's terms, and no owner endorses Artemis.

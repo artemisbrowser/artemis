@@ -33,7 +33,7 @@ tools/parity-vault/vault.sh down
 
 A wider check installs the 500 most-installed extensions from the Chrome Web Store and addons.mozilla.org into a lab build, starts each one, and opens its popup and options page. It looks for errors and for pages that stay blank or freeze. It does not sign in to anything, so it shows that an extension starts and draws its pages, not that every feature works.
 
-From that nightly on, the Chrome Web Store also offers Artemis the extensions that need a newer Chrome than it used to name. These now install from the store and start: Bitwarden 2026.11.1, 1Password 8.12.48.25, Text Blaze 3.3.21, Violentmonkey 2.50.0 and Flexera Web Metering 26.1.0. Keep Awake and MetaMask install too, but don't work yet (see below).
+From that nightly on, the Chrome Web Store also offers Artemis the extensions that need a newer Chrome than it used to name. These now install from the store and start: Bitwarden 2026.11.1, 1Password 8.12.48.25, Text Blaze 3.3.21, Violentmonkey 2.50.0 and Flexera Web Metering 26.1.0. MetaMask installs too, but doesn't work yet (see below). From the nightly after that one, Keep Awake 1.2.32 works as well: Artemis offers `chrome.power`, so an extension can keep the Mac awake once you allow "Keep your Mac awake" as you install it.
 
 These were fixed or confirmed in the December 2026 pass:
 
@@ -49,7 +49,6 @@ These were fixed or confirmed in the December 2026 pass:
 ## Extensions that can't work yet
 
 - Kaspersky Protection, Web PKI, Госплагин, Certisign, Web Signer, ActivID, Fortinet, Avaya, Browser Security Plus, 影刀RPA, Рутокен Коннект, ГИС НР and other signing or agent plug-ins: their pages open, but they talk to a desktop app from the same vendor, mostly through native messaging, which Artemis doesn't offer to outside apps.
-- Keep Awake 1.2.32: it installs, but it keeps the Mac awake through `chrome.power.requestKeepAwake`, which Artemis doesn't offer yet.
 - MetaMask 13.61.0: it installs and opens, but its LavaMoat sandbox fails as it starts ("property "URL" of globalThis is inaccessible under scuttling mode").
 - Norton Password Manager, Avira and Solflare: they wait for push messages (`chrome.gcm`), which WebKit has no service for.
 - Loom and the volume boosters: they record the tab's picture or sound (`tabCapture`), which WebKit doesn't expose to extensions.

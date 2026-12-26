@@ -80,7 +80,7 @@ extension SelfTest {
                 && kept?.tabs.map(\.url) == ["https://future.selftest.example/"],
             "\(newer?.spaces.count ?? -1) spaces, \(kept?.tabs.count ?? -1) tabs")
 
-        // a profile's field in a newer shape costs that field; a profile with no id costs the file
+        // a profile's field in a newer shape costs that field, and one with no id takes the id only its space still names
         let work = UUID()
         let reshaped = Data(
             """
@@ -88,11 +88,27 @@ extension SelfTest {
             "archiveAfterHours":"never"}],"spaces":[{"id":"\(UUID().uuidString)","name":"Work","profileID":"\(work.uuidString)"}]}
             """.utf8)
         let profiled = try? JSONDecoder().decode(BrowsingSession.self, from: reshaped)
-        let idless = try? JSONDecoder().decode(BrowsingSession.self, from: Data(#"{"profiles":[{"name":"No id"}]}"#.utf8))
+        func idless(_ count: Int) -> BrowsingSession? {
+            let lost = (0..<count).map { #"{"name":"Lost \#($0)","favourites":[{"url":"https://lost.selftest.example/"},{"title":"no url"}]}"# }
+            return try? JSONDecoder().decode(BrowsingSession.self, from: Data("""
+                {"profiles":[{"id":"\(Profile.defaultID.uuidString)","name":"Default"},\(lost.joined(separator: ","))],"selectedSpaceID":7,\
+                "spaces":[{"id":"\(UUID().uuidString)","name":"Work","profileID":"\(work.uuidString)"}]}
+                """.utf8))
+        }
+        let (one, two) = (idless(1), idless(2))
         record(
-            "session: a profile keeps its spaces through a newer field, and one with no id fails the file",
+            "session: a profile that lost its id keeps its favourites, and its space never joins another profile",
+            one?.profiles.count == 2 && one?.profiles.last?.id == work && one?.profiles.last?.favourites.count == 1
+                && one?.spaces.first?.profileID == work && two?.profiles.count == 4 && two?.spaces.first?.profileID == work,
+            "\(one?.profiles.map(\.name) ?? []), then \(two?.profiles.map(\.name) ?? [])")
+        record(
+            "session: dropped tabs, favourites and ids are counted, so the file is kept aside",
+            newer?.droppedRecords == 2 && one?.droppedRecords == 2 && profiled?.droppedRecords == 0,
+            "\(newer?.droppedRecords ?? -1) \(one?.droppedRecords ?? -1) \(profiled?.droppedRecords ?? -1)")
+        record(
+            "session: a profile keeps its spaces through a newer field",
             profiled?.profiles.contains { $0.id == work && $0.name == "Work" && $0.favourites.isEmpty } == true
-                && profiled?.spaces.first?.profileID == work && idless == nil,
+                && profiled?.spaces.first?.profileID == work,
             "\(profiled?.profiles.count ?? -1) profiles, space in \(profiled?.spaces.first?.profileID?.uuidString ?? "nil")")
 
         manager.saveNow()
@@ -162,7 +178,6 @@ extension SelfTest {
 
         await testTabStateStore(manager: manager)
         await testWindows(manager: manager)
-        testQuickLaunch(manager: manager)
         await testScoutWindow(manager: manager)
         await testLinkClicks(manager: manager)
         await testMenuBar(manager: manager)

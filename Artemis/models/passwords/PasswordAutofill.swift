@@ -41,7 +41,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     ) {
         guard let webView = message.webView, let tab = webView.navigationDelegate as? BrowserTab,
             tab.webView === webView, let body = message.body as? [String: Any],
-            let type = body["type"] as? String
+            let type = body["type"] as? String, !tab.isHeld
         else { return }
         if type == "focus" || type == "pick", tab.nativeInputUntil > Date() { return }
         let frame = message.frameInfo
@@ -92,13 +92,12 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     // MARK: - Saving
 
     private func stage(_ body: [String: Any], origin: String, in tab: BrowserTab) {
-        guard let password = body["password"] as? String, !password.isEmpty, !tab.isPrivate else { return }
+        guard let password = body["password"] as? String, !password.isEmpty, !tab.isPrivate, let top = tab.topOrigin else { return }
         var name = body["username"] as? String ?? ""
         if name.isEmpty { name = username(for: origin, in: tab) }
         pend(
             LoginCandidate(
-                origin: origin, topOrigin: SitePermissionStore.originString(tab.webView.url) ?? origin,
-                username: name, password: password, isNew: body["isNew"] as? Bool ?? false,
+                origin: origin, topOrigin: top, username: name, password: password, isNew: body["isNew"] as? Bool ?? false,
                 current: body["current"] as? String ?? ""),
             in: tab)
     }
@@ -204,9 +203,9 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             await forAgent
                 ? OwnerUnlock.check("let the agent fill your password for \(login.username) on \(login.host)")
                 : OwnerUnlock.authenticate(.passwords, "fill your password for \(login.host)"),
-            await stillWanted(),
+            let mark = await armed(target, in: tab), await stillWanted(), tab.offersCredentials(to: target.origin),
             let password = store.password(for: login),
-            await fill(username: login.username, password: password, into: target, in: tab, home: home)
+            await write(username: login.username, password: password, mark, into: target, in: tab, home: home)
         else { return false }
         if !tab.isPrivate { store.markUsed(login) }
         return true
@@ -220,19 +219,50 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
         username: String, password: String, generated: Bool = false, into target: LoginTarget, in tab: BrowserTab,
         home: String? = nil
     ) async -> Bool {
-        guard tab.offersCredentials(to: target.origin) else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
-            return false
+        guard let mark = await armed(target, in: tab), tab.offersCredentials(to: target.origin) else { return false }
+        return await write(username: username, password: password, generated: generated, mark, into: target, in: tab, home: home)
+    }
+
+    private func write(
+        username: String, password: String, generated: Bool = false, _ mark: String, into target: LoginTarget,
+        in tab: BrowserTab, home: String?
+    ) async -> Bool {
+        await write(
+            "return globalThis.__artemisPasswords?.fill(mark, until, origin, username, password, generated, minimum, home) ?? false",
+            ["username": username, "password": password, "generated": generated, "home": home ?? NSNull()], mark, into: target, in: tab)
+    }
+
+    /// a mark the document in `target`'s frame now holds for one fill, or nil when the page doesn't answer in time,
+    /// is no longer on the target's origin, or doesn't show the frame
+    private func armed(_ target: LoginTarget, in tab: BrowserTab) async -> String? {
+        guard tab.offersCredentials(to: target.origin) else { return nil }
+        let mark = UUID().uuidString
+        let isReady = await BrowserTab.answer {
+            let holds = try? await tab.webView.callAsyncJavaScript(
+                "return globalThis.__artemisPasswords?.expectFill(mark, origin) ?? false", arguments: ["mark": mark, "origin": target.origin],
+                in: target.frame, contentWorld: PasswordPage.world)
+            guard holds as? Bool == true else { return false }
+            guard let frame = target.frame, !frame.isMainFrame else { return true }
+            return await self.frameIsShown(frame, in: tab)
         }
-        if tab.agentName != nil { tab.holdsAgentFill = true }
-        let result = try? await tab.webView.callAsyncJavaScript(
-            "return globalThis.__artemisPasswords?.fill(origin, username, password, generated, minimum, home) ?? false",
-            arguments: [
-                "origin": target.origin, "username": username, "password": password, "generated": generated,
-                "minimum": PasswordPage.minimumShown, "home": home ?? NSNull(),
-            ],
-            in: target.frame, contentWorld: PasswordPage.world)
-        return result as? Bool == true
+        return isReady == true ? mark : nil
+    }
+
+    /// whether `script` wrote a saved value into the document that holds `mark`. The tab counts as filled from here, as
+    /// the value reaches its process even where the script then refuses
+    private func write(
+        _ script: String, _ arguments: [String: Any], _ mark: String, into target: LoginTarget, in tab: BrowserTab
+    ) async -> Bool {
+        tab.markFill(by: .artemis)
+        let pass: [String: Any] = [
+            "mark": mark, "until": (Date.now.timeIntervalSince1970 + PasswordPage.landing) * 1000, "origin": target.origin,
+            "minimum": PasswordPage.minimumShown,
+        ]
+        return await BrowserTab.answer(within: .seconds(PasswordPage.landing + 1)) {
+            let wrote = try? await tab.webView.callAsyncJavaScript(
+                script, arguments: arguments.merging(pass) { $1 }, in: target.frame, contentWorld: PasswordPage.world)
+            return wrote as? Bool == true
+        } ?? false
     }
 
     /// the current code of a login this target's website is offered, into the focused code field
@@ -248,18 +278,12 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
                 ? OwnerUnlock.check(
                     "let the agent fill your \(login.host) verification code for \(login.username) on \(URL(string: target.origin)?.host() ?? target.origin)")
                 : OwnerUnlock.authenticate(.passwords, "fill your verification code for \(login.host)"),
-            await stillWanted(),
+            let mark = await armed(target, in: tab), await stillWanted(), tab.offersCredentials(to: target.origin),
             let code = store.oneTimeCode(for: login)?.code()
         else { return false }
-        if let frame = target.frame, !frame.isMainFrame, await !frameIsShown(frame, in: tab) {
-            return false
-        }
-        if tab.agentName != nil { tab.holdsAgentFill = true }
-        let result = try? await tab.webView.callAsyncJavaScript(
-            "return globalThis.__artemisPasswords?.fillCode(origin, code, minimum, home) ?? false",
-            arguments: ["origin": target.origin, "code": code, "minimum": PasswordPage.minimumShown, "home": home ?? NSNull()],
-            in: target.frame, contentWorld: PasswordPage.world)
-        return result as? Bool == true
+        return await write(
+            "return globalThis.__artemisPasswords?.fillCode(mark, until, origin, code, minimum, home) ?? false",
+            ["code": code, "home": home ?? NSNull()], mark, into: target, in: tab)
     }
 
     /// whether the field focused in `frame` gets the login list: a username field on a site with logins to offer
@@ -305,12 +329,13 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     }
 
     private func generate(_ password: String, into target: LoginTarget, in tab: BrowserTab) async {
-        guard await fill(username: "", password: password, generated: true, into: target, in: tab), !tab.isPrivate
+        guard await fill(username: "", password: password, generated: true, into: target, in: tab), !tab.isPrivate,
+            let top = tab.topOrigin
         else { return }
         pend(
             LoginCandidate(
-                origin: target.origin, topOrigin: SitePermissionStore.originString(tab.webView.url) ?? target.origin,
-                username: username(for: target.origin, in: tab), password: password, isNew: true, current: ""),
+                origin: target.origin, topOrigin: top, username: username(for: target.origin, in: tab), password: password,
+                isNew: true, current: ""),
             in: tab)
     }
 
@@ -319,7 +344,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     private func suggest(_ body: [String: Any], into target: LoginTarget, in tab: BrowserTab) {
         ticket += 1
         let mine = ticket
-        guard PasswordStore.shared.fillsFromSuggestions, tab.offersCredentials(to: target.origin),
+        guard PasswordStore.shared.fillsFromSuggestions, tab.offersCredentials(to: target.origin), let top = tab.topOrigin,
             let kind = body["kind"] as? String,
             let box = body["rect"] as? [String: Any], tab.webView.window != nil
         else { return }
@@ -332,7 +357,6 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             fillsCodes
             ? store.codeMatches(for: target.origin, in: tab.loginProfile)
             : isNew ? [] : store.matches(for: target.origin, in: tab.loginProfile)
-        let top = SitePermissionStore.originString(tab.webView.url) ?? target.origin
         let candidates = isNew ? store.recipes(for: target.origin, under: top, in: tab.loginProfile) : []
         let passkeys = isNew || fillsCodes ? [] : PasskeyBridge.shared.offered(to: target.origin, in: tab)
         guard offersStrong || !logins.isEmpty || !candidates.isEmpty || !passkeys.isEmpty else { return closeSuggestions() }
@@ -442,8 +466,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     /// a site with saved logins or codes gets keys before its page shows a password field, if the page
     /// has a field they serve by the time it has loaded
     func pageDidFinish(in tab: BrowserTab) {
-        guard let origin = SitePermissionStore.originString(tab.webView.url), !savedKinds(for: origin, in: tab).isEmpty
-        else { return }
+        guard let origin = tab.topOrigin, !savedKinds(for: origin, in: tab).isEmpty else { return }
         Task { await trackKeys(in: nil, origin: origin, of: tab, optional: true) }
     }
 
@@ -451,9 +474,9 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
     /// gone, or when `optional` and it has no field a key serves
     @discardableResult
     func trackKeys(in frame: WKFrameInfo?, origin: String, of tab: BrowserTab, optional: Bool = false) async -> Bool {
-        guard PasswordStore.shared.fillsFromSuggestions, tab.offersCredentials(to: origin) else { return false }
+        guard PasswordStore.shared.fillsFromSuggestions, tab.offersCredentials(to: origin), let top = tab.topOrigin
+        else { return false }
         // a new-password field has random passwords to offer outside incognito, else only a recipe's
-        let top = SitePermissionStore.originString(tab.webView.url) ?? origin
         let offersNew = !tab.isPrivate || !PasswordStore.shared.recipes(for: origin, under: top, in: tab.loginProfile).isEmpty
         let tracked = try? await tab.webView.callAsyncJavaScript(
             "return globalThis.__artemisPasswords?.track(kinds, size, optional) ?? false",
@@ -478,9 +501,7 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
         }
         guard let keys = LoginKeys.on(tab.webView, making: !list.isEmpty) else { return }
         let ticket = keys.ticket(for: frame)
-        if !frame.isMainFrame, !list.isEmpty, !keys.tracksMainFrame,
-            let main = SitePermissionStore.originString(tab.webView.url)
-        {
+        if !frame.isMainFrame, !list.isEmpty, !keys.tracksMainFrame, let main = tab.topOrigin {
             Task { await trackKeys(in: nil, origin: main, of: tab) }
         }
         let resolved = list.allSatisfy { $0["resolved"] as? Bool != false }

@@ -64,7 +64,6 @@ extension SelfTest {
             "first responder \(window.firstResponder.map { "\(type(of: $0))" } ?? "none") key \(window.isKeyWindow)")
         if let field {
             field.insertText(url.absoluteString, replacementRange: NSRange(location: 0, length: (field.string as NSString).length))
-            // typing folds the scope buttons away, which re-hosts the field
             try? await Task.sleep(for: .milliseconds(600))
             (window.firstResponder as? NSTextView)?.insertNewline(nil)
             await settle { !incognito.isCommandBarVisible }

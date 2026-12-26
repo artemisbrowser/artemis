@@ -95,6 +95,24 @@ enum PasswordPage {
         return candidates.map(c => !compiled || compiled.test(c));
         """
 
+    /// `expectFill(mark, origin)` and `takes(mark, until)`, shared with the card filler: this document takes one fill for the
+    /// mark it holds, and none past `until`, once the app has given up on it
+    static let pass = """
+        let held;
+        function expectFill(mark, origin) {
+          if (window.origin !== origin) return false;
+          held = mark;
+          return true;
+        }
+        function takes(mark, until) {
+          if (!mark || held !== mark) return false;
+          held = undefined;
+          return Date.now() < until;
+        }
+        """
+    /// seconds a fill has to land once sent; the app waits one more, so it never gives up on one that still can
+    static let landing = 10.0
+
     /// `sends(els, home)`, shared with the card filler: "" when each form holding `els`, by every way to submit it,
     /// posts to `home` or a subdomain into its own frame; else "get", "away" or "window"
     static let sends = """
@@ -130,14 +148,17 @@ enum PasswordPage {
       const visible = el => !el.disabled && el.type !== "hidden" && el.offsetWidth > 1 && el.offsetHeight > 1
         && (el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) ?? true);
       const texty = el => el instanceof HTMLInputElement && ["text", "email", "tel"].includes(el.type) && visible(el);
-      const has = (el, token) => (el.getAttribute("autocomplete") || "").toLowerCase().split(/\\s+/).includes(token);
+      \(SecretText.page)
+      \(SecretText.naming)
+      const has = (el, token) => autocomplete(el).split(/\\s+/).includes(token);
       const root = el => el.form || el.closest("form,[role=form]") || document.body;
       const passwords = r => [...r.querySelectorAll("input[type=password]")].filter(visible);
       // a verification-code field is tagged, or named like one and shaped for a short number
       const codeName = /one.?time|otp|mfa|2fa|two.?factor|verif|passcode|security.?code|auth\\w*.?code|sms.?code/i;
       const notCode = /post|zip|promo|coupon|discount|gift|voucher|referr|country|area|captcha/i;
-      function codeField(el) {
-        if (!(el instanceof HTMLInputElement) || !["text", "tel", "number"].includes(el.type) || !visible(el)) return false;
+      const codeField = el => namedCode(el) && visible(el);
+      function namedCode(el) {
+        if (!(el instanceof HTMLInputElement) || !["text", "tel", "number"].includes(el.type)) return false;
         if (has(el, "one-time-code")) return true;
         const label = [el.name, el.id, el.placeholder, el.getAttribute("aria-label")].join(" ");
         if (notCode.test(label)) return false;
@@ -333,6 +354,13 @@ enum PasswordPage {
         clearTimeout(poller);
         poll();
       };
+      const unmasked = new MutationObserver(all => all.forEach(({ target }) => { if (target.type !== "password") keepOut(target); }));
+      addEventListener("input", e => {
+        const el = e.composedPath()[0];
+        if (!(el instanceof HTMLInputElement) || isOut(el)) return;
+        if (el.type === "password") unmasked.observe(el, { attributes: true, attributeFilter: ["type"] });
+        else if (namedCode(el) || ["text", "tel", "number"].includes(el.type) && (namesSecret(el) || isBox(el))) keepOut(el);
+      }, true);
       for (const type of ["pointerdown", "focusin"]) addEventListener(type, wake, true);
       for (const type of ["pageshow", "popstate", "hashchange", "visibilitychange"]) addEventListener(type, wake);
       for (const type of ["transitionend", "animationend"]) addEventListener(type, soon, true);
@@ -497,6 +525,7 @@ enum PasswordPage {
       }
       const boxes = f => f.maxLength === 1 ? [...root(f).querySelectorAll("input")].filter(i => i.maxLength === 1 && visible(i)) : [];
       \(sends)
+      \(pass)
 
       // an iframe that shows `minimum` px each way in this document's viewport: no ancestor here
       // transparent, invisible, clipped away or scrolled off
@@ -535,6 +564,7 @@ enum PasswordPage {
       }, true);
 
       Object.defineProperty(globalThis, "__artemisPasswords", { value: Object.freeze({
+        expectFill,
         expect(nonce, minimum) {
           const wait = { minimum, heard: false };
           wait.result = new Promise(done => { wait.done = done; });
@@ -544,8 +574,8 @@ enum PasswordPage {
         announce(nonce) { parent.postMessage("artemis-pw-frame:" + nonce, "*"); },
         frameShown(nonce) { return expected.get(nonce)?.result ?? false; },
         // a `home` fill writes only into forms posting to that site
-        fill(origin, user, password, generated, minimum, home) {
-          if (window.origin !== origin) return false;
+        fill(mark, until, origin, user, password, generated, minimum, home) {
+          if (!takes(mark, until) || window.origin !== origin) return false;
           const found = logins(user, generated);
           if (!found) return false;
           const { name, current, fresh, targets } = found;
@@ -564,8 +594,8 @@ enum PasswordPage {
           }
         },
         // a code split across one-digit boxes fills them in order
-        fillCode(origin, code, minimum, home) {
-          if (window.origin !== origin || !field?.isConnected || !codeField(field) || !shows(field, minimum)) return false;
+        fillCode(mark, until, origin, code, minimum, home) {
+          if (!takes(mark, until) || window.origin !== origin || !field?.isConnected || !codeField(field) || !shows(field, minimum)) return false;
           const split = boxes(field);
           if (home != null && sends([field, ...split], home)) return false;
           filling = true;

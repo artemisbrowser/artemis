@@ -153,9 +153,6 @@ final class AgentTask: Identifiable {
     @ObservationIgnored private var began: [BrowserTab.ID: Date] = [:]
     /// tool uses Claude Code asked Artemis about in Auto, which the user is asked about in turn
     @ObservationIgnored private var asksNext: Set<String> = []
-    /// saved secrets Artemis filled for it, kept out of everything it is told
-    @ObservationIgnored private var concealed: [Regex<Substring>] = []
-    @ObservationIgnored private(set) var concealing: Set<BrowserTab.ID> = []
     @ObservationIgnored private var isStopped = false
     /// Stop cut a turn short; its result, the next to arrive, reports an error that isn't one
     @ObservationIgnored private var interrupted = false
@@ -172,6 +169,12 @@ final class AgentTask: Identifiable {
     /// whether Claude Code's auto-mode classifier judges its calls; nil until Claude Code answers
     @ObservationIgnored private(set) var classifies: Bool?
     @ObservationIgnored private var input: FileHandle?
+    /// prompts wait here until Claude Code has listed no MCP server but Artemis's; nil once it has
+    @ObservationIgnored private var held: [[String: Any]]? = []
+    /// asks for the server list again while Claude Code's connectors load
+    @ObservationIgnored private var connecting: Task<Void, Never>?
+    /// this Claude Code was stopped for outside tools: output already on its way is dropped
+    @ObservationIgnored private var refused = false
     @ObservationIgnored private var outputs: [FileHandle] = []
     @ObservationIgnored private var output = Data()
     @ObservationIgnored private var complaints = Data()
@@ -196,9 +199,7 @@ final class AgentTask: Identifiable {
 
     private func save() {
         guard let chatID, !isClosed, !entries.isEmpty, let profile = BrowserCore.shared.profile(profileID) else { return }
-        let chat = AgentChat(
-            id: chatID, name: name, space: space.id, updated: Date(),
-            entries: entries.map { Entry(id: $0.id, kind: $0.kind, text: scrub($0.text), act: $0.act) })
+        let chat = AgentChat(id: chatID, name: name, space: space.id, updated: Date(), entries: entries)
         AgentChats.shared.save(chat, in: profile)
     }
 
@@ -338,31 +339,41 @@ final class AgentTask: Identifiable {
         case refused(String)
     }
 
+    private static let identity = /card ?number|credit card|debit card|\bcvv|\bcvc|security code|expir|passport|social security|\bssn\b|national (id|insurance)|driver'?s licen[cs]e|tax id/
+    private static let buying = /\b(buy|purchase|pay|checkout|check out|place (my |your |the )?order|complete (my |your |the )?(order|purchase|payment)|confirm (and pay|order|purchase|payment)|subscribe|donate|send money|transfer money|sign up|create (an |my |your |a new )?account|register|start (my |your |a )?(free )?trial)\b/
+    private static let deleting = /\b(delete|remove|erase|empty|discard|trash|destroy|purge|wipe)\b|\bclear (all|history|data)\b|permanently/
+    private static let granting = /\b(authori[sz]e|grant|consent|give access|allow access)\b|\bsign in with\b|\bcontinue with (google|apple|microsoft|facebook|github)\b/
+    private static let grantPlace = /oauth|\/authorize|consent/
+    private static let sharing = /\b(permissions?|make public|change access|revoke|invite|share with|sharing settings|add (people|members?|collaborators?))\b/
+    private static let sensitive = /password|passcode|\bpin\b|one-time|\botp\b|verification code|security (question|answer)|account number|routing|\biban\b|sort code|date of birth/
+
     /// from the tool and the `key` it presses, the words `what` names the act in, where it `leads` and the page it is on.
     /// Enter or Space, whatever the modifiers, is judged as a click on what it activates, which `what` names
     static func standing(of tool: String, _ what: String, key: String? = nil, leads: String = "", at url: URL) -> Standing {
+        #if ARTEMIS_LAB
+            let began = ContinuousClock.now
+            defer { Bench.span("agent standing", since: began) }
+        #endif
         let said = what.lowercased(), place = (url.absoluteString + " " + leads).lowercased()
         let enters = ["fill", "type_text"].contains(tool)
         let presses = tool == "click" || tool == "press_key" && ["Enter", " "].contains(key)
-        if enters, said.contains(/card ?number|credit card|debit card|\bcvv|\bcvc|security code|expir|passport|social security|\bssn\b|national (id|insurance)|driver'?s licen[cs]e|tax id/) {
+        if enters, said.contains(Self.identity) {
             return .refused("it would enter card or identity details.")
         }
-        if presses, said.contains(/\b(buy|purchase|pay|checkout|check out|place (my |your |the )?order|complete (my |your |the )?(order|purchase|payment)|confirm (and pay|order|purchase|payment)|subscribe|donate|send money|transfer money|sign up|create (an |my |your |a new )?account|register|start (my |your |a )?(free )?trial)\b/) {
+        if presses, said.contains(Self.buying) {
             return .refused("it would buy, pay or create an account.")
         }
         guard presses || enters else { return .usual }
-        if said.contains(/\b(delete|remove|erase|empty|discard|trash|destroy|purge|wipe)\b|\bclear (all|history|data)\b|permanently/) {
+        if said.contains(Self.deleting) {
             return .asked("Artemis always asks before the agent deletes anything.")
         }
-        if said.contains(/\b(authori[sz]e|grant|consent|give access|allow access)\b|\bsign in with\b|\bcontinue with (google|apple|microsoft|facebook|github)\b/)
-            || place.contains(/oauth|\/authorize|consent/)
-        {
+        if said.contains(Self.granting) || place.contains(Self.grantPlace) {
             return .asked("Artemis always asks before the agent gives anything access to an account.")
         }
-        if said.contains(/\b(permissions?|make public|change access|revoke|invite|share with|sharing settings|add (people|members?|collaborators?))\b/) {
+        if said.contains(Self.sharing) {
             return .asked("Artemis always asks before the agent changes who can see or do what.")
         }
-        if enters, said.contains(/password|passcode|\bpin\b|one-time|\botp\b|verification code|security (question|answer)|account number|routing|\biban\b|sort code|date of birth/) {
+        if enters, said.contains(Self.sensitive) {
             return .asked("Artemis always asks before the agent enters sensitive information.")
         }
         return .usual
@@ -374,6 +385,10 @@ final class AgentTask: Identifiable {
     func may(
         _ what: String, _ detail: [String], at url: URL, _ standing: Standing = .usual, use: String?, _ turn: Int
     ) async throws {
+        #if ARTEMIS_LAB
+            let began = ContinuousClock.now
+            defer { Bench.span("agent may", since: began) }
+        #endif
         try running(turn)
         if case .refused(let why) = standing {
             note(.refused, what)
@@ -416,19 +431,6 @@ final class AgentTask: Identifiable {
         began[tab] = Date()
     }
 
-    /// `secret` was filled into `tab` by Artemis: nothing the agent is told may repeat it, and that
-    /// tab is no longer pictured for it
-    func conceal(_ secret: String, in tab: BrowserTab.ID) {
-        concealing.insert(tab)
-        let pattern = secret.map { NSRegularExpression.escapedPattern(for: String($0)) }
-            .joined(separator: secret.allSatisfy(\.isNumber) ? "[\\s-]*" : "")
-        if let regex = try? Regex<Substring>(pattern) { concealed.append(regex) }
-    }
-
-    func scrub(_ text: String) -> String {
-        concealed.reduce(text) { $0.replacing($1, with: "[secret]") }
-    }
-
     // MARK: - Claude Code
 
     /// the Claude Code CLI; self-tests swap in a script
@@ -448,7 +450,8 @@ final class AgentTask: Identifiable {
         Artemis may pause an action to ask the user, and may refuse it; when it refuses, do not try \
         another route to the same end. You never see or type passwords, card details or one-time \
         codes: fill_saved has Artemis fill a saved one after the user approves, and otherwise you ask \
-        the user to enter it.
+        the user to enter it. The tab then shows you only its controls; to read the site afterwards, \
+        open its page in a new tab.
 
         When a task depends on where the user is, or on another personal fact a page cannot know \
         ("near me", "my area", "local"), ask the user in your reply before searching, rather than \
@@ -488,7 +491,8 @@ final class AgentTask: Identifiable {
         guard process != nil || launch() else { return }
         sendMode()
         isWorking = true
-        write(["type": "user", "message": ["role": "user", "content": prompt]])
+        let message: [String: Any] = ["type": "user", "message": ["role": "user", "content": prompt]]
+        if held != nil { held?.append(message) } else { write(message) }
     }
 
     /// what a new Claude Code is told of the chat so far, from Artemis's own record: it keeps no
@@ -530,7 +534,13 @@ final class AgentTask: Identifiable {
         isStopped = true
         for question in questions { question.answer(.refuse) }
         questions = []
-        if isWorking { interrupted = true }
+        // a held prompt was never written, so no result will come for it
+        if held != nil {
+            held = []
+            isWorking = false
+        } else if isWorking {
+            interrupted = true
+        }
         write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "interrupt"]])
     }
 
@@ -562,7 +572,7 @@ final class AgentTask: Identifiable {
         // both stated, so neither comes from a default nobody chose
         process.arguments = [
             "-p", "--restricted", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
-            "--strict-mcp-config", "--mcp-config", config.path, "--tools", "", "--allowedTools", Self.unasked,
+            "--strict-mcp-config", "--mcp-config", config.path, "--settings", Self.onlyArtemis, "--tools", "", "--allowedTools", Self.unasked,
             "--permission-mode", "default", "--permission-prompt-tool", "stdio",
             "--no-session-persistence", "--disable-slash-commands", "--model", chosen.model.rawValue,
             "--effort", chosen.effort.rawValue, "--system-prompt", Self.instructions,
@@ -602,14 +612,52 @@ final class AgentTask: Identifiable {
         self.process = process
         sentMode = "default"
         launched = chosen
+        held = []
+        refused = false
+        askServers()
         return true
+    }
+
+    private func askServers() {
+        write(["type": "control_request", "request_id": "servers", "request": ["subtype": "mcp_status"]])
+    }
+
+    /// asks every 250 ms for 10 s; connectors still loading then end the task with nothing sent
+    private func awaitConnectors() {
+        guard held != nil, connecting == nil else { return }
+        connecting = Task { [weak self] in
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                self?.askServers()
+            }
+            self?.refuse("Claude Code stopped.")
+        }
+    }
+
+    /// Claude Code's own MCP server allowlist, which a user's settings can't widen
+    static let onlyArtemis = #"{"allowedMcpServers":[{"serverName":"artemis"}]}"#
+
+    /// Claude Code came with a server or tool beyond Artemis's, or never said which: it ends before the agent can call one
+    private func refuse(_ why: String = "Claude Code had tools Artemis doesn't allow, so the task stopped.") {
+        refused = true
+        held = []
+        isWorking = false
+        unhook()
+        output = Data()
+        process?.terminate()
+        note(.problem, why)
+    }
+
+    private static func artemisAlone(_ servers: Any?) -> Bool {
+        (servers as? [[String: Any]])?.allSatisfy { $0["name"] as? String == "artemis" } == true
     }
 
     /// the tools Claude Code runs with no permission check: they only read, or touch only the agent's own tabs
     static let unasked = ["take_snapshot", "screenshot", "list_tabs", "list_spaces", "scroll", "hover", "wait_for", "show_tab", "close_tab"]
         .map { "mcp__artemis__\($0)" }.joined(separator: ",")
     /// the Claude Code release whose auto mode, permission asks and denial limit Artemis was checked against
-    static let checkedRelease = "2.1.346"
+    static let checkedRelease = "2.1.358"
 
     /// Auto runs under Claude Code's auto mode, whose classifier sees the user's messages and the
     /// calls; Manual and Bypass under its default mode, where Artemis answers each permission ask
@@ -643,6 +691,8 @@ final class AgentTask: Identifiable {
     }
 
     private func unhook() {
+        connecting?.cancel()
+        connecting = nil
         for handle in outputs { handle.readabilityHandler = nil }
         outputs = []
     }
@@ -653,6 +703,7 @@ final class AgentTask: Identifiable {
     }
 
     private func received(_ data: Data) {
+        guard !refused else { return }
         output.append(data)
         let lines = output.takeLines()
         if output.count > Self.maxOutputBytes { output = Data() }
@@ -662,12 +713,31 @@ final class AgentTask: Identifiable {
             case "system" where event["subtype"] as? String == "permission_denied":
                 let tool = (event["tool_name"] as? String ?? "").replacing("mcp__artemis__", with: "").replacing("_", with: " ")
                 note(.refused, "Auto mode turned down a \(tool) \(event["decision_reason"] as? String ?? "")")
+            case "system" where event["subtype"] as? String == "init":
+                let tools = event["tools"] as? [String] ?? []
+                guard tools.allSatisfy({ $0.hasPrefix("mcp__artemis__") }), Self.artemisAlone(event["mcp_servers"] ?? [[String: Any]]())
+                else { return refuse() }
+                heard(event["model"] as? String)
             case "system":
                 heard(event["model"] as? String)
             case "control_request":
                 answer(event)
             case "control_response":
                 let response = event["response"] as? [String: Any]
+                if response?["request_id"] as? String == "servers" {
+                    let status = response?["response"] as? [String: Any]
+                    guard response?["subtype"] as? String == "success", Self.artemisAlone(status?["mcpServers"]) else { return refuse() }
+                    guard (status?["connectorsPending"] ?? false) as? Bool == false else {
+                        awaitConnectors()
+                        break
+                    }
+                    connecting?.cancel()
+                    connecting = nil
+                    let waiting = held ?? []
+                    held = nil
+                    waiting.forEach(write)
+                    break
+                }
                 guard response?["request_id"] as? String == "mode-auto", sentMode == "auto" else { break }
                 classifies = response?["subtype"] as? String == "success"
                     && (response?["response"] as? [String: Any])?["mode"] as? String == "auto"

@@ -3,6 +3,7 @@
 
 #if ARTEMIS_LAB
 import AppKit
+import os
 import SwiftUI
 import WebKit
 
@@ -22,9 +23,18 @@ extension SelfTest {
         await navigate(tab, to: URL(string: "https://rowhover.selftest.example/")!)
         tab.customName = "Row hover"
         manager.moveTab(tab, to: .section(.today), at: 0)
+        let favourite = manager.newTab(url: nil, select: false)
+        await navigate(favourite, to: URL(string: "https://tilehover.selftest.example/")!)
+        favourite.customName = "Tile hover"
+        manager.toggleEssential(favourite)
+        // a new favourite becomes the space's shown tab; the tile under test is not the selected one
+        manager.selectedTabID = selected
+        manager.isCommandBarVisible = false
         defer {
             manager.selectedTabID = selected
             if manager.tabs.contains(where: { $0 === tab }) { manager.close(tab) }
+            manager.toggleEssential(favourite)
+            manager.close(favourite)
             manager.isSidebarCollapsed = wasCollapsed
         }
         becomeKey(window)
@@ -146,6 +156,26 @@ extension SelfTest {
                 format: "pointer over %@ · handler %@ · strip %.3f → %.3f → %.3f · control contrast %.2f → %.2f → %.2f",
                 "\(shots.over)", "\(handled)",
                 shots.rest.strip, shots.on.strip, shots.after.strip, shots.rest.control, shots.on.control, shots.after.control))
+
+        // a band inside the tile's lower edge, clear of the favicon and the rim
+        if let tile = await find(favourite.badgedTitle, wide: false) {
+            let band = CGRect(x: tile.minX + 8, y: tile.minY + 4, width: tile.width - 16, height: 3)
+            var reached = false
+            let lit = await hover(tile) {
+                reached = reached || manager.hoveredRow === favourite
+                return mean(band)
+            }
+            let row = shots.on.strip - shots.rest.strip, delta = lit.on - lit.rest
+            record(
+                "row hover: a favourite under the pointer takes the tab row's hover, not glass, and drops it on leaving",
+                lit.over && reached && abs(delta - row) < 0.35 * abs(row) && abs(lit.after - lit.rest) < 0.01,
+                String(
+                    format: "pointer over %@ · handler %@ · tile %@ of %d · %.3f → %.3f → %.3f (Δ %.3f) · row Δ %.3f",
+                    "\(lit.over)", "\(reached)", "\(tile)", shown(favourite.badgedTitle, wide: false).count,
+                    lit.rest, lit.on, lit.after, delta, row))
+        } else {
+            record("row hover: the favourite's tile is in view", false, "labelled \(favourite.badgedTitle)")
+        }
 
         // a title of solid blocks: past the favicon, ink runs flat until the title ends, then either stops (an
         // ellipsis's dots sit below the band read) or ramps down under a fade
@@ -320,7 +350,8 @@ extension SelfTest {
                     "\(button)"))
         }
 
-        // every point the 36 pt highlight lights is a click on its button; past it, the pill opens the address bar
+        // every point of a button's 36 pt circle is a click on it; past it, the pill opens the address bar.
+        // the highlight is the 28 pt circle inside, 4 pt clear of the pill's edge
         func popover() -> NSWindow? { NSApp.windows.first { $0.isVisible && "\(type(of: $0))".contains("Popover") } }
         func dismiss() async {
             if let shown = popover(), let esc = NSEvent.keyEvent(
@@ -334,24 +365,31 @@ extension SelfTest {
             await settle { manager.addressBarOrigin == nil }
             try? await Task.sleep(for: .milliseconds(300))
         }
-        func click(_ screen: CGPoint) async {
+        func click(_ screen: CGPoint, right: Bool = false, held: Duration = .zero) async {
             pointer(screen)
             try? await Task.sleep(for: .milliseconds(150))
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            for type in right ? [NSEvent.EventType.rightMouseDown, .rightMouseUp] : [.leftMouseDown, .leftMouseUp] {
+                if type == .leftMouseUp { try? await Task.sleep(for: held) }
                 NSEvent.mouseEvent(
                     with: type, location: window.convertPoint(fromScreen: screen), modifierFlags: [],
                     timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-                    eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+                    eventNumber: 0, clickCount: 1, pressure: [.leftMouseDown, .rightMouseDown].contains(type) ? 1 : 0
                 ).map { NSApp.postEvent($0, atStart: false) }
             }
             try? await Task.sleep(for: .milliseconds(400))
         }
-        let board = NSPasteboard.general
-        let saved = (board.pasteboardItems ?? []).map { item in
-            let kept = NSPasteboardItem()
-            for type in item.types { item.data(forType: type).map { _ = kept.setData($0, forType: type) } }
-            return kept
+        /// how much a hover at `from` changes the points 12 and 16 pt from a button's centre, either side of the inset highlight's edge
+        func reach(_ at: (Double) -> CGPoint, off button: CGRect, from: Double = 12) async -> (inner: Double, outer: Double) {
+            func read() -> [Double] { [12.0, 16].map { mean(CGRect(origin: at($0), size: .zero).insetBy(dx: -1, dy: -1)) } }
+            pointer(away(from: button))
+            try? await Task.sleep(for: .milliseconds(400))
+            let rest = read()
+            pointer(at(from))
+            try? await Task.sleep(for: .milliseconds(400))
+            let on = read()
+            return (abs(on[0] - rest[0]), abs(on[1] - rest[1]))
         }
+        let board = NSPasteboard.general
         var misses: [String] = []
         // Copy URL's right side is under Site settings' circle, so each is tried on its outer side
         for (label, button, angles) in [("Copy URL", copy, [90.0, 135, 180, 225, 270]), ("Site settings", site, [270.0, 315, 0, 45, 90])] {
@@ -360,14 +398,8 @@ extension SelfTest {
                     CGPoint(x: button.midX + r * cos(angle * .pi / 180), y: button.midY + r * sin(angle * .pi / 180))
                 }
                 if radius > 0 {
-                    // lit there: the pointer just inside the rim, outside the 22 pt box
-                    let spot = CGRect(origin: at(14), size: .zero).insetBy(dx: -1, dy: -1)
-                    pointer(away(from: button))
-                    try? await Task.sleep(for: .milliseconds(400))
-                    let rest = mean(spot)
-                    pointer(at(14))
-                    try? await Task.sleep(for: .milliseconds(400))
-                    if abs(mean(spot) - rest) < 0.01 { misses.append("\(label) \(Int(angle))° r14: not lit") }
+                    let lit = await reach(at, off: button)
+                    if lit.inner < 0.01 || lit.outer > lit.inner / 3 { misses.append("\(label) \(Int(angle))°: lit \(lit)") }
                 }
                 let count = board.changeCount
                 await click(at(radius))
@@ -383,7 +415,7 @@ extension SelfTest {
         let past = manager.isCommandBarVisible
         manager.isCommandBarVisible = false
         record(
-            "url bar: a click anywhere in a button's highlight presses it, and one just past it opens the address bar",
+            "url bar: a hover lights a circle clear of the pill's edge, a click out to that edge presses the button, and one past it opens the address bar",
             misses.isEmpty && past, "missed: \(misses) · past the rim opens the bar \(past)")
 
         // a pinned extension's button, held to the bar's own
@@ -414,13 +446,8 @@ extension SelfTest {
                     func at(_ r: Double) -> CGPoint {
                         CGPoint(x: found.midX + r * cos(angle * .pi / 180), y: found.midY + r * sin(angle * .pi / 180))
                     }
-                    let spot = CGRect(origin: at(14), size: .zero).insetBy(dx: -1, dy: -1)
-                    pointer(away(from: found))
-                    try? await Task.sleep(for: .milliseconds(400))
-                    let rest = mean(spot)
-                    pointer(at(14))
-                    try? await Task.sleep(for: .milliseconds(400))
-                    if abs(mean(spot) - rest) < 0.01 { rims.append("\(Int(angle))° r14: not lit") }
+                    let lit = await reach(at, off: found)
+                    if lit.inner < 0.01 || lit.outer > lit.inner / 3 { rims.append("\(Int(angle))°: lit \(lit)") }
                     await click(at(17))
                     let pressed = popover() != nil, opened = manager.isCommandBarVisible
                     if !pressed || opened { rims.append("\(Int(angle))° r17: pressed \(pressed) bar \(opened)") }
@@ -430,10 +457,157 @@ extension SelfTest {
                 rims.append("not in view")
             }
             record(
-                "url bar: a pinned extension's highlight lights all round its icon, and a click anywhere in it opens its popup",
+                "url bar: a pinned extension's highlight is clear of the pill's edge all round, and a click out to that edge opens its popup",
                 rims.isEmpty, "missed: \(rims)")
         } else {
             record("url bar: the rim probe extension installs", false)
+        }
+
+        func testSharedGlass() async {
+            let loads = OSAllocatedUnfairLock(initialState: 0)
+            guard let served = serveLoopback("<html><title>Glass</title><body>a</body></html>", seen: { line in
+                if line.hasPrefix("GET / ") { loads.withLock { $0 += 1 } }
+            }) else { return record("shared glass: a page to go back to", false) }
+            defer { close(served.socket) }
+            let site = "http://127.0.0.1:\(served.port)/"
+            let pages = manager.newTab(select: true, opensBar: false)
+            defer { manager.close(pages) }
+            func load(_ address: String) async {
+                pages.webView.load(URLRequest(url: URL(string: address)!))
+                await settle(.seconds(20)) { pages.url?.absoluteString == address && !pages.isLoading }
+            }
+            for address in [site, site + "#two", site + "#three"] { await load(address) }
+            /// what a hover lights straight up from the button's centre
+            func lit(_ label: String) async -> (inner: Double, outer: Double) {
+                guard let box = await find(label, wide: false) else { return (0, 0) }
+                return await reach({ CGPoint(x: box.midX, y: box.midY + $0) }, off: box)
+            }
+            let alone = await lit("Back")
+            pages.goBack()
+            await settle { pages.canGoForward }
+            try? await Task.sleep(for: .seconds(1))
+            var shared: [(String, (inner: Double, outer: Double))] = []
+            for label in ["Back", "Forward", "Reload", "Reload Options"] { shared.append((label, await lit(label))) }
+            record(
+                "shared glass: Back alone lights its whole glass, and buttons sharing one light clear of its edge",
+                alone.inner > 0.01 && alone.outer > alone.inner / 2
+                    && shared.allSatisfy { $0.1.inner > 0.01 && $0.1.outer < $0.1.inner / 3 },
+                "alone \(alone) · shared \(shared)")
+
+            var went: [String?] = []
+            for (label, side) in [("Back", -17.0), ("Forward", 17)] {
+                guard let box = await find(label, wide: false) else { continue }
+                await click(CGPoint(x: box.midX + side, y: box.midY))
+                await settle { pages.url?.absoluteString != site + (label == "Back" ? "#two" : "") }
+                went.append(pages.url?.absoluteString)
+            }
+            record("shared glass: a click at the glass's edge still goes back and forward", went == [site, site + "#two"], "\(went)")
+
+            // every menu raised here is closed as it opens; one told as its tracking begins can miss it
+            var menus: [[String]] = []
+            let opens = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { note in
+                MainActor.assumeIsolated {
+                    guard let menu = note.object as? NSMenu else { return }
+                    menus.append(menu.items.map(\.title))
+                    RunLoop.main.perform(inModes: [.eventTracking, .common]) { MainActor.assumeIsolated { menu.cancelTracking() } }
+                }
+            }
+            defer { NotificationCenter.default.removeObserver(opens) }
+
+            // the strip of Reload's circle beside its arrow, 9 to 18 pt right of its centre
+            if let reload = await find("Reload", wide: false), let arrow = await find("Reload Options", wide: false) {
+                let strip = { (x: Double) in CGPoint(x: reload.midX + x, y: reload.midY) }
+                let lit = await reach(strip, off: reload)
+                /// the loads and the menus' titles a click brings
+                func brings(_ spot: CGPoint, right: Bool = false, held: Duration = .zero) async -> (loads: Int, menus: [[String]]) {
+                    let before = loads.withLock { $0 }
+                    menus = []
+                    await click(spot, right: right, held: held)
+                    await settle(.seconds(2)) { loads.withLock { $0 } != before || !menus.isEmpty }
+                    await settle(.seconds(5)) { !pages.isLoading }
+                    return (loads.withLock { $0 } - before, menus)
+                }
+                let pressed = await brings(strip(15)), held = await brings(strip(15), held: .seconds(1))
+                record(
+                    "shared glass: the side of Reload by its arrow lights and presses Reload, held or not",
+                    lit.inner > 0.01 && pressed.loads == 1 && pressed.menus.isEmpty && held.loads == 1 && held.menus.isEmpty,
+                    "lit \(lit) · pressed \(pressed) · held \(held)")
+                let centre = await brings(strip(0), right: true), side = await brings(strip(15), right: true)
+                record(
+                    "shared glass: a right-click on Reload does the same by its arrow as at its centre",
+                    centre == side, "centre \(centre) · side \(side)")
+                var arrows: [[[String]]] = []
+                for x in [-7.0, 0, 11] { arrows.append(await brings(CGPoint(x: arrow.midX + x, y: arrow.midY)).menus) }
+                record(
+                    "shared glass: Reload's arrow opens its menu across its slot and out to the glass's end",
+                    arrows.allSatisfy { $0.count == 1 && $0[0].contains("Reload from Origin") }, "\(arrows)")
+            } else {
+                record("shared glass: Reload and its arrow are in view", false)
+            }
+
+            manager.newEasel()
+            let easel = manager.selectedTab
+            await settle(.seconds(10)) { easel.flatMap { EaselPages.canvas(over: $0) } != nil }
+            defer {
+                if let id = easel.flatMap({ EaselPages.id(of: $0.url) }) { EaselPages.shared.delete(id, in: EaselPages.folder(of: manager.currentProfile)) }
+            }
+            // Share is off while an easel is empty
+            let filled = manager.dropLink(URL(string: site)!, onRowOf: easel)
+            func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+            /// a button in the easel's bars, which hang under the web view, out of its accessibility children
+            func inBars(_ label: String) async -> CGRect? {
+                var frame: CGRect?
+                await settle(.seconds(6)) {
+                    let hosts = easel.flatMap { EaselPages.canvas(over: $0) }.map(views) ?? []
+                    let now = hosts.filter { "\(type(of: $0))".contains("NSHostingView") }.flatMap { frames(label, wide: false, in: $0) }.first
+                    defer { frame = now }
+                    return now != nil && now == frame
+                }
+                return frame
+            }
+            var rings: [String] = []
+            for label in ["Add Pictures…", "Share and Export"] {
+                guard let box = await inBars(label) else {
+                    rings.append("\(label): not in view")
+                    continue
+                }
+                for angle in [0.0, 90, 180, 270] {
+                    let at = { (r: Double) in CGPoint(x: box.midX + r * cos(angle * .pi / 180), y: box.midY + r * sin(angle * .pi / 180)) }
+                    let lit = await reach(at, off: box, from: 17)
+                    if lit.inner < 0.01 || lit.outer < lit.inner / 2 { rings.append("\(label) \(Int(angle))°: lit \(lit)") }
+                }
+                menus = []
+                await click(CGPoint(x: box.midX - 17, y: box.midY))
+                await settle(.seconds(3)) { window.attachedSheet != nil || !menus.isEmpty }
+                let panel = window.attachedSheet as? NSOpenPanel
+                if label == "Add Pictures…" ? panel == nil : !menus.contains(where: { $0.contains("Copy as Picture") }) {
+                    rings.append("\(label): a click in the ring brought sheet \(panel != nil), menus \(menus)")
+                }
+                panel?.cancel(nil)
+                await settle(.seconds(3)) { window.attachedSheet == nil }
+            }
+            record(
+                "shared glass: Add Pictures and Share light and press out to the edge of their glass", filled && rings.isEmpty,
+                "filled \(filled) · \(rings)")
+
+            /// how wide a bar's lit first button is, of `count`
+            func lit(of count: Int) -> CGFloat {
+                func image(_ isOn: Bool) -> NSBitmapImageRep? {
+                    ImageRenderer(
+                        content: BarGroup {
+                            BarButton("circle", "", isOn: isOn) {}
+                            if count > 1 { BarButton("circle", "") {} }
+                        }
+                        .background(.black)
+                    ).cgImage.map(NSBitmapImageRep.init)
+                }
+                guard let on = image(true), let off = image(false) else { return 0 }
+                return CGFloat((0..<on.pixelsWide).count { x in
+                    (on.colorAt(x: x, y: on.pixelsHigh / 2)?.redComponent ?? 0) - (off.colorAt(x: x, y: off.pixelsHigh / 2)?.redComponent ?? 0) > 0.05
+                })
+            }
+            let widths = [lit(of: 1), lit(of: 2)]
+            record("shared glass: an easel bar's one button lights all 38 pt of its glass, one of two its 30 pt face", widths == [38, 30], "\(widths)")
         }
 
         // VoiceOver's press: the element whose frame holds the button's box
@@ -462,11 +636,11 @@ extension SelfTest {
         await settle(.seconds(2)) { popover() != nil }
         let panel = popover() != nil
         await dismiss()
-        board.clearContents()
-        board.writeObjects(saved)
         record(
             "url bar: VoiceOver's press works Copy URL and Site settings", copied && panel,
             "Copy URL pressed \(copyPressed) copied \(copied) · Site settings pressed \(sitePressed) panel \(panel)")
+        await testSharedGlass()
+
         // the ✕'s two bars take the ink once where they cross
         let cross = ImageRenderer(
             content: MinusCrossGlyph(isCross: true).foregroundStyle(.white.opacity(0.8)).frame(width: 16, height: 16)

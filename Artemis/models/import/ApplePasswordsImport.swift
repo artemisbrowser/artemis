@@ -10,7 +10,7 @@ import Observation
 nonisolated enum ApplePasswordsImport {
     static let maxBytes = 50 << 20
     /// the most files and folders a ZIP may unpack to
-    static let maxMembers = 256
+    static let maxMembers = 5000
     static let maxCards = 100
 
     enum Failure: Error, Equatable {
@@ -148,9 +148,10 @@ nonisolated enum ApplePasswordsImport {
         } catch {
             throw Failure.unreadable(error.localizedDescription)
         }
-        // extract removes the folder only when a cap is passed
-        guard await ZipArchive.extract(zip, to: folder, maxBytes: maxBytes, maxEntries: maxMembers) else {
-            throw FileManager.default.fileExists(atPath: folder.path) ? Failure.unrecognised : Failure.tooLarge
+        switch await ZipArchive.extract(zip, to: folder, maxBytes: maxBytes, maxEntries: maxMembers) {
+        case .unpacked: break
+        case .tooBig: throw Failure.tooLarge
+        case .tooMany, .failed: throw Failure.unrecognised
         }
         let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
         let walker = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: keys)
@@ -161,7 +162,8 @@ nonisolated enum ApplePasswordsImport {
             let values = try? url.resourceValues(forKeys: Set(keys))
             members += 1
             bytes += values?.fileSize ?? 0
-            guard members <= maxMembers, bytes <= maxBytes else { throw Failure.tooLarge }
+            guard members <= maxMembers else { throw Failure.unrecognised }
+            guard bytes <= maxBytes else { throw Failure.tooLarge }
             let name = url.lastPathComponent
             if values?.isRegularFile == true, !name.hasPrefix("._"), !url.path.contains("/__MACOSX/"),
                 ["csv", "json"].contains(url.pathExtension.lowercased()) || name == "export.data"

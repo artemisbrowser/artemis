@@ -5,14 +5,27 @@ import Foundation
 
 /// resolves raw url-field input: a URL or local path, then a bang, then a search
 enum URLInput {
-    /// query items that record where a visit came from rather than what the page is
-    private static let trackingParameters: Set<String> = [
-        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
-        "fbclid", "gclid", "gclsrc", "dclid", "msclkid", "twclid", "igshid", "mkt_tok",
-        "mc_cid", "mc_eid", "_hsenc", "_hsmi", "hsctatracking", "vero_id", "vero_conv",
-        "yclid", "ysclid", "wickedid", "s_kwcid", "ref_src", "ref_url",
-        "smid", "cmpid", "at_medium",
+    /// ids that say who you are or which click sent you, taken out of links as you browse and as you copy.
+    /// `mkt_tok` goes only from a copy: unsubscribe pages can't work without it
+    static let clickIDs = [
+        "fbclid", "gclid", "dclid", "msclkid", "twclid", "ttclid", "igshid", "igsh", "yclid", "ysclid",
+        "mc_eid", "_hsenc", "vero_id", "wickedid", "oly_enc_id", "oly_anon_id",
     ]
+
+    /// query items that record where a visit came from rather than what the page is
+    private static let trackingParameters = Set(clickIDs).union([
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+        "gclsrc", "mkt_tok", "mc_cid", "_hsmi", "hsctatracking", "vero_conv",
+        "s_kwcid", "ref_src", "ref_url", "smid", "cmpid", "at_medium",
+    ])
+
+    /// ad counters, whose links are signed, and addresses on this Mac or its network. A host without
+    /// a dot covers localhost, a machine's own name and every IPv6 address
+    static let leftAlone =
+        ["googleadservices", "googlesyndication", "doubleclick", "dartsearch"].map { "^https?://([^/]*\\.)?\($0)\\.[a-z]+[/:]" }
+        + ["^https?://www\\.google\\.[^/]+/(pagead/)?aclk", "^https?://([^/]*\\.)?bing\\.com/acli?c?k", "^https?://[^./]+[/:]"]
+        + ["localhost", "local", "test", "lan", "home\\.arpa"].map { "^https?://[^/]*\\.\($0)[/:]" }
+        + ["10", "127", "192\\.168", "169\\.254", "172\\.1[6-9]", "172\\.2[0-9]", "172\\.3[01]"].map { "^https?://\($0)\\.[0-9.]+[/:]" }
 
     /// names that only track on these sites, keyed by registrable domain; on other
     /// sites the same name can be what the link points at
@@ -27,11 +40,12 @@ enum URLInput {
         "tmall.com": ["spm"],
     ]
 
-    /// the link minus its tracking parameters; a query that is only tracking is
+    /// the link minus its tracking parameters, but for one `leftAlone`; a query that is only tracking is
     /// dropped whole
     static func withoutTrackingParameters(_ url: URL) -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-            let items = components.percentEncodedQueryItems, !items.isEmpty
+            let items = components.percentEncodedQueryItems, !items.isEmpty,
+            !leftAlone.contains(where: { url.absoluteString.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil })
         else { return url }
         let host = components.host?.lowercased() ?? ""
         let sited = siteTrackingParameters.first { host == $0.key || host.hasSuffix("." + $0.key) }?.value ?? []
@@ -44,10 +58,10 @@ enum URLInput {
         return components.url ?? url
     }
 
-    static func resolve(_ input: String) -> URL? {
+    static func resolve(_ input: String, engine: SearchEngine = .current) -> URL? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return directURL(trimmed) ?? bangURL(trimmed) ?? searchURL(for: trimmed)
+        return directURL(trimmed) ?? bangURL(trimmed) ?? engine.searchURL(for: trimmed)
     }
 
     /// `!yt orbital mechanics` typed anywhere, not only in the command bar

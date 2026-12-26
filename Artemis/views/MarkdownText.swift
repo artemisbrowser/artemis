@@ -216,6 +216,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     var open: (URL) -> Void = { _ in }
     weak var tooltips: TooltipState?
     private(set) var source = ""
+    private var measured: (width: CGFloat, height: CGFloat)?
     private var code: [NSRange] = []
     private var buttons: [NSView] = []
     private var tracking: NSTrackingArea?
@@ -246,7 +247,8 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         buttons.forEach { $0.removeFromSuperview() }
         buttons = code.map { NSHostingView(rootView: MarkdownCopyButton(code: (render.text.string as NSString).substring(with: $0))) }
         buttons.forEach(addSubview)
-        place()
+        measured = nil
+        needsLayout = true
     }
 
     // a text block keeps the colours of the appearance it was first drawn in
@@ -255,21 +257,26 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         show(source, again: true)
     }
 
+    /// lays the text out at `width`; `layout` puts back the drawn width after a probe at another
     func height(width: CGFloat) -> CGFloat {
+        if let measured, measured.width == width { return measured.height }
         guard let layoutManager, let textContainer else { return 0 }
         textContainer.size = NSSize(width: width, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: textContainer)
         let height = ceil(layoutManager.usedRect(for: textContainer).height)
-        // a probe at another width must not leave the drawn text wrapped to it
-        if bounds.width > 0, bounds.width != width { textContainer.size.width = bounds.width }
-        place()
+        measured = (width, height)
+        needsLayout = true
         return height
     }
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        guard let textContainer, textContainer.size.width != newSize.width else { return }
-        textContainer.size.width = newSize.width
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        if let textContainer, textContainer.size.width != bounds.width { textContainer.size.width = bounds.width }
         place()
     }
 

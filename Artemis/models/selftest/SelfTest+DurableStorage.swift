@@ -45,12 +45,20 @@ extension SelfTest {
         let hadAside = FileManager.default.fileExists(atPath: liveAside.path)
         if !hadAside { try? Data("{}".utf8).write(to: liveAside) }
         TabStateStore.sweep(keeping: Set(manager.spaces.flatMap(\.tabs).map(\.id)))
-        let held = TabStateStore.load(stray) != nil
+        let held = TabStateStore.read(stray) != nil
+        let unowned = Profile.directory(for: UUID())
+        try? FileManager.default.createDirectory(at: unowned, withIntermediateDirectories: true)
+        SessionStore.save(manager.sessionSnapshot())
+        manager.reloadFromDisk()
+        let keptFolder = FileManager.default.fileExists(atPath: unowned.path)
+        try? FileManager.default.removeItem(at: unowned)
         if !hadAside { try? FileManager.default.removeItem(at: liveAside) }
         TabStateStore.remove(stray, immediately: true)
         for file in [sessionURL, sessionURL.appendingPathExtension("bak"), sessionAside] { try? FileManager.default.removeItem(at: file) }
         record("durable storage: a session that loses a space is set aside, and tab state is kept while it waits",
             lossy?.spaces.map(\.name) == ["Kept"] && setAside && held, "spaces \(lossy?.spaces.map(\.name) ?? []), aside \(setAside), held \(held)")
+
+        record("durable storage: a restore sweeps no profile's data while a lost session may come back", keptFolder)
 
         struct Payload: Codable, Equatable { var value: String }
 
@@ -83,6 +91,12 @@ extension SelfTest {
             "durable: a clear drops the backup",
             !FileManager.default.fileExists(atPath: backup.path)
                 && AppStorageLocation.loadDurable(Payload.self, from: url) == Payload(value: "cleared"))
+
+        await testUnusableFiles()
+        testSessionLoss(manager.sessionSnapshot())
+        await testFullClears()
+        testBadRecords()
+        testStoreLoss()
 
         // concurrent writers must not interleave the read-rotate-write: the
         // window where the primary is half-written is exactly the window where
@@ -291,13 +305,9 @@ extension SelfTest {
         }
         try? Data("{ torn".utf8).write(to: stores[0])
         AppStorageLocation.enqueueDurableNow { AppStorageLocation.retryBase = 0.5 }
-        let attempts = OSAllocatedUnfairLock(initialState: [ContinuousClock.Instant]())
         let filledAt = Date.now
         // the backups still fit: only the stores themselves are refused
-        let refuses: @Sendable (URL) -> Bool = { url in
-            if url == stores[0] { attempts.withLock { $0.append(.now) } }
-            return url.pathExtension == "json"
-        }
+        let refuses: @Sendable (URL) -> Bool = { $0.pathExtension == "json" }
         /// the notice, behind every change the writes so far have queued on main
         func notice() async -> AppStorageLocation.SaveFailure? {
             await withCheckedContinuation { drained in DispatchQueue.main.async { drained.resume() } }
@@ -329,16 +339,6 @@ extension SelfTest {
         fill { $0 != stores[5] && refuses($0) }
         AppStorageLocation.writeDurableNow(encoded("newer"), to: stores[5])
         record("durable: the notice stays while any save is still failing", await notice() == .diskFull)
-        await settle(.seconds(8)) { attempts.withLock { $0.count } >= 4 }
-        let tries = attempts.withLock { $0 }
-        if tries.count >= 4 {
-            let first = tries[2] - tries[0], second = tries[3] - tries[2]
-            record(
-                "durable: each retry of a failing save waits longer than the last",
-                second - first > .milliseconds(200), "waited \(first), then \(second)")
-        } else {
-            record("durable: each retry of a failing save waits longer than the last", false, "\(tries.count) tries")
-        }
         fill(nil)
         await settle(.seconds(8)) { stores.dropFirst().allSatisfy { load($0) == "newer" } }
         // the retry round that landed them has finished
@@ -360,6 +360,39 @@ extension SelfTest {
         fill(nil)
         AppStorageLocation.enqueueDurableNow { AppStorageLocation.retryBase = 30 }
         await settle(.seconds(8)) { !retryQueued() }
+
+        // space returns for a site permission, not for a file of 200 KB
+        let tooBig = root.appendingPathComponent("full/big.json"), sites = root.appendingPathComponent("full/permissions.json")
+        let site = "https://retry.selftest.example", permissions = SitePermissionStore(fileURL: sites)
+        let attempts = OSAllocatedUnfairLock(initialState: [ContinuousClock.Instant]())
+        permissions.set(.allow, for: site, .camera, ephemeral: false)
+        AppStorageLocation.enqueueDurableNow {}
+        fill(refuses)
+        AppStorageLocation.writeDurableNow(Data(repeating: 32, count: 200_000), to: tooBig)
+        permissions.set(.deny, for: site, .camera, ephemeral: false)
+        fill { url in
+            if url == tooBig { attempts.withLock { $0.append(.now) } }
+            return url == tooBig
+        }
+        func saved() -> PermissionDecision? { SitePermissionStore(fileURL: sites).decision(for: site, .camera, ephemeral: false) }
+        let before = saved(), freedAt = ContinuousClock.now
+        AppStorageLocation.writeDurableNow(encoded("other"), to: stores[5])
+        await settle(.seconds(5)) { saved() == .deny }
+        record(
+            "durable: a refused site permission is on disk within 5 s of another save landing",
+            before == .allow && saved() == .deny, "\(ContinuousClock.now - freedAt)")
+        AppStorageLocation.enqueueDurableNow { AppStorageLocation.retryBase = 3 }
+        while ContinuousClock.now - freedAt < .seconds(11) {
+            AppStorageLocation.writeDurableNow(encoded("other"), to: stores[5])
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let tries = attempts.withLock { $0 }, gaps = zip(tries.dropFirst(), tries).map { $0 - $1 }
+        record(
+            "durable: a file that still doesn't fit is tried once a turn, however many other saves land",
+            gaps.count >= 2 && gaps.allSatisfy { $0 >= .seconds(3) }, "\(gaps)")
+        fill(nil)
+        AppStorageLocation.enqueueDurableNow { AppStorageLocation.retryBase = 30 }
+        await settle(.seconds(35)) { !retryQueued() }
 
         // a file where its folder should be fails the write
         let blocker = root.appendingPathComponent("blocker")
@@ -458,6 +491,360 @@ extension SelfTest {
             !FileManager.default.fileExists(atPath: oneBackup.path))
         await settle { StorageNotice.shared.failure == nil }
         record("durable: the group leaves no save failing and no notice up", StorageNotice.shared.failure == nil)
+    }
+
+    /// a store file no load can use never takes the backup's place, and a full clear leaves nothing of it
+    private static func testUnusableFiles() async {
+        struct Payload: Codable, Equatable { var value: String }
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent("selftest-unusable-\(UUID().uuidString)", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        func write(_ value: String, to url: URL) {
+            AppStorageLocation.writeDurableNow(try! JSONEncoder().encode(Payload(value: value)), to: url)
+        }
+        func plain(_ url: URL) -> String {
+            (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(Payload.self, from: $0) }?.value ?? "nil"
+        }
+        func mode(_ url: URL) -> Int { (try? files.attributesOfItem(atPath: url.path))?[.posixPermissions] as? Int ?? 0 }
+        func forbid(_ url: URL) { try? files.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path) }
+        func left(_ url: URL) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(url.lastPathComponent) }.sorted()
+        }
+
+        let locked = folder.appendingPathComponent("locked.json"), backup = locked.appendingPathExtension("bak")
+        write("first", to: locked)
+        write("second", to: locked)
+        forbid(locked)
+        let began = Date.now
+        let recovered = AppStorageLocation.loadDurable(Payload.self, from: locked)?.value ?? "nil"
+        write("third", to: locked)
+        let aside = locked.appendingPathExtension("unreadable")
+        let isAside = files.fileExists(atPath: aside.path)
+        try? files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: aside.path)
+        record(
+            "durable: a file that can't be read is set aside whole, and the save after it keeps the good backup",
+            recovered == "first" && isAside && plain(aside) == "second" && plain(locked) == "third" && plain(backup) == "first",
+            "loaded \(recovered), aside \(plain(aside)), now \(plain(locked)), backup \(plain(backup))")
+        record(
+            "durable: the file written in its place has normal permissions", mode(locked) & 0o600 == 0o600,
+            String(mode(locked), radix: 8))
+        let logged = Diagnostics.recent.filter { $0.t >= began && $0.area == "storage" }.map(\.message)
+        record(
+            "durable: a file that can't be read logs one event, naming no file",
+            logged.count == 1 && !logged[0].contains("locked"), "\(logged)")
+
+        let late = folder.appendingPathComponent("late.json")
+        write("first", to: late)
+        write("second", to: late)
+        forbid(late)
+        write("third", to: late)
+        record(
+            "durable: a file that turned unreadable since its load never replaces the backup",
+            plain(late) == "third" && plain(late.appendingPathExtension("bak")) == "first" && mode(late) & 0o600 == 0o600,
+            "now \(plain(late)), backup \(plain(late.appendingPathExtension("bak"))), mode \(String(mode(late), radix: 8))")
+
+        let torn = folder.appendingPathComponent("torn.json")
+        write("first", to: torn)
+        write("second", to: torn)
+        for damage in ["{ one", "{ two", "{ three"] {
+            try? Data(damage.utf8).write(to: torn)
+            _ = AppStorageLocation.loadDurable(Payload.self, from: torn)
+            write("after", to: torn)
+            try? files.removeItem(at: torn)
+        }
+        let kept = ["unreadable", "unreadable2"].map { (try? String(contentsOf: torn.appendingPathExtension($0), encoding: .utf8)) ?? "nil" }
+        record(
+            "durable: a save after a damaged file keeps the good backup, and the first and latest damaged files stay",
+            plain(torn.appendingPathExtension("bak")) == "first" && kept == ["{ one", "{ three"],
+            "backup \(plain(torn.appendingPathExtension("bak"))), kept \(kept)")
+
+        let cleared = folder.appendingPathComponent("cleared.json")
+        for _ in 0..<2 {
+            for file in [cleared, cleared.appendingPathExtension("bak")] {
+                try? Data("{ torn".utf8).write(to: file)
+                forbid(file)
+            }
+            _ = HistoryStore(fileURL: cleared)
+        }
+        let before = left(cleared)
+        HistoryStore(fileURL: cleared).clear(since: .distantPast)
+        record(
+            "durable: a full clear of a store that couldn't be read leaves only an empty list on disk",
+            before.count == 5 && left(cleared) == ["cleared.json"] && (try? Data(contentsOf: cleared)) == Data("[]".utf8), "had \(before), left \(left(cleared))")
+
+        let addresses = folder.appendingPathComponent("autofill.json")
+        try? Data("{ torn".utf8).write(to: addresses)
+        let vault = CardVault(put: { _, _ in true }, read: { _ in nil }, delete: { _ in })
+        let states = (0..<2).map { _ in
+            let store = AutofillStore(file: addresses, vault: vault)
+            store.saveNow()
+            return store.isUnreadable
+        }
+        record(
+            "durable: an autofill file that won't decode stays marked at the next launch, with nothing written over it",
+            states == [true, true] && !left(addresses).contains("autofill.json.bak") && plain(addresses) == "nil", "\(states) \(left(addresses))")
+
+        let bare = folder.appendingPathComponent("certificates.json")
+        try? JSONEncoder().encode(["bare.selftest.example": Data([1])]).write(to: bare)
+        let trust = CertificateTrust(fileURL: bare, strictURL: folder.appendingPathComponent("strict.json"))
+        record(
+            "durable: certificate exceptions in the old format load without counting as damaged",
+            trust.hasException(for: "bare.selftest.example") && left(bare) == ["certificates.json"], "\(left(bare))")
+    }
+
+    /// one record a store can't decode costs that record, and the file it came from stays aside
+    private static func testBadRecords() {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent("selftest-records-\(UUID().uuidString)", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        func json(_ url: URL) -> Any? { (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) } }
+        func write(_ value: Any, to url: URL) { try? JSONSerialization.data(withJSONObject: value).write(to: url) }
+
+        let trail = folder.appendingPathComponent("history.json")
+        let history = HistoryStore(fileURL: trail)
+        for name in ["one", "two"] { history.record(url: URL(string: "https://\(name).records.selftest.example/")!, title: name) }
+        history.saveNow()
+        write((json(trail) as? [Any] ?? []) + [["title": "no url"]], to: trail)
+        let read = HistoryStore(fileURL: trail)
+        record("records: a bad history entry costs only itself", read.entries.count == 2, "\(read.entries.count) of 2 entries")
+        record(
+            "records: the store counts as having lost something, and the file as it was stays aside",
+            AppStorageLocation.isLost(at: trail)
+                && (json(trail.appendingPathExtension("unreadable")) as? [Any])?.count == 3)
+
+        let sites = folder.appendingPathComponent("permissions.json")
+        let answer = SitePermissionRecord(origin: "https://records.selftest.example", decisions: [:], updated: .now)
+        var rows = (try? JSONEncoder().encode([answer.origin: answer])).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+        rows["https://newer.selftest.example"] = ["origin": 7]
+        write(rows, to: sites)
+        let permissions = SitePermissionStore(fileURL: sites)
+        record("records: a bad site answer costs only itself", Array(permissions.records.keys) == [answer.origin], "\(permissions.records.count) of 1 site")
+
+        let rules = folder.appendingPathComponent("routing.json")
+        write([["bad": true]], to: rules)
+        let good = try? JSONEncoder().encode([RoutingRule(pattern: "records.selftest.example", spaceID: UUID())])
+        try? good?.write(to: rules.appendingPathExtension("bak"))
+        record("records: a file with no good record at all falls back to its backup", good != nil && RoutingStore(fileURL: rules).rules.count == 1)
+
+        let suite = "selftest-records-\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { return }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let saved: [[String: Any]] = [
+            ["id": "whole", "source": "chrome", "isEnabled": true, "isPinned": false], ["id": "torn", "source": "chrome", "isEnabled": true],
+        ]
+        let data = try? JSONSerialization.data(withJSONObject: saved)
+        defaults.set(data, forKey: ExtensionManager.recordsKey)
+        let extensions = ExtensionManager.savedRecords(in: defaults).map(\.id)
+        record(
+            "records: a bad extension record costs only itself, and the list as it was is kept",
+            extensions == ["whole"] && defaults.data(forKey: ExtensionManager.unreadableRecordsKey) == data, "\(extensions)")
+    }
+
+    /// a clear of everything leaves none of a store's text in any file beside it
+    private static func testFullClears() async {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent("selftest-clears-\(UUID().uuidString)", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let word = "vexilcrane", page = URL(string: "https://vexilcrane.selftest.example/")!
+        func holding(_ name: String) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter {
+                $0.hasPrefix(name) && (try? Data(contentsOf: folder.appendingPathComponent($0)))?.range(of: Data(word.utf8)) != nil
+            }.sorted()
+        }
+        func check(_ what: String, _ name: String, _ clear: () async -> Void) async {
+            let before = holding(name)
+            await clear()
+            record("clear: \(what)", !before.isEmpty && holding(name).isEmpty, "had \(before), left \(holding(name))")
+        }
+
+        let history = HistoryStore(fileURL: folder.appendingPathComponent("history.json"))
+        history.record(url: page, title: "Page")
+        history.saveNow()
+        history.forget { _ in true }
+        history.saveNow()
+        // builds before kept one of the forgotten visits
+        try? Data(#"[{"title":"\#(word)"}]"#.utf8).write(to: folder.appendingPathComponent("history.json.bak"))
+        await check("an empty history's backup goes too", "history.json") { history.clear(since: .distantPast) }
+
+        let archive = ArchiveStore(fileURL: folder.appendingPathComponent("archive.json"))
+        archive.add(id: UUID(), url: page, title: "Page", spaceName: "SelfTest", name: nil)
+        archive.saveNow()
+        archive.forget { _ in true }
+        archive.saveNow()
+        await check("an empty archive's backup goes too", "archive.json") { archive.clear(since: .distantPast) }
+
+        let zoom = ZoomStore(fileURL: folder.appendingPathComponent("zoom.json"))
+        for level in [1.5, ZoomStore.defaultZoom] {
+            zoom.setZoom(level, for: page)
+            zoom.saveNow()
+        }
+        await check("an empty zoom list's backup goes too", "zoom.json") { zoom.clear() }
+
+        let names = TabNameStore(file: folder.appendingPathComponent("tabnames.json"))
+        names.setGenerated("Page", from: word, for: page)
+        names.saveNow()
+        names.setGenerated("Page 2", from: word, for: page)
+        names.saveNow()
+        await check("a generated tab name leaves its backup too", "tabnames.json") { names.eraseGenerated() }
+        let tornNames = folder.appendingPathComponent("torn-names.json")
+        try? Data("{ \(word)".utf8).write(to: tornNames)
+        await check("tab names that couldn't be read go too", "torn-names.json") { TabNameStore(file: tornNames).eraseGenerated() }
+
+        let addresses = folder.appendingPathComponent("autofill.json")
+        try? Data("{ \(word)".utf8).write(to: addresses)
+        let numbers = OSAllocatedUnfairLock(initialState: ["one", "one.cvc", "two"])
+        let autofill = AutofillStore(
+            file: addresses,
+            vault: CardVault(
+                put: { _, _ in true }, read: { _ in nil }, delete: { id in numbers.withLock { $0.removeAll { $0 == id } } },
+                accounts: { numbers.withLock { $0 } }))
+        await check("addresses and cards that couldn't be read go too", "autofill.json") { autofill.eraseUnreadable() }
+        let left = numbers.withLock { $0 }
+        record(
+            "clear: the unread cards' numbers go too, and the store saves again", left.isEmpty && !autofill.isUnreadable
+                && !AutofillStore(file: addresses, vault: CardVault(put: { _, _ in true }, read: { _ in nil }, delete: { _ in })).isUnreadable,
+            "\(left)")
+
+        let database = folder.appendingPathComponent("pages.sqlite")
+        try? Data(String(repeating: "\(word) ", count: 2000).utf8).write(to: database)
+        let index = FullTextIndex(fileURL: database)
+        var recent = true, all = false
+        await check("a page-text index that can't be read goes too", "pages.sqlite") {
+            recent = await index.clear(since: .now - 3600)
+            all = await index.clear(since: .distantPast)
+        }
+        await index.record(url: page, title: "Page", body: "selftest quarrelwort")
+        let hits = await index.search("quarrelwort").count
+        record("clear: that index works again, and a clear of the last hour alone starts it over", recent && all && hits == 1, "\(recent) \(all) \(hits)")
+        await index.close()
+    }
+
+    /// a session file that lost anything holds the sweeps for 30 days, over launches and saves
+    private static func testSessionLoss(_ session: BrowsingSession) {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent("selftest-session-loss-\(UUID().uuidString)", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        let good = (try? JSONEncoder().encode(session)) ?? Data(), torn = Data("{ torn".utf8)
+        func place(_ name: String, _ main: Data?, _ backup: Data?) -> URL {
+            let url = folder.appendingPathComponent("\(name).json")
+            try? main?.write(to: url)
+            try? backup?.write(to: url.appendingPathExtension("bak"))
+            return url
+        }
+        func left(_ url: URL) -> [String] {
+            ((try? files.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasPrefix(url.lastPathComponent) }.sorted()
+        }
+        func date(_ url: URL, _ days: Double) {
+            for name in left(url) where name != url.lastPathComponent {
+                try? files.setAttributes(
+                    [.modificationDate: Date(timeIntervalSinceNow: days * 86400)], ofItemAtPath: folder.appendingPathComponent(name).path)
+            }
+        }
+
+        let cases: [(String, Data?, Data?)] = [
+            ("both-torn", torn, torn), ("empty", Data(), nil), ("both-empty", Data(), Data()), ("torn-backup-alone", nil, torn),
+            ("empty-over-good", Data(), good), ("torn-over-good", torn, good), ("backup-alone", nil, good),
+        ]
+        var missed: [String] = [], unsaved: [String] = []
+        for (name, main, backup) in cases {
+            let url = place(name, main, backup)
+            _ = SessionStore.load(from: url)
+            if !SessionStore.awaitsRecovery(url) { missed.append(name) }
+            for _ in 0..<2 {
+                AppStorageLocation.writeDurableNow(good, to: url)
+                if SessionStore.load(from: url) == nil || !SessionStore.awaitsRecovery(url) { unsaved.append(name) }
+            }
+        }
+        record("session loss: every way a session file can lose tabs is marked before the first save", missed.isEmpty, "unmarked \(missed)")
+        record("session loss: the mark outlasts saves and later launches", unsaved.isEmpty, "gone in \(Set(unsaved).sorted())")
+
+        let fresh = place("fresh", nil, nil), fine = place("fine", good, good)
+        for url in [fresh, fine] { _ = SessionStore.load(from: url) }
+        record(
+            "session loss: a first launch and a good file mark nothing",
+            !SessionStore.awaitsRecovery(fresh) && !SessionStore.awaitsRecovery(fine) && left(fresh).isEmpty && left(fine).count == 2,
+            "\(left(fresh) + left(fine))")
+
+        let dated = place("dated", Data(), nil)
+        _ = SessionStore.load(from: dated)
+        var held: [Bool] = []
+        for days in [-31.0, -29, 400] {
+            date(dated, days)
+            held.append(SessionStore.awaitsRecovery(dated))
+        }
+        try? files.setAttributes([.posixPermissions: 0], ofItemAtPath: folder.path)
+        held.append(SessionStore.awaitsRecovery(dated))
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        record(
+            "session loss: the mark ends after 30 days, and one dated ahead or out of reach still counts",
+            held == [false, true, true, true], "\(held)")
+
+        let refused = place("refused", torn, torn)
+        func refuse(_ on: Bool) {
+            AppStorageLocation.enqueueDurableNow {
+                AppStorageLocation.writeFailure = { on && $0.pathExtension == "lost" ? CocoaError(.fileWriteOutOfSpace) : nil }
+            }
+        }
+        refuse(true)
+        _ = SessionStore.load(from: refused)
+        let waits = SessionStore.awaitsRecovery(refused)
+        AppStorageLocation.writeDurableNow(good, to: refused)
+        let untouched = (try? Data(contentsOf: refused)) == torn
+        refuse(false)
+        AppStorageLocation.enqueueDurableNow { AppStorageLocation.retryUnsaved() }
+        let landed = (try? Data(contentsOf: refused)) == good
+        record(
+            "session loss: while the mark can't be written, nothing is swept and no save replaces the lost file",
+            waits && untouched && landed && SessionStore.awaitsRecovery(refused), "waits \(waits), untouched \(untouched), landed \(landed)")
+    }
+
+    /// a store's loss lasts until its rows are back on disk, or the person clears it
+    private static func testStoreLoss() {
+        let files = FileManager.default
+        let folder = files.temporaryDirectory.appendingPathComponent("selftest-store-loss-\(UUID().uuidString)", isDirectory: true)
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: folder) }
+        func lost(_ name: String) -> (URL, ZoomStore) {
+            let url = folder.appendingPathComponent("\(name).json")
+            try? Data("{ torn".utf8).write(to: url)
+            return (url, ZoomStore(fileURL: url))
+        }
+        func flush() { AppStorageLocation.enqueueDurableNow {} }
+
+        let (kept, store) = lost("kept")
+        store.setZoom(1.5, for: URL(string: "https://loss.selftest.example/")!)
+        store.saveNow()
+        let outlasts = AppStorageLocation.isLost(at: kept)
+        AppStorageLocation.endLoss(at: kept)
+        flush()
+        record(
+            "store loss: it outlasts a save, and ends once the store is whole",
+            outlasts && !AppStorageLocation.isLost(at: kept) && ZoomStore(fileURL: kept).levels.count == 1, "outlasts \(outlasts)")
+
+        let (full, unsaved) = lost("full")
+        AppStorageLocation.enqueueDurableNow {
+            AppStorageLocation.writeFailure = { $0.pathExtension == "json" ? CocoaError(.fileWriteOutOfSpace) : nil }
+        }
+        unsaved.setZoom(1.5, for: URL(string: "https://loss.selftest.example/")!)
+        unsaved.saveNow()
+        AppStorageLocation.endLoss(at: full)
+        flush()
+        let stands = AppStorageLocation.isLost(at: full)
+        AppStorageLocation.enqueueDurableNow {
+            AppStorageLocation.writeFailure = nil
+            AppStorageLocation.retryUnsaved()
+        }
+        record("store loss: it stands while the rows put back have yet to reach the disk", stands)
+
+        let (cleared, empty) = lost("cleared")
+        empty.clear()
+        record(
+            "store loss: clearing a store that came up empty ends it and saves the clear",
+            !AppStorageLocation.isLost(at: cleared) && (try? Data(contentsOf: cleared)) == Data("{}".utf8))
     }
 
     /// one change written by `saveNow` is on disk when it returns; a debounced write of an

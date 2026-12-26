@@ -30,7 +30,7 @@ struct UrlField: View {
         let tab = tabManager.unlockedContentTab
         HStack(spacing: 6) {
             if inToolbar, !alone, let tab { CopyURLButton(tab: tab, standalone: true) }
-            pill(tab)
+            pill(tab, locked: locked)
             if inToolbar, !alone { PageActions(tab: tab) }
         }
         .disabled(tab == nil && locked)
@@ -38,12 +38,16 @@ struct UrlField: View {
 
     /// in the toolbar the pill hugs its url and keeps only the pinned extensions;
     /// the page's buttons sit either side of it
-    private func pill(_ tab: BrowserTab?) -> some View {
+    private func pill(_ tab: BrowserTab?, locked: Bool) -> some View {
         let pinned = extensions.enabledExtensions(in: tabManager).contains(where: \.isPinned)
         return HStack(spacing: 6) {
             Group {
                 if tab?.isDevPage == true {
                     DevAddress(tab: tab, showsScheme: inToolbar)
+                } else if PerfFlags.fadesAddressInLayer, !inToolbar {
+                    AddressPicture(
+                        tab: tab, ink: ink.opacity(tab?.url == nil ? 0.45 : 0.9),
+                        dissolves: !locked && tabManager.addressBarOrigin == nil, start: tabManager.glideStart)
                 } else {
                     // a host cut short loses its start, never the registrable domain at its end
                     AddressText(tab: tab, full: inToolbar && showsFullURL, truncation: inToolbar && showsFullURL ? .tail : .head)
@@ -193,6 +197,7 @@ private struct PillChrome: ViewModifier {
             .frame(
                 maxWidth: hugs ? nil : .infinity, minHeight: metrics.rowHeight, maxHeight: metrics.rowHeight,
                 alignment: .leading)
+            .sharesGlass()
             .chromeGlass(in: .capsule)
     }
 }
@@ -224,6 +229,7 @@ struct ActionCapsule<Content: View>: View {
             HStack(spacing: 14) { ForEach(buttons) { $0 } }
                 .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
                 .frame(height: SidebarMetrics.glassSide)
+                .sharesGlass(buttons.count > 1)
                 .chromeGlass(in: .capsule, interactive: true)
                 // a button alone under glass as it is built keeps the glass's accessibility frame once others join
                 .id(buttons.map(\.id))
@@ -302,7 +308,7 @@ private struct PageTranslationButton: View {
                     }
                 }
                 .frame(width: SidebarMetrics.standard.rowHeight, height: SidebarMetrics.standard.rowHeight)
-                .background(Circle().fill(ink.opacity(isHovering ? 0.13 : 0)))
+                .background(ButtonHighlight(shape: .circle, fill: ink.opacity(isHovering ? 0.13 : 0)))
                 .contentShape(.circle)
                 .animation(Motion.hover, value: isHovering)
             }
@@ -375,6 +381,7 @@ private struct PasswordKeyButton: View {
                     .font(.system(size: 13, weight: .bold))
                     // a waiting save offer stays lit
                     .modifier(ChromeButtonFace(isHovering: isHovering || tab.loginOffer != nil, boxSize: 22, inUrlBar: true))
+                    .sharesGlass(tab.loginOffer == nil)
             }
             .onHover { isHovering = $0 }
             .tooltip(tab.loginOffer == nil ? "Passwords for this site" : "Save password")
@@ -411,10 +418,11 @@ private struct AutofillOfferButton: View {
                     .font(.system(size: 12, weight: .bold))
                     // a waiting offer stays lit
                     .modifier(ChromeButtonFace(isHovering: true, boxSize: 22, inUrlBar: true))
+                    .sharesGlass(false)
             }
             .tooltip(offer.card == nil ? "Save address" : "Save card")
             .urlBarButton()
-            .task(id: isOnScreen ? offer.id : nil) {
+            .task(id: isOnScreen && !offer.shown) {
                 guard isOnScreen, tab.autofillOffer?.shown == false else { return }
                 tab.autofillOffer?.shown = true
                 isShowingPanel = true
@@ -455,6 +463,12 @@ private struct AutofillOfferPanel: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
+            if let refused = offer.refused {
+                WarningNote(
+                    refused == .card
+                        ? "Your keychain didn't keep this card, so it wasn't saved."
+                        : "Artemis couldn't write to disk, so these details weren't saved.")
+            }
             HStack {
                 Spacer()
                 Button("Not Now") {
@@ -462,12 +476,14 @@ private struct AutofillOfferPanel: View {
                     close()
                 }
                 Button(offer.updatesAddress || offer.updatesCard ? "Update" : "Save") {
-                    Autofill.shared.accept(in: tab)
-                    close()
+                    Task { if await Autofill.shared.accept(in: tab) == nil { close() } }
                 }
                 .keyboardShortcut(.defaultAction)
             }
+            .disabled(offer.isSaving)
         }
+        // the popover keeps its old height as text is added, which would cut it short
+        .fixedSize(horizontal: false, vertical: true)
         .padding(12)
         .frame(width: 280, alignment: .leading)
     }
@@ -609,8 +625,7 @@ struct CopyURLButton: View {
     var body: some View {
         Button {
             guard let url else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            LinkCopy.write(url, shift: false)
             copied = true
         } label: {
             Image(systemName: copied ? "checkmark" : "link")
@@ -686,7 +701,7 @@ private struct SiteSettingsButton: View {
         }
         .popover(isPresented: $showProgrammaticPopup, arrowEdge: .bottom) {
             if let programmaticPopup {
-                ExtensionPopupContainer(action: programmaticPopup) { showProgrammaticPopup = false }
+                ExtensionPopupContainer(action: programmaticPopup, window: tabManager) { showProgrammaticPopup = false }
             }
         }
         // every window has one of these buttons; the focused window's presents
@@ -755,6 +770,8 @@ private struct IconColumn: LabelStyle {
 struct SiteSettingsPanel: View {
     @Environment(\.dismiss) private var dismiss
     let tab: BrowserTab?
+    /// the height of the screen it opens on, in points
+    var room = NSScreen.main?.visibleFrame.height ?? 800
     @State private var secureHover = false
     @State private var menuHover = false
     @State private var showActions = false
@@ -765,6 +782,14 @@ struct SiteSettingsPanel: View {
     }
 
     var body: some View {
+        ScrollView { rows }
+            .scrollBounceBehavior(.basedOnSize)
+            // 70 pt: the toolbar and address bar above it
+            .frame(maxHeight: room - 70)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var rows: some View {
         VStack(alignment: .leading, spacing: 12) {
             ExtensionsDropdownSection()
 
@@ -783,7 +808,10 @@ struct SiteSettingsPanel: View {
             if let tab, let url = tab.url, url.scheme == "https" || url.scheme == "http",
                 let host = url.host()
             {
+                SiteBlockingSwitch(tab: tab, host: host)
+                BlockedCountRow(tab: tab)
                 SiteBlockingRows(tab: tab, host: host)
+                    .disabled(ContentBlocker.shared.isOff(on: host, ephemeral: tab.isPrivate))
                 ChromeDisguiseRow(tab: tab, host: host)
                 if DevMode.isEnabled, !tab.isPrivate {
                     HStack {
@@ -985,6 +1013,111 @@ private struct TrustedAppRows: View {
     }
 }
 
+/// every kind of blocking on this site at once; a change reloads the page
+private struct SiteBlockingSwitch: View {
+    let tab: BrowserTab
+    let host: String
+
+    var body: some View {
+        let site = ContentBlocker.site(of: host)
+        let isOn = ContentBlocker.shared.blocksAnything(on: host, ephemeral: tab.isPrivate)
+        HStack {
+            Label(
+                isOn ? "Blocking on this site" : "Blocking is off here",
+                systemImage: isOn ? "shield.lefthalf.filled" : "shield.slash")
+                .font(.system(size: 12))
+            InfoButton(
+                "Trackers, ads and cookie banners on \(site) only. Other sites follow Settings › Privacy & Security. Fingerprint Defence and blocker extensions aren't affected."
+            )
+            .font(.subheadline)
+            Spacer()
+            Toggle(
+                "Blocking on this site",
+                isOn: Binding {
+                    isOn
+                } set: { on in
+                    ContentBlocker.shared.setBlocksAnything(on, on: host, ephemeral: tab.isPrivate)
+                    tab.reload()
+                }
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+        }
+    }
+}
+
+/// how many requests this page had blocked; opens into the hosts they went to, most blocked first
+private struct BlockedCountRow: View {
+    let tab: BrowserTab
+    @State private var isOpen = false
+
+    var body: some View {
+        // the log isn't observed, so a page's blocks cost no view updates
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            let hosts = tab.blockedHosts, total = hosts.values.reduce(0, +)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Button {
+                        isOpen.toggle()
+                    } label: {
+                        HStack {
+                            Label(
+                                total == 0 ? "Nothing blocked on this page" : "\(total.formatted()) blocked on this page",
+                                systemImage: "shield")
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                            if total > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .rotationEffect(.degrees(isOpen ? 90 : 0))
+                            }
+                        }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(total == 0)
+                    .accessibilityValue(total == 0 ? "" : isOpen ? "Expanded" : "Collapsed")
+                    Spacer()
+                    InfoButton(
+                        "Requests to ads and trackers stopped on this page, by Artemis or by a blocker extension. Hidden banners aren't counted."
+                    )
+                    .font(.subheadline)
+                }
+                if isOpen, total > 0 { list(hosts) }
+            }
+        }
+    }
+
+    private func list(_ hosts: [BrowserTab.BlockedHost: Int]) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(BlockingKind.allCases) { kind in
+                    let rows = hosts.filter { $0.key.kind == kind }
+                        .sorted { ($1.value, $0.key.host) < ($0.value, $1.key.host) }
+                    if !rows.isEmpty {
+                        Text(kind.blockedTitle)
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                        ForEach(rows, id: \.key) { blocked, count in
+                            HStack {
+                                Text(blocked.host).lineLimit(1).truncationMode(.head)
+                                Spacer()
+                                Text(count.formatted()).foregroundStyle(.secondary).monospacedDigit()
+                            }
+                        }
+                    }
+                }
+            }
+            .font(.system(size: 11))
+            .padding(.leading, 24)
+        }
+        .frame(maxHeight: 120)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
 /// trackers, ads and cookie banners for this site, each following Settings until changed here; a change
 /// reloads the page, since a navigation picks its rule lists as it starts
 private struct SiteBlockingRows: View {
@@ -998,10 +1131,6 @@ private struct SiteBlockingRows: View {
                 HStack {
                     Label(kind.label, systemImage: kind.icon)
                         .font(.system(size: 12))
-                    if kind == BlockingKind.allCases.first {
-                        InfoButton("For \(ContentBlocker.site(of: host)) only. Other sites follow Settings › Privacy & Security.")
-                            .font(.subheadline)
-                    }
                     Spacer()
                     Toggle(
                         kind.label,
@@ -1039,7 +1168,7 @@ private struct BoostSiteRow: View {
             }
             .controlSize(.small)
             if let boost {
-                Toggle("Boost", isOn: Binding { boost.isEnabled } set: { on in store.edit(boost) { $0.isEnabled = on } })
+                Toggle("Boost", isOn: Binding { boost.isEnabled } set: { store.setEnabled(boost, $0) })
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -1153,6 +1282,7 @@ struct AddressText: View {
     let tab: BrowserTab?
     var full = false
     var truncation: Text.TruncationMode = .head
+    var inPicture = false
 
     var body: some View {
         let address = Text(UrlField.displayText(for: tab, full: full)).lineLimit(1)
@@ -1166,5 +1296,9 @@ struct AddressText: View {
         }
     }
 
-    private var mark: some View { Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Not Secure") }
+    private var mark: some View {
+        Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Not Secure")
+            // at 2x `ImageRenderer` rounds a symbol's place one pixel above where a view on screen has it
+            .offset(y: inPicture ? 0.5 : 0)
+    }
 }

@@ -22,7 +22,7 @@ struct ApplePasswordsImportSheet: View {
                     } label: {
                         InfoLabel(
                             "Export from Passwords",
-                            info: "In Passwords, choose File > Export All Passwords to File. A FIDO credential export (.json) brings passkeys and cards too.")
+                            info: "In Passwords, choose File > Export All Passwords to File. That brings passwords and codes, but not passkeys. A Bitwarden or FIDO export (.json) brings passkeys and cards too.")
                     }
                     LabeledContent {
                         Button("Choose File…") { choose() }.disabled(run.isBusy)

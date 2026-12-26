@@ -101,6 +101,33 @@ nonisolated struct DownloadFile: Identifiable {
     }
 }
 
+/// a filter's glyph; while `count` of its choices narrow the list, that number is punched out of a badge on it
+private struct FilterGlyph: View {
+    @Environment(\.chromeInk) private var ink
+    let count: Int
+
+    var body: some View {
+        Image(systemName: "line.3.horizontal.decrease")
+            .font(.body.weight(.medium))
+            .overlay(alignment: .topTrailing) {
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                        .foregroundStyle(.black)
+                        .blendMode(.destinationOut)
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: 12, minHeight: 12)
+                        .background(ink, in: .capsule)
+                        .compositingGroup()
+                        .fixedSize()
+                        .offset(x: 6, y: -5)
+                }
+            }
+            .foregroundStyle(ink.opacity(count == 0 ? 0.7 : 0.95))
+            .frame(width: SidebarMetrics.standard.rowHeight, height: SidebarMetrics.standard.rowHeight)
+    }
+}
+
 /// the downloads filter: a glass circle that grows into its kinds, types and orders, over its neighbours, and shrinks back
 private struct FilterMenu: View {
     @Binding var filter: DownloadFilter
@@ -134,7 +161,7 @@ private struct FilterMenu: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
         // the hidden label is the circle's place in the row, whose other glass the open panel lies over
-        label.hidden()
+        FilterGlyph(count: filter.count).hidden()
             .overlay(alignment: .topTrailing) {
                 GlassEffectContainer {
                     if isOpen {
@@ -144,11 +171,11 @@ private struct FilterMenu: View {
                             .glassEffectID("filter", in: glass)
                     } else {
                         // the outgoing control keeps taking presses while it morphs away, so each toggles
-                        Button { set(open: !isOpen) } label: { label.contentShape(.capsule) }
+                        Button { set(open: !isOpen) } label: { FilterGlyph(count: filter.count).contentShape(.capsule) }
                             .buttonStyle(.plain)
-                            .accessibilityLabel("Filter downloads")
+                            .accessibilityLabel("Filter Downloads")
                             .accessibilityValue(filter.summary ?? "All")
-                            .tooltip("Filter downloads")
+                            .tooltip("Filter Downloads")
                             // plain glass: interactive glass a reversed morph leaves here swallows every later press
                             .chromeGlass(in: shape)
                             .glassEffectID("filter", in: glass)
@@ -162,31 +189,10 @@ private struct FilterMenu: View {
             .onDisappear { set(open: false) }
     }
 
-    private var label: some View {
-        let count = filter.count
-        return Image(systemName: "line.3.horizontal.decrease")
-            .font(.body.weight(.medium))
-            .overlay(alignment: .topTrailing) {
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                        .foregroundStyle(.black)
-                        .blendMode(.destinationOut)
-                        .padding(.horizontal, 3)
-                        .frame(minWidth: 12, minHeight: 12)
-                        .background(ink, in: .capsule)
-                        .compositingGroup()
-                        .fixedSize()
-                        .offset(x: 6, y: -5)
-                }
-            }
-            .foregroundStyle(ink.opacity(count == 0 ? 0.7 : 0.95))
-            .frame(width: metrics.rowHeight, height: metrics.rowHeight)
-    }
-
     /// sits exactly where the circle's glyph was, so one spot opens and closes
     private var close: some View {
         HoverIconButton("xmark", size: 12, weight: .semibold, boxSize: metrics.rowHeight) { set(open: !isOpen) }
+            .sharesGlass()
             .tooltip("Close filters")
     }
 
@@ -412,13 +418,13 @@ private enum DownloadSort: String, CaseIterable, Identifiable {
 /// the Library's lists; a raw value is both the rail's label and what `storageKey` holds
 enum LibraryMode: String, CaseIterable {
     case downloads = "Downloads", captures = "Captures", easels = "Easels", archive = "Archive"
-    case history = "History"
 
     /// the list the Library opens on
     static let storageKey = "libraryLastMode"
 
     /// the add-on whose list this is
     var addon: Addons.ID? { self == .captures ? .capture : self == .easels ? .easels : nil }
+    @MainActor var isInstalled: Bool { addon.map(Addons.shared.installed.contains) ?? true }
 
     var icon: String {
         switch self {
@@ -426,7 +432,63 @@ enum LibraryMode: String, CaseIterable {
         case .downloads: "arrow.down.circle"
         case .captures: "camera.viewfinder"
         case .easels: "rectangle.3.group"
-        case .history: "clock.arrow.circlepath"
+        }
+    }
+}
+
+/// which of its lists the Archive shows; a raw value is what `storageKey` holds
+enum ArchiveKind: String, CaseIterable {
+    case all = "All", tabs = "Archived Tabs", history = "History"
+
+    static let storageKey = "libraryArchiveKind"
+    var label: String { self == .tabs ? "Tabs" : rawValue }
+}
+
+/// what the Archive keeps besides its search: how a tab was closed, and where from
+struct ArchiveFilter: Equatable {
+    var closedByHand: Bool?
+    /// a space's id, or the name an entry with no space id was filed under
+    var place: String?
+
+    /// an entry filed with no space id counts as from the one space of `spaces` with its name; with none or several, by name
+    static func place(of entry: ArchiveEntry, among spaces: [Space]) -> String {
+        if let space = entry.space { return space.uuidString }
+        let named = spaces.filter { $0.name == entry.spaceName }
+        return named.count == 1 ? named[0].id.uuidString : entry.spaceName
+    }
+
+    func keeps(_ entry: ArchiveEntry, among spaces: [Space]) -> Bool {
+        (closedByHand == nil || entry.isManual == closedByHand) && (place == nil || Self.place(of: entry, among: spaces) == place)
+    }
+
+    func keeps(_ entry: HistoryEntry) -> Bool { place == nil || entry.spaces.contains { $0.uuidString == place } }
+
+    /// `spaces` in order, then each other place `entries` were filed from, by the name it was filed under
+    static func places(of entries: [ArchiveEntry], spaces: [Space]) -> [(key: String, name: String)] {
+        var listed = spaces.map { (key: $0.id.uuidString, name: $0.name) }
+        var seen = Set(listed.map(\.key))
+        for entry in entries where seen.insert(place(of: entry, among: spaces)).inserted {
+            listed.append((place(of: entry, among: spaces), entry.spaceName))
+        }
+        return listed
+    }
+}
+
+/// a row of the Archive: a tab it filed, or a page visited
+private enum ArchiveItem: Identifiable {
+    case tab(ArchiveEntry), page(HistoryEntry)
+
+    var id: String {
+        switch self {
+        case .tab(let entry): entry.id.uuidString
+        case .page(let entry): entry.url.absoluteString
+        }
+    }
+
+    var date: Date {
+        switch self {
+        case .tab(let entry): entry.archivedAt
+        case .page(let entry): entry.lastVisited
         }
     }
 }
@@ -442,9 +504,14 @@ struct LibrarySidebar: View {
     @Environment(TabManager.self) private var tabManager
     @Environment(\.chromeInk) private var ink
     private let metrics = SidebarMetrics.standard
-    @AppStorage(LibraryMode.storageKey) private var mode: LibraryMode = .archive
+    @AppStorage(LibraryMode.storageKey) private var lastMode: LibraryMode = .archive
+    /// the list on screen: Downloads in place of one whose add-on has gone
+    private var mode: LibraryMode { lastMode.isInstalled ? lastMode : .downloads }
+    @AppStorage(ArchiveKind.storageKey) private var shows: ArchiveKind = .all
+    @State private var archiveFilter = ArchiveFilter()
     @AppStorage(DownloadManager.folderKey) private var downloadsFolder = ""
     @State private var query = ""
+    @FocusState private var isSearching: Bool
     /// the pages a question about the past found, for the query it was asked as
     @State private var recalled: (query: String, urls: Set<URL>)?
     @State private var filter = DownloadFilter()
@@ -462,6 +529,8 @@ struct LibrarySidebar: View {
                     searchField
                     if mode == .downloads {
                         FilterMenu(filter: $filter, sort: $sort, ascending: $ascending, files: files ?? [])
+                    } else if mode == .archive {
+                        archiveMenu
                     }
                 }
                 // the open filter lies over the list
@@ -470,18 +539,32 @@ struct LibrarySidebar: View {
                 switch mode {
                 case .archive: archiveList
                 case .downloads: downloadsList
-                case .captures where !Addons.shared.installed.contains(.capture): downloadsList
                 case .captures: CapturesList(query: query)
-                case .easels where !Addons.shared.installed.contains(.easels): downloadsList
                 case .easels: EaselsList(query: query)
-                case .history: historyList
                 }
             }
             // only the rail's side follows the sidebar; the lists read as in left mode
             .environment(\.layoutDirection, .leftToRight)
         }
-        .task(id: [downloadsFolder] + finishedDownloads.map(\.path)) { files = await DownloadFile.loadAllOffMain(in: DownloadManager.folder) }
-        .task(id: mode == .history ? query : "") { await recall() }
+        .task(id: [downloadsFolder] + finishedDownloads.map(\.path)) {
+            // watched before it is read, so no file arrives unseen between the two
+            let changes = CaptureLibrary.changes(in: [DownloadManager.folder])
+            files = await DownloadFile.loadAllOffMain(in: DownloadManager.folder)
+            for await _ in changes { files = await DownloadFile.loadAllOffMain(in: DownloadManager.folder) }
+        }
+        .task(id: showsHistory ? query : "") { await recall() }
+        .onChange(of: archiveSpaces.map(\.id)) {
+            // a place From no longer lists could not be taken off there
+            if !archivePlaces.contains(where: { $0.key == archiveFilter.place }) { archiveFilter.place = nil }
+        }
+        // focus set before the field is laid out in its window is dropped, so it is asked again until it holds
+        .task(id: "\(mode.rawValue) \(tabManager.libraryRequests)") {
+            for _ in 0..<20 {
+                isSearching = true
+                try? await Task.sleep(for: .milliseconds(50))
+                if isSearching || Task.isCancelled { break }
+            }
+        }
     }
 
     // MARK: - Rail (arc-style left icon column)
@@ -489,10 +572,10 @@ struct LibrarySidebar: View {
     private var rail: some View {
         VStack(spacing: 14) {
             Spacer(minLength: 0)
-            ForEach(LibraryMode.allCases.filter { $0.addon.map(Addons.shared.installed.contains) ?? true }, id: \.self) { item in
+            ForEach(LibraryMode.allCases.filter(\.isInstalled), id: \.self) { item in
                 RailButton(icon: item.icon, label: item.rawValue, isActive: mode == item) {
                     if mode != item { query = "" }
-                    mode = item
+                    lastMode = item
                 }
             }
             Spacer(minLength: 0)
@@ -511,12 +594,13 @@ struct LibrarySidebar: View {
             TextField(
                 "Search",
                 text: $query,
-                prompt: Text("Search \(mode.rawValue)…")
+                prompt: Text("Search \(mode == .archive && shows == .history ? "History" : mode.rawValue)…")
                     .foregroundStyle(ink.opacity(0.45))
             )
             .textFieldStyle(.plain)
             .font(.body)
             .foregroundStyle(ink)
+            .focused($isSearching)
         }
         .padding(.horizontal, 14)
         .frame(height: metrics.rowHeight)
@@ -568,8 +652,8 @@ struct LibrarySidebar: View {
         let running = DownloadManager.shared.items.filter { $0.state == .downloading }
         if files?.isEmpty == true, running.isEmpty {
             LibraryEmptyState(
-                title: "You haven't downloaded anything with Artemis yet!",
-                detail: "As soon as you do, it'll be right here.")
+                title: "No downloads to show",
+                detail: "Files in your “\(FileManager.default.displayName(atPath: DownloadManager.folder.path))” folder show up here.")
         } else if files != nil, visible.isEmpty, running.isEmpty {
             LibraryEmptyState(
                 title: "No downloads match",
@@ -598,26 +682,56 @@ struct LibrarySidebar: View {
         }
     }
 
+    private var showsHistory: Bool { mode == .archive && shows != .tabs }
+
     private func recall() async {
-        let found = mode == .history ? await HistoryRecall.find(query, for: tabManager, needsTerms: false, limit: 500) : nil
+        let found = showsHistory ? await HistoryRecall.find(query, for: tabManager, needsTerms: false, limit: 500) : nil
         guard !Task.isCancelled else { return }
         recalled = found.map { (query, Set($0.hits.map(\.url))) }
     }
 
+    // MARK: - Archive
+
+    /// both lists newest first, as one; a page whose tab was filed since its last visit shows as that tab
+    private static func merged(_ tabs: [ArchiveEntry], _ pages: [HistoryEntry]) -> [ArchiveItem] {
+        let filed = Dictionary(tabs.map { ($0.url, $0.archivedAt) }, uniquingKeysWith: max)
+        var pages = pages.filter { page in filed[page.url].map { $0 < page.lastVisited } ?? true }[...]
+        var tabs = tabs[...]
+        var rows: [ArchiveItem] = []
+        rows.reserveCapacity(tabs.count + pages.count)
+        while let tab = tabs.first, let page = pages.first {
+            if tab.archivedAt >= page.lastVisited {
+                rows.append(.tab(tabs.removeFirst()))
+            } else {
+                rows.append(.page(pages.removeFirst()))
+            }
+        }
+        return rows + tabs.map(ArchiveItem.tab) + pages.map(ArchiveItem.page)
+    }
+
     @ViewBuilder
-    private var historyList: some View {
+    private var archiveList: some View {
         let locked = SpaceLock.shared.lockedIDs
-        let visible = Self.history(in: tabManager.history, matching: query, recalled: recalled, hiding: locked)
-        if tabManager.history.entries.allSatisfy({ $0.isHidden(by: locked) }) {
+        let hidden = tabManager.spaces.filter(SpaceLock.shared.isLocked)
+        let tabs = shows == .history ? [] : tabManager.archive.search(query, hiding: hidden).filter { archiveFilter.keeps($0, among: archiveSpaces) }
+        // a page was never closed, so asking how leaves only tabs
+        let pages = shows == .tabs || shows == .all && archiveFilter.closedByHand != nil ? [] :
+            Self.history(in: tabManager.history, matching: query, recalled: recalled, hiding: locked).filter(archiveFilter.keeps)
+        let visible = Self.merged(tabs, pages)
+        if (shows == .history || tabManager.archive.entries.allSatisfy(ArchiveStore.filed(by: hidden)))
+            && (shows == .tabs || tabManager.history.entries.allSatisfy { $0.isHidden(by: locked) })
+        {
             LibraryEmptyState(
-                title: "No history yet",
-                detail: "Pages you visit will show up here.")
+                title: shows == .history ? "No history yet" : "Nothing archived yet",
+                detail: shows == .tabs
+                    ? "Tabs you close show up here, and tabs left open a while. Pin the ones you want to keep."
+                    : "Pages you visit and tabs you close show up here.")
         } else if visible.isEmpty {
-            LibraryEmptyState(title: "No history matches", detail: "Try a different search.")
+            LibraryEmptyState(title: "Nothing matches", detail: "Try a different search or filter.")
         } else {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Self.grouped(visible, by: \.lastVisited), id: \.0) { label, entries in
+                    ForEach(Self.grouped(visible, by: \.date), id: \.0) { label, items in
                         Text(label)
                             .font(.callout.weight(.semibold))
                             .foregroundStyle(ink.opacity(0.55))
@@ -625,9 +739,15 @@ struct LibrarySidebar: View {
                             .padding(.top, 10)
                             .padding(.bottom, 4)
 
-                        ForEach(entries) { entry in
-                            HistoryRow(entry: entry) {
-                                tabManager.newTab(url: entry.url)
+                        ForEach(items) { item in
+                            switch item {
+                            case .tab(let entry):
+                                ArchiveRow(
+                                    entry: entry,
+                                    restore: { tabManager.restoreFromArchive(entry) },
+                                    delete: { tabManager.deleteFromArchive(entry) })
+                            case .page(let entry):
+                                HistoryRow(entry: entry) { tabManager.openFromLibrary(entry.url) }
                             }
                         }
                     }
@@ -637,39 +757,51 @@ struct LibrarySidebar: View {
         }
     }
 
-    // MARK: - Archive
+    /// which list the Archive shows, how its tabs were closed, and where from
+    /// the spaces this profile's Archive files tabs from, locked ones left out
+    private var archiveSpaces: [Space] {
+        tabManager.spaces.filter { $0.profileID == tabManager.currentProfile.id && !SpaceLock.shared.isLocked($0) }
+    }
 
-    @ViewBuilder
-    private var archiveList: some View {
-        let visible = tabManager.archive.search(query, hiding: tabManager.spaces.filter(SpaceLock.shared.isLocked))
-        if tabManager.archive.entries.isEmpty {
-            LibraryEmptyState(
-                title: "Nothing archived yet",
-                detail: "Tabs you leave open are tidied away here after a while. Pin the ones you want to keep.")
-        } else if visible.isEmpty {
-            LibraryEmptyState(title: "No archived tabs match", detail: "Try a different search.")
-        } else {
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(Self.grouped(visible, by: \.archivedAt), id: \.0) { label, entries in
-                        Text(label)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(ink.opacity(0.55))
-                            .padding(.horizontal, 9)
-                            .padding(.top, 10)
-                            .padding(.bottom, 4)
+    /// the places From offers
+    private var archivePlaces: [(key: String, name: String)] {
+        let lockedAway = ArchiveStore.filed(by: tabManager.spaces.filter(SpaceLock.shared.isLocked))
+        let filed = shows == .history ? [] : tabManager.archive.entries.filter { !lockedAway($0) }
+        return ArchiveFilter.places(of: filed, spaces: archiveSpaces)
+    }
 
-                        ForEach(entries) { entry in
-                            ArchiveRow(
-                                entry: entry,
-                                restore: { tabManager.restoreFromArchive(entry) },
-                                delete: { tabManager.archive.remove(entry) })
-                        }
-                    }
-                }
+    private var archiveMenu: some View {
+        // the Closed choice applies only while tabs show
+        let narrowing = [shows != .all, shows != .history && archiveFilter.closedByHand != nil, archiveFilter.place != nil]
+        return Menu {
+            Picker("Show", selection: $shows) {
+                ForEach(ArchiveKind.allCases, id: \.self) { Text($0.label) }
             }
-            .scrollIndicators(.hidden)
+            .pickerStyle(.inline)
+            if shows != .history {
+                Picker("Closed", selection: $archiveFilter.closedByHand) {
+                    Text("Closed Any Way").tag(Bool?.none)
+                    Text("Closed by Hand").tag(Bool?.some(true))
+                    Text("Archived Automatically").tag(Bool?.some(false))
+                }
+                .pickerStyle(.inline)
+            }
+            Picker("From", selection: $archiveFilter.place) {
+                Text("From Anywhere").tag(String?.none)
+                ForEach(archivePlaces, id: \.key) { Text($0.name).tag(String?.some($0.key)) }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            FilterGlyph(count: narrowing.filter { $0 }.count)
+                .chromeGlass(in: .capsule, interactive: true)
         }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("Filter Archive")
+        .accessibilityValue(shows.label)
+        .tooltip("Filter Archive")
     }
 
     private func filledList(_ visible: [DownloadFile], running: [DownloadItem]) -> some View {
@@ -866,16 +998,13 @@ private struct DownloadFileRow: View {
     var body: some View {
         let size = ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)
         LibraryRow(
-            title: file.name, detail: "\(size) · \(file.kind)", open: { NSWorkspace.shared.open(file.url) }, iconSide: 30
+            title: file.name, detail: "\(size) · \(file.kind)", open: { FileNotice.open(file.url) }, iconSide: 30
         ) {
             Image(nsImage: file.icon).resizable().scaledToFit()
         }
         .onDrag { file.dragItem }
         .contextMenu {
-            Button("Show in Finder", systemImage: "folder") {
-                NSWorkspace.shared.activateFileViewerSelecting([file.url])
-            }
-            .labelStyle(.titleAndIcon)
+            Button("Show in Finder", systemImage: "folder") { FileNotice.reveal(file.url) }.labelStyle(.titleAndIcon)
         }
     }
 }
@@ -937,6 +1066,11 @@ private struct LibraryRow<Icon: View, Trailing: View>: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
         .accessibilityAction { open() }
+        .focusable(interactions: .activate)
+        .onKeyPress(keys: [.return, .space]) { _ in
+            open()
+            return .handled
+        }
         .onTapGesture(perform: open)
         .onHover { isHovering = $0 }
     }
@@ -976,9 +1110,9 @@ private struct CopyLinkButton: View {
     let url: URL
 
     var body: some View {
-        Button("Copy Link", systemImage: "link") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(url.absoluteString, forType: .string)
-        }
+        Button(LinkCopy.title(shift: false), systemImage: "link") { LinkCopy.write(url, shift: false) }
+            .modifierKeyAlternate(.shift) {
+                Button(LinkCopy.title(shift: true), systemImage: "link") { LinkCopy.write(url, shift: true) }
+            }
     }
 }

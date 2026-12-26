@@ -97,7 +97,7 @@ struct LinkHoverCapsule: View {
 
     /// a modified click's site is drawn at full strength, so the place it opens stands out
     private func label(for url: URL) -> Text {
-        let isPrivate = tabManager.displayedContentTab?.isPrivate == true
+        let isPrivate = tabManager.selectedTab?.isPrivate == true
         let place: String
         switch click.flatMap({ tabManager.destination(of: $0, isPrivate: isPrivate) }) {
         case .peek: place = "in Peek"

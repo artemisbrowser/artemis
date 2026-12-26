@@ -99,7 +99,7 @@ enum CurrencyAnswer {
         guard let rates, rates.fetched.timeIntervalSinceNow > -86400, let from = rates.perEuro[query.from], let to = rates.perEuro[query.to] else { return nil }
         let value = query.amount / from * to
         let day = (try? Date(rates.day, strategy: .iso8601.year().month().day()))?
-            .formatted(.dateTime.day().month(.abbreviated).locale(Answer.locale)) ?? rates.day
+            .formatted(Answer.date(in: .current).day().month(.abbreviated)) ?? rates.day
         return Answer(
             id: "currency", title: value.formatted(.currency(code: query.to).locale(Answer.locale)),
             caption: "\(query.amount.formatted(.currency(code: query.from).presentation(.fullName).locale(Answer.locale))) · ECB rate, \(day)",

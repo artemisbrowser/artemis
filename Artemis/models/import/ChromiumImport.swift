@@ -30,14 +30,14 @@ nonisolated enum ChromiumImport {
         let cards = value(json(browser.root.appending(path: "Local State")), "profile.info_cache") as? [String: Any]
         var out = browser
         for i in out.profiles.indices where !out.profiles[i].locked.isEmpty {
-            fill(&out.profiles[i], entry, card: cards?[out.profiles[i].key] as? [String: Any], key: key)
+            fill(&out.profiles[i], entry, card: cards?[out.profiles[i].key] as? [String: Any], key: key, apart: containers(out.profiles))
         }
         return out
     }
 
     // MARK: - Browsers
 
-    private enum Vendor { case upstream, vivaldi, opera }
+    private enum Vendor { case upstream, vivaldi, opera, cra, crack, bay, compass }
 
     private struct Entry {
         let name: String
@@ -110,6 +110,14 @@ nonisolated enum ChromiumImport {
         Entry("BrowserOS", "com.browseros.BrowserOS", ["BrowserOS"], storage("BrowserOS")),
         Entry("Yandex", "ru.yandex.desktop.yandex-browser", ["Yandex/YandexBrowser"], storage("Yandex")),
         Entry("Whale", "com.naver.Whale", ["Naver/Whale"], storage("Whale")),
+        Entry("Compass", "it.cipi1965.compass", ["Compass"], storage("Compass"), vendor: .compass),
+        Entry("Bay", "in.krishkalaria.bay", ["in.krishkalaria.bay/Chromium"], storage("Bay"), vendor: .bay),
+        Entry(
+            "Cra", "dk.kildahl.cra", ["Cra/Chromium"], [KeychainItem(service: "Cra Safe Storage", account: "Chromium")],
+            vendor: .cra),
+        Entry(
+            "Crack", "com.mayjunejuly.crack", ["Crack/Chromium"], [KeychainItem(service: "Crack Safe Storage", account: "Crack")],
+            vendor: .crack),
         Entry("Dia", "company.thebrowser.dia", ["Dia/User Data"], storage("Dia"), family: .dia),
         Entry("DiaDev", "company.thebrowser.diadev", ["DiaDev/User Data"], storage("DiaDev"), family: .dia),
     ]
@@ -159,13 +167,51 @@ nonisolated enum ChromiumImport {
         return out
     }
 
+    static func isProfile(_ folder: URL) -> Bool {
+        ["Preferences", "History", "Bookmarks", "Sessions"].contains { exists(folder.appending(path: $0)) }
+    }
+
     private static func browser(_ entry: Entry, root: URL) -> ImportedBrowser {
         let state = json(root.appending(path: "Local State"))
         let cards = value(state, "profile.info_cache") as? [String: Any] ?? [:]
         var profiles = entry.vendor == .opera ? opera(entry, root) : listed(entry, root, state, cards)
-        profiles.removeAll { profile in
-            !["Preferences", "History", "Bookmarks", "Sessions"].contains { exists(profile.folder.appending(path: $0)) }
+        profiles.removeAll { !isProfile($0.folder) }
+        var cra: CraSidebar.Read?, behind = false
+        // Crack names its profiles in sidebar.json and Bay its spaces in session.json; a profile folder may be missing from Local State's list
+        if entry.vendor == .crack || entry.vendor == .bay {
+            let support = root.deletingLastPathComponent(), bay = entry.vendor == .bay, prefix = bay ? "Profile " : "Profile-"
+            cra = bay ? BaySession.read(support, bundleID: entry.bundleID) : CraSidebar.read(support, .crack, bundleID: entry.bundleID)
+            let names = cra?.names ?? [:]
+            // a deleted profile or space leaves its folder behind
+            if let known = cra?.known { profiles.removeAll { $0.key.hasPrefix(prefix) && !known.contains($0.key.lowercased()) } }
+            for key in names.keys.sorted() where key.hasPrefix(prefix) && !profiles.contains(where: { $0.key == key }) {
+                profiles.append(
+                    ImportedProfile(id: Importers.stableID("\(entry.bundleID)/profile/\(key)"), key: key, name: key, folder: root.appending(path: key)))
+            }
+            for i in profiles.indices { profiles[i].name = names[profiles[i].key] ?? profiles[i].name }
         }
+        // Cra loads its tab containers and agents' throwaway profiles as Chromium profiles beside the person's;
+        // a container comes under its Cra name when it holds data or a tab or space points at it
+        if entry.vendor == .cra {
+            profiles.removeAll { $0.key.hasPrefix("Agent Clean ") }
+            let marked = Set(profiles.map(\.key).filter { $0.hasPrefix("Container ") })
+            cra = CraSidebar.read(root.deletingLastPathComponent(), apart: marked, bundleID: entry.bundleID)
+            profiles = profiles.compactMap { profile in
+                guard marked.contains(profile.key) else { return profile }
+                guard let name = cra?.names[profile.key] else {
+                    behind = true
+                    return nil
+                }
+                guard cra?.containers[profile.key] != nil || holdsData(profile.folder) else { return nil }
+                var named = profile
+                named.name = name
+                return named
+            }
+            // the person's profiles first, then the containers by name
+            let (own, kept) = (profiles.filter { !marked.contains($0.key) }, profiles.filter { marked.contains($0.key) })
+            profiles = own + kept.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+        let apart = containers(profiles)
         for i in profiles.indices {
             let folder = profiles[i].folder
             let history = folder.appending(path: "History")
@@ -176,6 +222,7 @@ nonisolated enum ChromiumImport {
             if let jar = ChromiumData.cookieFile(in: folder) {
                 profiles[i].cookies = [.chromium(jar)]
                 profiles[i].cookieCount = ChromiumData.cookieCount(jar)
+                if ChromiumData.cookieCount(jar, partitioned: true) > 0 { profiles[i].notImported.append("cookies of embedded sites") }
             }
             let logins = ChromiumData.loginFiles(in: folder)
             if !logins.isEmpty {
@@ -188,11 +235,27 @@ nonisolated enum ChromiumImport {
             let prefs = json(folder.appending(path: "Preferences"))
             (profiles[i].permissions, profiles[i].widePermissions) = permissions(prefs)
             (profiles[i].unblocked, profiles[i].wideUnblocked) = shieldsDown(prefs)
-            fill(&profiles[i], entry, card: cards[profiles[i].key] as? [String: Any], key: nil)
+            profiles[i].notImported += staysBehind(prefs)
+            fill(&profiles[i], entry, card: cards[profiles[i].key] as? [String: Any], key: nil, apart: apart)
+        }
+        if behind, let main = profiles.firstIndex(where: \.isDefault) ?? profiles.indices.first {
+            profiles[main].notImported.append("tab containers")
         }
         return ImportedBrowser(
             name: entry.name, bundleID: entry.bundleID, family: entry.family, root: root, profiles: profiles,
-            keychain: entry.keychain, aliases: entry.aliases)
+            keychain: entry.keychain, aliases: entry.aliases,
+            spaceOrder: entry.vendor == .compass
+                ? CompassSidebar.order(root, profiles: profiles.map(\.key), bundleID: entry.bundleID) : cra?.order ?? [])
+    }
+
+    private static func containers(_ profiles: [ImportedProfile]) -> Set<String> {
+        Set(profiles.map(\.key).filter { $0.hasPrefix("Container ") })
+    }
+
+    private static func holdsData(_ folder: URL) -> Bool {
+        let history = folder.appending(path: "History")
+        return (exists(history) && ChromiumData.historyCount(history) > 0)
+            || ChromiumData.cookieFile(in: folder).map { ChromiumData.cookieCount($0) > 0 } == true
     }
 
     // MARK: - Profiles
@@ -206,7 +269,10 @@ nonisolated enum ChromiumImport {
         return (keys.isEmpty ? ["Default"] : keys).map { key in
             let card = cards[key] as? [String: Any] ?? [:]
             var name = nonEmpty(card["name"]) ?? key
-            if card["is_using_default_name"] as? Bool == true, let gaia = nonEmpty(card["gaia_name"]) { name = gaia }
+            // Chrome's own label for a default-named profile: the account's given name, else its full name
+            if card["is_using_default_name"] as? Bool == true, let gaia = nonEmpty(card["gaia_given_name"]) ?? nonEmpty(card["gaia_name"]) {
+                name = gaia
+            }
             return ImportedProfile(
                 id: Importers.stableID("\(entry.bundleID)/profile/\(key)"), key: key, name: name,
                 icon: avatar(card["avatar_icon"] as? String), isDefault: key == "Default",
@@ -272,7 +338,8 @@ nonisolated enum ChromiumImport {
     // MARK: - Spaces, archive, bookmarks
 
     /// what `unlock` re-reads; leaves `locked` holding what still needs the key
-    private static func fill(_ profile: inout ImportedProfile, _ entry: Entry, card: [String: Any]?, key: Data?) {
+    /// `apart`: the Cra container folders that come as profiles of their own
+    private static func fill(_ profile: inout ImportedProfile, _ entry: Entry, card: [String: Any]?, key: Data?, apart: Set<String>) {
         (profile.locked, profile.unreadable) = ([], [])
         let namespace = "\(entry.bundleID)/\(profile.key)"
         let prefs = Importers.read(profile.folder.appending(path: "Preferences"), as: "site settings", unread: &profile.unreadable) {
@@ -319,7 +386,24 @@ nonisolated enum ChromiumImport {
                 break
             }
         }
-        let read = bookmarks(profile.folder, key: key, unread: &profile.unreadable)
+        // Cra's or Crack's sidebar.json, Bay's session.json or the profile's Compass sidebar file, when it reads,
+        // stands for the session, and for Cra's copy of it in the bookmarks bar
+        let support = profile.folder.deletingLastPathComponent().deletingLastPathComponent()
+        let flavour: CraSidebar.Flavour? = entry.vendor == .cra ? .cra : entry.vendor == .crack ? .crack : nil
+        let cra =
+            entry.vendor == .bay
+            ? BaySession.read(support, bundleID: entry.bundleID)
+            : entry.vendor == .compass
+                ? CompassSidebar.read(profile.folder, key: profile.key, bundleID: entry.bundleID)
+                : flavour.flatMap { CraSidebar.read(support, $0, apart: apart, bundleID: entry.bundleID) }
+        if let cra, !cra.layouts.isEmpty {
+            let own = cra.layouts[profile.key] ?? CraSidebar.Layout()
+            (profile.spaces, profile.favourites, profile.archive) = (own.spaces, own.favourites, own.archive)
+            profile.locked.subtract([.spaces, .archive])
+            for text in own.notImported where !profile.notImported.contains(text) { profile.notImported.append(text) }
+        }
+        if profile.key == "Default" || entry.vendor == .compass { profile.unreadable += cra?.unreadable ?? [] }
+        let read = bookmarks(profile.folder, key: key, unread: &profile.unreadable, skippingCra: entry.vendor == .cra && cra?.layouts.isEmpty == false)
         profile.bookmarks = read.items
         if read.locked { profile.locked.insert(.bookmarks) }
     }
@@ -486,7 +570,7 @@ nonisolated enum ChromiumImport {
 
     /// (`Bookmarks`, `EncryptedBookmarks2`), then the account pair; the twin is read
     /// only when the cleartext is missing or more than 60 s older
-    private static func bookmarks(_ folder: URL, key: Data?, unread: inout [String]) -> (items: [ImportedItem], locked: Bool) {
+    private static func bookmarks(_ folder: URL, key: Data?, unread: inout [String], skippingCra: Bool) -> (items: [ImportedItem], locked: Bool) {
         var items: [ImportedItem] = []
         var locked = false
         for (clear, twin) in [("Bookmarks", "EncryptedBookmarks2"), ("AccountBookmarks", "EncryptedAccountBookmarks2")] {
@@ -510,8 +594,7 @@ nonisolated enum ChromiumImport {
                 ("bookmark_bar", "Bookmarks Bar"), ("other", "Other Bookmarks"), ("synced", "Mobile Bookmarks"),
             ] {
                 guard let node = roots?[root] as? [String: Any] else { continue }
-                var seen: Set<String> = []
-                let children = bookmarkItems(node, &seen)
+                let children = bookmarkItems(node, skippingCra: skippingCra)
                 if !children.isEmpty {
                     items.append(.folder(name: nonEmpty(node["name"]) ?? fallback, expanded: false, children))
                 }
@@ -520,12 +603,17 @@ nonisolated enum ChromiumImport {
         return (items, locked)
     }
 
-    private static func bookmarkItems(_ node: [String: Any], _ seen: inout Set<String>) -> [ImportedItem] {
+    /// a page listed twice in one folder comes once; the same page in two folders stays in both.
+    /// `skippingCra` drops Cra's nodes ("cra.sidebar" meta info) and lifts the person's own out of its folders
+    private static func bookmarkItems(_ node: [String: Any], skippingCra: Bool) -> [ImportedItem] {
         var out: [ImportedItem] = []
+        var seen: Set<String> = []
         for child in node["children"] as? [[String: Any]] ?? [] {
+            let cra = skippingCra && (child["meta_info"] as? [String: Any])?["cra.sidebar"] != nil
             if child["type"] as? String == "folder" {
-                out.append(.folder(name: child["name"] as? String ?? "", expanded: false, bookmarkItems(child, &seen)))
-            } else if let url = nonEmpty(child["url"]), seen.insert(url).inserted {
+                let inside = bookmarkItems(child, skippingCra: skippingCra)
+                if cra { out += inside } else { out.append(.folder(name: child["name"] as? String ?? "", expanded: false, inside)) }
+            } else if !cra, let url = nonEmpty(child["url"]), seen.insert(url).inserted {
                 out.append(.tab(ImportedTab(url: url, title: nonEmpty(child["name"]))))
             }
         }
@@ -586,6 +674,17 @@ nonisolated enum ChromiumImport {
 
     private static func json(_ file: URL) -> Any? {
         (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+    }
+
+    /// settings in Preferences that no reader brings, as the sheet names them
+    private static func staysBehind(_ prefs: Any?) -> [String] {
+        let startup = value(prefs, "session.restore_on_startup") as? Int == 4
+            && (value(prefs, "session.startup_urls") as? [String])?.isEmpty == false
+        let zoom = (value(prefs, "partition.per_host_zoom_levels") as? [String: Any])?.values
+            .contains { ($0 as? [String: Any])?.isEmpty == false } == true
+        let popups = (value(prefs, "profile.content_settings.exceptions.popups") as? [String: Any])?.values
+            .contains { [1, 2].contains(($0 as? [String: Any])?["setting"] as? Int) } == true
+        return [(startup, "startup pages"), (zoom, "zoom levels per site"), (popups, "pop-up exceptions")].filter(\.0).map(\.1)
     }
 
     /// a dotted path through nested dictionaries

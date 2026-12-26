@@ -16,6 +16,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
     case io
     case moon
     case cosmicLatte
+    case christmas
     case home
 
     var id: String { rawValue }
@@ -28,6 +29,9 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
     /// Home stays hidden until a visit to artemisbrowser.app unlocks it
     var isLocked: Bool { self == .home && !HomeEgg.isUnlocked }
+
+    /// whether the app carries the full-size render; the others download theirs
+    var shipsWhole: Bool { self == .christmas }
 
     static var current: AppIconChoice {
         let raw = UserDefaults.standard.string(forKey: storageKey)
@@ -47,6 +51,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         case .io: "Io"
         case .moon: "The Moon"
         case .cosmicLatte: "Cosmic Latte"
+        case .christmas: "Christmas"
         case .home: "Home"
         }
     }
@@ -65,6 +70,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         case .io: (rgb(0xe2bf55), rgb(0xb8921f))
         case .moon: (rgb(0xaeb1b6), rgb(0x7b8088))
         case .cosmicLatte: (rgb(0xccbea9), rgb(0xa8906c))
+        case .christmas: (rgb(0x7fb58a), rgb(0x2f6d43))
         case .home: (rgb(0xf5a524), rgb(0xf0583a))
         }
     }
@@ -73,7 +79,7 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
     var spacePreset: SpacePreset {
         let index = switch self {
         case .rigel, .neptune: 0
-        case .aurora, .oxygenIII: 1
+        case .aurora, .oxygenIII, .christmas: 1
         case .io, .cosmicLatte: 2
         case .mars, .betelgeuse, .home: 3
         case .hydrogenAlpha: 4

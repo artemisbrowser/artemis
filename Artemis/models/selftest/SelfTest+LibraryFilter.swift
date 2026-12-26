@@ -48,7 +48,7 @@ extension SelfTest {
             await settle { labelled(label) != nil }
             return labelled(label)?.perform(Selector(("accessibilityPerformPress"))) != nil
         }
-        func value() -> String? { labelled("Filter downloads").flatMap { ax($0, "accessibilityValue") as? String } }
+        func value() -> String? { labelled("Filter Downloads").flatMap { ax($0, "accessibilityValue") as? String } }
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("selftest-filter-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -71,11 +71,11 @@ extension SelfTest {
             (manager.isLibraryOpen, manager.isSidebarCollapsed) = was
             try? FileManager.default.removeItem(at: folder)
         }
-        await settle(.seconds(6)) { listed().count == kinds.count && labelled("Filter downloads") != nil }
+        await settle(.seconds(6)) { listed().count == kinds.count && labelled("Filter Downloads") != nil }
         // a control made while the library slides in can keep a frame from mid-slide, so nothing is pressed until it lands
         var slid: [NSRect?] = [], held = 0
         await settle(.seconds(6)) {
-            let now = labels(in: content).filter { $0.0 == "Filter downloads" || $0.0.contains("selftest-filter.") }.map { frame($0.1) }
+            let now = labels(in: content).filter { $0.0 == "Filter Downloads" || $0.0.contains("selftest-filter.") }.map { frame($0.1) }
             held = now == slid ? held + 1 : 0
             slid = now
             return held == 10
@@ -90,7 +90,7 @@ extension SelfTest {
             ("Images", ["png"]), ("Movies", ["mov"]), ("Audio", ["mp3"]), ("Documents", ["txt"]), ("Archives", ["zip"]),
             ("Fonts", ["woff2"]), ("Other", ["qqq"]), ("All", kinds),
         ] {
-            let pressed = await press("Filter downloads"), chosen = await press(option)
+            let pressed = await press("Filter Downloads"), chosen = await press(option)
             await settle { listed() == Set(expected) && value() == option }
             if !pressed || !chosen || listed() != Set(expected) || value() != option {
                 wrong.append("\(option): opened \(pressed), chose \(chosen), lists \(listed().sorted()), says \(value() ?? "none")")
@@ -112,7 +112,7 @@ extension SelfTest {
             event.map(NSApp.sendEvent)
         }
         func open() async -> Bool {
-            let pressed = await press("Filter downloads")
+            let pressed = await press("Filter Downloads")
             await settle { labelled("Images") != nil }
             return pressed && labelled("Images") != nil
         }
@@ -136,7 +136,7 @@ extension SelfTest {
             try? await Task.sleep(for: .seconds(1))
             var last: [NSRect] = []
             for _ in 0..<20 {
-                let pill = frame(labelled("Filter downloads"))
+                let pill = frame(labelled("Filter Downloads"))
                 let now = [pill, pill.flatMap { pill in fields(in: content).first { $0.minY < pill.midY && pill.midY < $0.maxY } }].compactMap { $0 }
                 if now.count == 2, now == last { return (now[0], now[1]) }
                 last = now
@@ -216,7 +216,7 @@ extension SelfTest {
                 "open after each click \(states), " + spammed.joined(separator: ", ") + ", " + scene)
             if labelled("Images") != nil { _ = await press("Close filters") }
             await settle { labelled("Images") == nil }
-            if value() != "All" { _ = await press("Filter downloads"); _ = await press("All") }
+            if value() != "All" { _ = await press("Filter Downloads"); _ = await press("All") }
             await settle { value() == "All" && labelled("Images") == nil }
         } else {
             record("library filter: the control and the search field beside it come to rest", false)
@@ -244,7 +244,7 @@ extension SelfTest {
         await settle { value() == ".png, .zip" }
         picked.append(value() ?? "none")
         // a kind keeps only the picked types its own files have
-        let narrowed = await press("Filter downloads"), images = await press("Images")
+        let narrowed = await press("Filter Downloads"), images = await press("Images")
         await settle { value() == "Images, .png" }
         picked.append("\(narrowed && images) \(value() ?? "none") \(listed().sorted())")
         _ = await open()
@@ -283,7 +283,7 @@ extension SelfTest {
             ("Name", kinds.sorted()), ("Name", kinds.sorted().reversed()), ("Size", kinds.reversed()), ("Size", kinds),
             ("Type", kinds.sorted()), ("Date Added", order()),
         ] {
-            let pressed = await press("Filter downloads"), chosen = await press("Sort by \(sort)")
+            let pressed = await press("Filter Downloads"), chosen = await press("Sort by \(sort)")
             await settle { order() == expected && labelled("Images") == nil }
             if !pressed || !chosen || order() != expected { orders.append("\(sort): opened \(pressed), chose \(chosen), lists \(order())") }
         }

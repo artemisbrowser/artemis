@@ -174,9 +174,9 @@ extension SelfTest {
         let rescued = GeckoSession.layout(.zen, folder: root.appending(path: rescue), name: "Zen", namespace: "lab/", theme: nil)
         let rescuedSpaces = rescued.spaces[0] ?? []
         record(
-            "import flow: an empty Zen session falls back to its newest backup; essential folders and Waterfox's Private container stay out",
+            "import flow: an empty Zen session falls back to its newest backup; essential folders stay out; a Zen container named Private stays",
             rescuedSpaces.map(\.name) == ["Work", "Play"] && rescuedSpaces.allSatisfy { $0.pinned.count == 1 }
-                && rescued.favourites.values.joined().count == 1 && rescued.containers.values.map(\.name) == ["Work"],
+                && rescued.favourites.values.joined().count == 1 && rescued.containers.values.map(\.name).sorted() == ["Private", "Work"],
             "\(rescuedSpaces.map { "\($0.name) \($0.pinned.count)" }) favourites \(rescued.favourites.values.joined().count) "
                 + "containers \(rescued.containers.values.map(\.name))")
         _ = database(
@@ -532,6 +532,13 @@ extension SelfTest {
                 && profile.history.entries.count == historyBefore && visits("https://often.example/")?.visitCount == 42
                 && "\(again.phase)".contains("already here"),
             "\(again.phase)")
+        if let bar = roots(chromeFolder).first { manager.closeFolder(bar) }
+        let back = await land(chrome, into: profile.id)
+        record(
+            "browser import: importing again brings a closed bookmarks folder back, with the folders inside it",
+            Set(hosts(chromeFolder)) == ["essay.example", "paper.example", "chrome-bar.example", "chrome-other.example"]
+                && Set(roots(chromeFolder).map(\.name)) == ["Bookmarks Bar", "Other Bookmarks"] && shelf.folders.count == foldersBefore,
+            "\(hosts(chromeFolder)), \(shelf.folders.count) folders, \(back.phase)")
 
         let zenRun = await land(zen, into: profile.id) { model in
             model.passwordFile = csv

@@ -6,11 +6,12 @@ import SwiftUI
 
 /// the Sidebar page's setting under the pointer, which the preview above the page acts out
 enum SidebarPreviewFocus: Equatable {
-    case layout, tabs, revealDelay, hoverArea, revealSpeed, switching, header, secondLine, tabCount
+    case layout, tabs, resizing, revealDelay, hoverArea, revealSpeed, switching, header, secondLine, tabCount
 
     var title: String {
         switch self {
         case .layout, .tabs: "Layout"
+        case .resizing: "Resizing"
         case .revealDelay, .hoverArea, .revealSpeed: "Reveal"
         case .switching, .header: "Spaces"
         case .secondLine, .tabCount: "Folders"
@@ -19,7 +20,7 @@ enum SidebarPreviewFocus: Equatable {
 
     var subtitle: String? {
         switch self {
-        case .layout: nil
+        case .layout, .resizing: nil
         case .tabs: "Tabs"
         case .revealDelay: "Delay"
         case .hoverArea: "Hover area"
@@ -159,10 +160,14 @@ struct SidebarLivePreview: View {
     var tabCount = FolderTabCount.count
     /// splits the page and acts out its focus instead
     var split: SplitStage?
+    @Environment(\.controlActiveState) private var activeState
     @State private var start = Date.now
     /// the staged window is always 1200 wide and takes the shape of the space it is given
     @State private var height = 740.0
     private var size: CGSize { CGSize(width: 1200, height: height) }
+    #if ARTEMIS_LAB
+        static var ticks = 0
+    #endif
 
     /// the tab bar and toolbar rows of the top layout
     private static let topBar = 4.0 + 36 + 8 + 36
@@ -185,7 +190,11 @@ struct SidebarLivePreview: View {
     var body: some View {
         GeometryReader { geo in
             let s = geo.size.width / size.width
-            TimelineView(.animation(paused: !focus.moves && split?.focus.moves != true)) { context in
+            // ticks only while its window is key
+            TimelineView(.animation(paused: activeState != .key || !focus.moves && split?.focus.moves != true)) { context in
+                #if ARTEMIS_LAB
+                    let _ = { Self.ticks += 1 }()
+                #endif
                 let t = context.date.timeIntervalSince(start)
                 let step = focus == .revealDelay || focus == .revealSpeed ? revealScript(t, size: size) : nil
                 let frame = split.map { splitScript($0, t: t) }

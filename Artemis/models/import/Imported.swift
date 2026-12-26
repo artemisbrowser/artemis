@@ -79,6 +79,8 @@ nonisolated struct ImportedLogin: Sendable {
 nonisolated struct ImportedCookies: Sendable {
     var cookies: [HTTPCookie] = []
     var rows = 0
+    /// the rows whose value the browser key seals, and those of them it opened
+    var sealed = 0
     var unsealed = 0
 }
 
@@ -87,6 +89,8 @@ nonisolated struct ImportedProfile: Sendable {
     var id: UUID
     /// stable within its browser: the folder name, store id or uuid the source uses
     var key: String
+    /// the profile whose key names the bookmarks folder, so a shared set keeps one id wherever it lands
+    var bookmarksKey: String? = nil
     var name: String
     var icon: String? = nil
     var isDefault = false
@@ -124,6 +128,10 @@ nonisolated struct ImportedProfile: Sendable {
     var unreadable: [String] = []
     /// sidebar rows with no web page, such as Arc's easels and notes, which stay behind
     var pageless = 0
+    /// what no reader brings, each with where it stays, as the sheet names it: "passkeys (the Passwords app keeps them)"
+    var notImported: [String] = []
+    /// how the import changes what the browser kept, one sentence each, as the sheet says it
+    var caveats: [String] = []
 }
 
 /// a site search the user made: its keyword, then ⇥, searches `template`, `{q}` standing for the query
@@ -159,31 +167,57 @@ nonisolated struct KeychainItem: Sendable, Equatable {
     var account: String?
 }
 
-nonisolated enum Family: Sendable { case arc, chromium, dia, duckDuckGo, gecko, nook, refrax, safari, orion, yab }
+nonisolated enum Family: Sendable { case arc, atelier, browsa, chromium, dia, duckDuckGo, gecko, kudium, nook, refrax, safari, orion, search, tacet, yab, zephium, zigzag }
 
 /// `exportOnly`: nothing is readable in place, only the files the browser's own Export menu writes
-nonisolated enum Wall: Sendable { case fullDiskAccess, notRunning, automationDenied, noWindow, noReply, exportOnly }
+nonisolated enum Wall: Sendable { case fullDiskAccess, exportOnly }
 
 nonisolated enum Locked: Sendable { case spaces, favourites, bookmarks, archive }
 
 nonisolated enum HistorySource: Sendable {
-    case chromium(URL), gecko(URL), safari(URL), orion(URL), safariExport(URL)
+    case chromium(URL), gecko(URL), safari(URL), orion(URL), safariExport(URL), ressac(URL)
     /// rows of `profile`, plus rows with no profile when `includeUnowned`
     case nook(URL, profile: UUID, includeUnowned: Bool)
-    /// rows of these spaces
-    case refrax(URL, spaces: [UUID])
+    /// rows of these spaces; with `excluding`, every row but theirs
+    case refrax(URL, spaces: [UUID], excluding: Bool)
+    /// a Search-format history.json: Yab's, Search's or a fork's
     case yab(URL)
+    case browsa(URL)
+    /// a Zigzag profile's History.sqlite
+    case zigzag(URL)
+    /// Tacet's history.sqlite
+    case tacet(URL)
+    /// a Zephium profile-<ULID>.sqlite
+    case zephium(URL)
+    /// an Atelier profile's history.json
+    case atelier(URL)
+    /// Kudium's browsing-history.json, one row per visit
+    case kudium(URL)
 }
 
 nonisolated enum CookieSource: Sendable {
     case chromium(URL), binary(URL), cookiePlist(URL)
+    /// several Chromium jars landing in one profile, in a fixed order that breaks ties
+    case chromiumMerged([URL])
+    /// a Search store's session cookies, `session-cookies-<store>.json`
+    case searchSession(URL)
     /// `container` 0 is the default; n is `userContextId=n`
     case gecko(URL, container: Int)
+
+    /// values sealed with the browser key
+    var sealed: Bool {
+        switch self {
+        case .chromium, .chromiumMerged: true
+        case .binary, .cookiePlist, .searchSession, .gecko: false
+        }
+    }
 }
 
 nonisolated enum LoginSource: Sendable {
     /// `Login Data` files, sealed with the browser key
     case chromium([URL])
+    /// Atelier's passwords/vault.bin, sealed whole with the browser key
+    case atelier(URL)
     /// a CSV already in hand
     case csv(URL)
     /// the browser exports a CSV; `hint` says where
@@ -191,6 +225,23 @@ nonisolated enum LoginSource: Sendable {
 }
 
 nonisolated enum Importers {
+    /// a row that won't read is passed over, as one bad row shouldn't cost its neighbours
+    struct Lossy<T: Decodable>: Decodable {
+        let value: T?
+        init(_ value: T?) { self.value = value }
+        init(from decoder: Decoder) { value = try? T(from: decoder) }
+    }
+
+    /// a hue in degrees at saturation and lightness 0.55, as the Browsa and Zigzag palettes paint
+    static func hsl(_ hue: Double, saturation: Double = 0.55, lightness l: Double = 0.55) -> RGBA {
+        let a = saturation * min(l, 1 - l)
+        func f(_ n: Double) -> Double {
+            let k = (n + hue / 30).truncatingRemainder(dividingBy: 12)
+            return l - a * max(-1, min(k - 3, 9 - k, 1))
+        }
+        return RGBA(f(0), f(8), f(4))
+    }
+
     /// newest first, per profile
     static let historyLimit = 4000
 
@@ -218,11 +269,13 @@ nonisolated enum Importers {
     }
 
     /// every browser with data under `home`; never touches the keychain or sends Apple Events
-    static func detect(home: URL) -> [ImportedBrowser] {
+    static func detect(home: URL, inContainers: Bool = true) -> [ImportedBrowser] {
         ArcImport.detect(home: home) + ChromiumImport.detect(home: home) + GeckoImport.detect(home: home)
             + SafariImport.detect(home: home)
             + OrionImport.detect(home: home) + NookImport.detect(home: home) + RefraxImport.detect(home: home)
-            + YabImport.detect(home: home) + duckDuckGo(home: home)
+            + YabImport.detect(home: home) + SearchImport.detect(home: home) + BrowsaImport.detect(home: home, inContainer: inContainers) + ZigzagImport.detect(home: home)
+            + TacetImport.detect(home: home) + ZephiumImport.detect(home: home) + AtelierImport.detect(home: home) + KudiumImport.detect(home: home)
+            + duckDuckGo(home: home)
     }
 
     /// DuckDuckGo, found by its app alone: its data sits sealed in its container
@@ -244,7 +297,7 @@ nonisolated enum Importers {
     static func unlock(_ browser: ImportedBrowser, key: Data) -> ImportedBrowser {
         switch browser.family {
         case .chromium, .dia: ChromiumImport.unlock(browser, key: key)
-        case .arc, .duckDuckGo, .gecko, .nook, .refrax, .safari, .orion, .yab: browser
+        case .arc, .atelier, .browsa, .duckDuckGo, .gecko, .kudium, .nook, .refrax, .safari, .orion, .search, .tacet, .yab, .zephium, .zigzag: browser
         }
     }
 
@@ -257,8 +310,15 @@ nonisolated enum Importers {
         case .orion(let file): OrionImport.history(file)
         case .nook(let store, let profile, let unowned):
             NookImport.history(store, profile: profile, includeUnowned: unowned)
-        case .refrax(let store, let spaces): RefraxImport.history(store, spaces: spaces)
+        case .refrax(let store, let spaces, let excluding): RefraxImport.history(store, spaces: spaces, excluding: excluding)
         case .yab(let file): YabImport.history(file) ?? []
+        case .browsa(let file): BrowsaImport.history(file) ?? []
+        case .zigzag(let file): ZigzagImport.history(file)
+        case .tacet(let file): TacetImport.history(file)
+        case .zephium(let file): ZephiumImport.history(file)
+        case .atelier(let file): AtelierImport.history(file)
+        case .kudium(let file): KudiumImport.history(file)
+        case .ressac(let file): GeckoSession.ressacHistory(file)
         }
     }
 
@@ -266,9 +326,11 @@ nonisolated enum Importers {
     static func cookies(_ source: CookieSource, key: Data?) -> ImportedCookies {
         switch source {
         case .chromium(let file): ChromiumData.cookies(file, key: key)
+        case .chromiumMerged(let files): ChromiumData.cookies(files, key: key)
         case .gecko(let file, let container): GeckoImport.cookies(file, container: container)
         case .binary(let file): ImportedCookies(cookies: BinaryCookies.read(file), rows: BinaryCookies.count(file))
         case .cookiePlist(let file): ImportedCookies(cookies: BinaryCookies.readPlist(file), rows: BinaryCookies.count(file))
+        case .searchSession(let file): SearchImport.sessionCookies(file)
         }
     }
 }

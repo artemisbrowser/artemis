@@ -22,8 +22,8 @@ enum PinnedSeparationKeep: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .pinnedStays: "Pinned tab stays — page splits off"
-        case .deviationStays: "Page stays pinned — original splits off"
+        case .pinnedStays: "Pinned tab stays, page separates"
+        case .deviationStays: "Page stays pinned, original separates"
         }
     }
 }
@@ -44,10 +44,10 @@ enum PinnedSeparationDestination: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .pinnedAbove: "Pinned — above the original"
-        case .pinnedBelow: "Pinned — below the original"
-        case .todayTop: "Today — top"
-        case .todayBottom: "Today — bottom"
+        case .pinnedAbove: "Pinned, above the original"
+        case .pinnedBelow: "Pinned, below the original"
+        case .todayTop: "Unpinned, top"
+        case .todayBottom: "Unpinned, bottom"
         }
     }
 }

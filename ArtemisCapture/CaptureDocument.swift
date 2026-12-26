@@ -391,7 +391,7 @@ final class CaptureDocument {
             revision += 1
             guard state.look.brightness != oldValue.look.brightness || state.look.contrast != oldValue.look.contrast else { return }
             source = Self.toned(base, state.look)
-            patches = [:]
+            (patches, matched) = ([:], nil)
         }
     }
     /// measurements read in pixels, not points
@@ -401,6 +401,8 @@ final class CaptureDocument {
     /// the tag of the change on top of `history`: a run of changes with one tag is one undo step
     @ObservationIgnored private var merging: String?
     @ObservationIgnored private var patches: [String: CGImage] = [:]
+    /// `source` in a screen's colour space, so drawing it to that screen converts nothing; dropped when `source` changes
+    @ObservationIgnored var matched: CGImage?
 
     init(base: CGImage, scale: CGFloat = 2) {
         self.base = base
@@ -532,7 +534,7 @@ final class CaptureDocument {
 
     // MARK: - Drawing
 
-    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    nonisolated private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
     private static let filters = CIContext(options: [.workingColorSpace: sRGB])
 
     private static func toned(_ image: CGImage, _ look: CaptureLook) -> CGImage {
@@ -543,7 +545,7 @@ final class CaptureDocument {
         return filters.createCGImage(output, from: input.extent, format: .RGBA8, colorSpace: sRGB) ?? image
     }
 
-    private static func bitmap(_ width: Int, _ height: Int) -> CGContext? {
+    nonisolated private static func bitmap(_ width: Int, _ height: Int) -> CGContext? {
         CGContext(
             data: nil, width: max(1, width), height: max(1, height), bitsPerComponent: 8, bytesPerRow: 0, space: sRGB,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -638,23 +640,32 @@ final class CaptureDocument {
         return made
     }
 
-    /// draws the capture as it leaves into a context whose origin is the output's top-left corner with y
-    /// running down, one output pixel a unit. `dirty` (output pixels) skips what lies outside it;
-    /// `marks` stands in for the document's own while one is being dragged; `dressed` false leaves out the look
-    func draw(in context: CGContext, dirty: CGRect? = nil, marks shown: [CaptureMark]? = nil, dressed: Bool = true) {
-        let marks = shown ?? self.marks, unit = unit, frame = frame
-        let pad = (look.padding * scale).rounded(), out = CGRect(origin: .zero, size: outputSize)
+    /// `image` converted to `space`: the very pixels a draw of it into `space` makes
+    @concurrent static func matched(_ image: CGImage, to space: CGColorSpace?) async -> CGImage? {
+        guard let space, image.colorSpace != space,
+            let context = CGContext(
+                data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return context.makeImage()
+    }
+
+    /// the look's backdrop and the card's shadow around a frame of `frame` pixels, into a context laid out as `draw`'s
+    nonisolated private static func dress(_ context: CGContext, look: CaptureLook, frame: CGSize, scale: CGFloat) {
+        let pad = (look.padding * scale).rounded()
+        let out = CGRect(x: 0, y: 0, width: frame.width + pad * 2, height: frame.height + pad * 2)
         let card = CGRect(x: pad, y: pad, width: frame.width, height: frame.height)
-        let radius = dressed ? min(look.corner * scale, card.width / 2, card.height / 2) : 0
-        if dressed, let colors = look.fill?.map({ CGColor(srgbRed: $0[0], green: $0[1], blue: $0[2], alpha: 1) }),
-            let gradient = CGGradient(colorsSpace: Self.sRGB, colors: colors as CFArray, locations: nil)
+        let radius = min(look.corner * scale, card.width / 2, card.height / 2)
+        if let colors = look.fill?.map({ CGColor(srgbRed: $0[0], green: $0[1], blue: $0[2], alpha: 1) }),
+            let gradient = CGGradient(colorsSpace: sRGB, colors: colors as CFArray, locations: nil)
         {
             context.saveGState()
             context.clip(to: out)
             context.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: out.maxX, y: out.maxY), options: [])
             context.restoreGState()
         }
-        if dressed, look.shadow > 0, pad > 0 {
+        if look.shadow > 0, pad > 0 {
             // drawn as rings so it is the same at any zoom; each ring leaves out the middle the capture covers
             let spread = min(pad, 20 * scale), rings = 14, covered = card.insetBy(dx: radius, dy: radius)
             context.setFillColor(CGColor(gray: 0, alpha: 0.5 * look.shadow / Double(rings)))
@@ -666,6 +677,30 @@ final class CaptureDocument {
                 context.fillPath(using: .evenOdd)
             }
         }
+    }
+
+    /// `dress` alone, laid out as `render` lays out a whole capture
+    @concurrent private static func backdrop(_ look: CaptureLook, frame: CGSize, scale: CGFloat) async -> CGImage? {
+        let pad = (look.padding * scale).rounded()
+        guard let context = bitmap(Int(frame.width + pad * 2), Int(frame.height + pad * 2)) else { return nil }
+        context.translateBy(x: 0, y: frame.height + pad * 2)
+        context.scaleBy(x: 1, y: -1)
+        dress(context, look: look, frame: frame, scale: scale)
+        return context.makeImage()
+    }
+
+    /// draws the capture as it leaves, origin at the output's top-left, y down, one output pixel a unit; `dirty` (output
+    /// pixels) skips what lies outside it; `marks` stand in while one is dragged; `dressed` false leaves out the look,
+    /// `bare` only its backdrop and shadow; `screen`, the colour space drawn to, picks `matched` when it is in it
+    func draw(
+        in context: CGContext, dirty: CGRect? = nil, marks shown: [CaptureMark]? = nil, dressed: Bool = true, bare: Bool = false,
+        screen: CGColorSpace? = nil
+    ) {
+        let marks = shown ?? self.marks, unit = unit, frame = frame
+        let pad = (look.padding * scale).rounded()
+        let card = CGRect(x: pad, y: pad, width: frame.width, height: frame.height)
+        let radius = dressed ? min(look.corner * scale, card.width / 2, card.height / 2) : 0
+        if dressed, !bare { Self.dress(context, look: look, frame: frame.size, scale: scale) }
         context.saveGState()
         defer { context.restoreGState() }
         context.addPath(CGPath(roundedRect: card, cornerWidth: radius, cornerHeight: radius, transform: nil))
@@ -673,7 +708,8 @@ final class CaptureDocument {
         context.translateBy(x: origin.x, y: origin.y)
         let seen = (dirty?.offsetBy(dx: -origin.x, dy: -origin.y).intersection(frame) ?? frame).integral.intersection(frame)
         guard !seen.isEmpty else { return }
-        if let piece = source.cropping(to: seen) { Self.place(piece, in: seen, of: context) }
+        let base = matched.flatMap { $0.colorSpace == screen ? $0 : nil } ?? source
+        if let piece = base.cropping(to: seen) { Self.place(piece, in: seen, of: context) }
 
         let whole = CGRect(origin: .zero, size: size)
         for mark in marks where mark.kind.isPatch {
@@ -852,10 +888,12 @@ final class CaptureDocument {
     }
 
     /// the capture as it will be copied and saved: marks flattened in, cut to the crop, dressed in the look.
-    /// `region` (base pixels) renders only that part, undressed, and of it only what is inside `outline`
-    func render(region: CGRect? = nil, outline: [CGPoint] = []) -> CGImage? {
+    /// `region` (base pixels) renders only that part, undressed, and of it only what is inside `outline`;
+    /// `backdrop`, for a whole capture, is the look's backdrop and shadow, drawn already
+    func render(region: CGRect? = nil, outline: [CGPoint] = [], backdrop: CGImage? = nil) -> CGImage? {
         let part = region.map { $0.integral.intersection(frame).offsetBy(dx: origin.x, dy: origin.y) } ?? CGRect(origin: .zero, size: outputSize)
         guard part.width >= 1, part.height >= 1, let context = Self.bitmap(Int(part.width), Int(part.height)) else { return nil }
+        if let backdrop { context.draw(backdrop, in: CGRect(origin: .zero, size: part.size)) }
         context.translateBy(x: 0, y: part.height)
         context.scaleBy(x: 1, y: -1)
         context.translateBy(x: -part.minX, y: -part.minY)
@@ -863,7 +901,15 @@ final class CaptureDocument {
             context.addPath(cut)
             context.clip()
         }
-        draw(in: context, dirty: part, dressed: region == nil)
+        draw(in: context, dirty: part, dressed: region == nil, bare: backdrop != nil)
         return context.makeImage()
+    }
+
+    /// `render`, with a whole capture's backdrop and shadow drawn off the main thread
+    func rendered(region: CGRect? = nil, outline: [CGPoint] = []) async -> CGImage? {
+        let (look, size) = (look, frame.size)
+        guard region == nil, look.fill != nil || look.shadow > 0 else { return render(region: region, outline: outline) }
+        let backdrop = await Self.backdrop(look, frame: size, scale: scale)
+        return render(backdrop: look == self.look && size == frame.size ? backdrop : nil)
     }
 }

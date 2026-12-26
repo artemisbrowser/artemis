@@ -115,6 +115,7 @@ struct SettingsSearchField: View {
             field.sendsSearchStringImmediately = true
             field.target = context.coordinator
             field.action = #selector(Coordinator.changed)
+            field.delegate = context.coordinator
             return field
         }
 
@@ -126,10 +127,13 @@ struct SettingsSearchField: View {
 
         func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
 
-        final class Coordinator: NSObject {
+        final class Coordinator: NSObject, NSSearchFieldDelegate {
             var text: Binding<String>
             init(text: Binding<String>) { self.text = text }
             @objc func changed(_ field: NSSearchField) { text.wrappedValue = field.stringValue }
+
+            /// the action comes later than the letter: a redraw in between would write the old text back over it
+            func controlTextDidChange(_ note: Notification) { (note.object as? NSSearchField).map(changed) }
         }
     }
 }

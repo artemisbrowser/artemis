@@ -41,16 +41,27 @@ extension SelfTest {
         guard let staged = try? await ExtensionInstaller.install(from: v2),
             (try? ExtensionInstaller.stage(staged, for: ext.id)) != nil
         else { return record(name, false, "v2 not staged") }
-        guard let (old, mark) = await strandWorker(ext) else { return record(name, false, "first launch") }
+        guard var (old, mark) = await strandWorker(ext) else { return record(name, false, "first launch") }
+        let wake = manager.tabManager?.newTab(url: URL(string: "https://workerrelaunch.selftest.example/wake")!, select: false)
+        await settle(.seconds(20)) { !ext.context(in: Profile.defaultID).isLoaded }
+        // a WebKit that runs the woken worker in a fresh process gets the relaunch driven, waiting on a stand-in process
+        let linger = Process()
+        defer { if linger.isRunning { linger.terminate() } }
+        let driven = ext.context(in: Profile.defaultID).isLoaded
+        if driven {
+            linger.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            linger.arguments = ["4"]
+            guard (try? linger.run()) != nil, manager.relaunchForTesting(ext, waitingOn: linger.processIdentifier)
+            else { return record(name, false, "driven: no stand-in process") }
+            old = linger.processIdentifier
+        }
+        let stranded = !ext.context(in: Profile.defaultID).isLoaded
         // the update sits between packages until the relaunch's own wait for the old process is over
-        manager.updateHoldForTesting = {
+        manager.updateHoldForTesting = { [old] in
             await settle(.seconds(25)) { kill(old, 0) != 0 }
             try? await Task.sleep(for: .seconds(1))
         }
         defer { manager.updateHoldForTesting = nil }
-        let wake = manager.tabManager?.newTab(url: URL(string: "https://workerrelaunch.selftest.example/wake")!, select: false)
-        await settle(.seconds(20)) { !ext.context(in: Profile.defaultID).isLoaded }
-        let stranded = !ext.context(in: Profile.defaultID).isLoaded
         let outcome = await manager.update(ext)
         let next = manager.installed.first { $0.id == ext.id }
         await settle(.seconds(20)) { relaunchHeard(mark, "ready", version: "2.0") }
@@ -62,7 +73,7 @@ extension SelfTest {
         let nextRuns = next.map { $0 !== ext && $0.contexts[Profile.defaultID]?.isLoaded == true } ?? false
         let ready = relaunchHeard(mark, "ready", version: "2.0"), answered = relaunchHeard(asked, "created")
         record(name, stranded && outcome == .updated && nextRuns && !oldRuns && ready && answered,
-            "stranded \(stranded) \(outcome) new runs \(nextRuns) old runs \(oldRuns) v2 ready \(ready) answered \(answered)")
+            "\(driven ? "driven" : "WebKit stranded") stranded \(stranded) \(outcome) new runs \(nextRuns) old runs \(oldRuns) v2 ready \(ready) answered \(answered)")
     }
 
     /// `ext` switched on, then off and on with its background process held stopped; returns once WebKit has

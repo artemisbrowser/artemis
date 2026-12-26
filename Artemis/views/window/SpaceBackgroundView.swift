@@ -66,11 +66,11 @@ struct SpaceBackdrop: View, Animatable {
         target = position
     }
 
-    // `withAnimation` interpolates only animatable data: exposing `position`
-    // re-runs `body` per frame of a click switch instead of jumping to the end
+    // only the shared frost follows `position` per frame, so without a glass space nothing is animatable and
+    // `body` runs once per switch; with one, it re-runs per frame of a click switch instead of jumping to the end
     var animatableData: Double {
-        get { position }
-        set { position = newValue }
+        get { spaces.contains { $0.appearance.fill == .glass } ? position : 0 }
+        set { if spaces.contains(where: { $0.appearance.fill == .glass }) { position = newValue } }
     }
 
     var body: some View {
@@ -110,8 +110,7 @@ struct SpaceBackdrop: View, Animatable {
                 sidebarPinned: sidebarPinned, overPage: overPage, edge: glassInvolved)
                 .opacity(glassShown ? 1 : 0)
 
-            BackdropLayers(
-                spaces: spaces, position: min(max(target, 0), Double(max(spaces.count - 1, 0))), reports: !overPage)
+            BackdropLayers(spaces: spaces, position: target, reports: !overPage)
         }
         .ignoresSafeArea()
     }
@@ -156,6 +155,8 @@ private struct BackdropLayers: NSViewRepresentable {
 
     func makeNSView(context: Context) -> BackdropLayersView {
         let view = BackdropLayersView()
+        view.manager = context.environment[TabManager.self]
+        view.manager?.backdropLayers.add(view)
         #if ARTEMIS_LAB
             if reports, Bench.isRequested { Bench.backdropShown = { [weak view] in view?.presentedPosition } }
         #endif
@@ -163,16 +164,40 @@ private struct BackdropLayers: NSViewRepresentable {
     }
 
     func updateNSView(_ view: BackdropLayersView, context: Context) {
-        view.update(spaces: spaces, position: position, animation: context.transaction.animation)
+        // read here, not passed in: only this read brings a call when a swipe lands on the `position` last passed
+        view.update(
+            spaces: spaces, position: view.manager?.colourPosition ?? position, animation: context.transaction.animation)
     }
 }
 
-private final class BackdropLayersView: NSView {
+extension CABasicAnimation {
+    /// a fade of `keyPath` that runs in step with the backdrop's under the same SwiftUI `animation`
+    static func spaceFade(_ keyPath: String, under animation: Animation?) -> CABasicAnimation {
+        let eased =
+            animation == Motion.spaceColorSettle ? Motion.spaceColorSettleDuration
+            : animation == Motion.swipeColourSettle ? Motion.carouselSnap.duration
+            : animation == Motion.swipeAhead ? Motion.swipeAheadDuration : nil
+        let fade = CABasicAnimation(keyPath: keyPath)
+        // Core Animation reads a duration of 0 as its default, a quarter of a second
+        fade.duration = max(eased ?? UserDefaults.standard.object(forKey: "spaceTransitionDuration") as? Double ?? 0.2, 0.001)
+        // the render server can draw a frame timed just before the fade begins
+        fade.fillMode = .backwards
+        fade.timingFunction = CAMediaTimingFunction(
+            name: animation == Motion.swipeAhead ? .linear : eased != nil ? .easeOut : .easeInEaseOut)
+        return fade
+    }
+}
+
+private final class BackdropLayersView: NSView, CarouselFollower {
+    weak var manager: TabManager?
     private var hosts: [Space.ID: NSHostingView<SpaceBackgroundView>] = [:]
     private var spaces: [Space] = []
+    /// which of `spaces` are glass, as the opacities last had it
+    private var glass: [Bool] = []
     private var shown: Double?
-    /// the lower space of the pair the last move crossed
+    /// the lower space of the pair the last move crossed, and whether glass had a part in it
     private var floor = 0
+    private var frosted = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -185,10 +210,46 @@ private final class BackdropLayersView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     var presentedPosition: Double? {
-        guard let next = spaces.indices.contains(floor + 1) ? hosts[spaces[floor + 1].id]?.layer : nil else {
-            return shown
+        if frosted {
+            return spaces.indices.contains(floor + 1) ? Double(floor) + drawnOpacity(of: spaces[floor + 1]) : shown
         }
-        return Double(floor) + Double(next.presentation()?.opacity ?? next.opacity)
+        let shares = shares(at: drawnOpacity)
+        return spaces.enumerated().reduce(0) { $0 + Double($1.offset) * (shares[$1.element.id] ?? 0) }
+    }
+
+    private func drawnOpacity(of space: Space) -> Double {
+        guard let layer = hosts[space.id]?.layer else { return 0 }
+        let runs = ["fade", "carry"].compactMap { layer.animation(forKey: $0) as? CAKeyframeAnimation }.first
+        // `presentation()` is a commit behind: what this turn set is at its new value, or where its fade begins
+        if let runs, runs.beginTime == 0, let first = runs.values?.first as? Double { return Double(layer.opacity) + first }
+        return min(max(Double((runs == nil ? layer : layer.presentation() ?? layer).opacity), 0), 1)
+    }
+
+    private func setOpacity(of space: Space) -> Double { Double(hosts[space.id]?.layer?.opacity ?? 0) }
+
+    /// how much of the window is seen in each space's colour, without glass, where the layers are at `opacity`
+    private func shares(at opacity: (Space) -> Double) -> [Space.ID: Double] {
+        var shares: [Space.ID: Double] = [:], left = 1.0
+        for space in spaces.reversed() {
+            let drawn = opacity(space)
+            shares[space.id] = left * drawn
+            left *= 1 - drawn
+        }
+        return shares
+    }
+
+    func follow(_ position: Double) { move(to: position, animation: nil) }
+    func settle(to position: Double, snaps: Bool) {
+        move(to: position, animation: snaps ? Motion.swipeColourSettle : .easeInOut)
+    }
+
+    func runAhead(to position: Double) { move(to: position, animation: Motion.swipeAhead) }
+
+    func carry(to position: Double) {
+        let shares = shares(at: drawnOpacity), drawn = spaces.map(drawnOpacity)
+        follow(position)
+        hosts.values.forEach { $0.layer?.removeAnimation(forKey: "fade") }
+        run("carry", along: frosted ? zip(drawn, spaces.map(setOpacity)).map { [$0, $1] } : evenPaths(from: shares), on: .carry())
     }
 
     func update(spaces: [Space], position: Double, animation: Animation?) {
@@ -214,39 +275,83 @@ private final class BackdropLayersView: NSView {
             addSubview(host)
             hosts[space.id] = host
         }
-        let membersChanged = self.spaces.map(\.id) != spaces.map(\.id)
-        let start = membersChanged ? position : presentedPosition ?? position
-        self.spaces = spaces
-        guard shown != position || membersChanged else { return }
+        let glass = spaces.map { $0.appearance.fill == .glass }
+        let moved = self.spaces.map(\.id) != spaces.map(\.id)
+        // a jump's order begins or ends under a fade: each colour goes on from the share it has
+        let shares = moved && Set(self.spaces.map(\.id)) == ids && !glass.contains(true) ? shares(at: drawnOpacity) : nil
+        if moved || self.glass != glass { shown = nil }
+        (self.spaces, self.glass) = (spaces, glass)
+        move(to: position, animation: animation, from: shares)
+    }
+
+    /// `drawn` is what the window shows of each colour, where the order has just changed
+    private func move(to position: Double, animation: Animation?, from drawn: [Space.ID: Double]? = nil) {
+        let position = min(max(position, 0), Double(max(spaces.count - 1, 0)))
+        guard shown != position else { return }
+        let start = animation == nil || shown == nil ? position : presentedPosition ?? position
         shown = position
-        // the move's pair sets the rule at once; only the pair fades
-        let animated = animation != nil && start != position && abs(start - position) <= 1
-        floor = Int((animated ? min(start, position) : position).rounded(.down))
-        let glass = [floor, floor + 1].contains { spaces.indices.contains($0) && spaces[$0].appearance.fill == .glass }
-        let settle = animation == Motion.spaceColorSettle
-        let duration =
-            settle ? Motion.spaceColorSettleDuration
-            : UserDefaults.standard.object(forKey: "spaceTransitionDuration") as? Double ?? 0.2
-        func opacity(_ index: Int, at p: Double) -> Float {
-            Float(SpaceBackdrop.layerOpacity(
-                index: index, floor: floor, frac: min(max(p - Double(floor), 0), 1), glassInvolved: glass))
+        func hasGlass(_ range: ClosedRange<Int>) -> Bool { range.contains { glass.indices.contains($0) && glass[$0] } }
+        let low = Int(min(start, position).rounded(.down)), inPair = abs(start - position) <= 1
+        let passesGlass = hasGlass(low...Int(max(start, position).rounded(.up)))
+        // SwiftUI drops a glass space's frost once the position leaves its pair: only colours fade further than that
+        let fades = drawn != nil || start != position && (inPair || !passesGlass)
+        floor = inPair ? low : Int(position.rounded(.down))
+        frosted = (inPair || passesGlass) && hasGlass(floor...floor + 1)
+        func opacity(_ index: Int, at p: Double) -> Double {
+            SpaceBackdrop.layerOpacity(
+                index: index, floor: floor, frac: min(max(p - Double(floor), 0), 1), glassInvolved: frosted)
         }
+        let shares = fades ? drawn ?? shares(at: drawnOpacity) : [:]
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, space) in spaces.enumerated() {
             guard let layer = hosts[space.id]?.layer else { continue }
-            let from = opacity(index, at: start), to = opacity(index, at: position)
             layer.removeAnimation(forKey: "fade")
-            layer.opacity = to
-            guard animated, from != to else { continue }
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = from
-            fade.toValue = to
-            fade.duration = duration
-            fade.timingFunction = CAMediaTimingFunction(name: settle ? .easeOut : .easeInEaseOut)
-            layer.add(fade, forKey: "fade")
+            if animation != nil { layer.removeAnimation(forKey: "carry") }
+            layer.opacity = Float(opacity(index, at: position))
+        }
+        if fades {
+            run(animation == nil ? "carry" : "fade",
+                along: frosted ? spaces.indices.map { [opacity($0, at: start), opacity($0, at: position)] } : evenPaths(from: shares),
+                on: animation == nil ? .carry() : .spaceFade("opacity", under: animation))
         }
         CATransaction.commit()
+    }
+
+    /// the opacities that take each colour's share of the window evenly from `drawn` to what the layers are set to:
+    /// only the colour they go to shows more on the way
+    private func evenPaths(from drawn: [Space.ID: Double]) -> [[Double]] {
+        // a colour on its way to hide all others counts as almost whole, so the one it hides next changes over the fade,
+        // not at its end; one that hides them already, and those further down, stay whole and out of the blend
+        let top = spaces.last { setOpacity(of: $0) >= 1 }?.id
+        let goal = shares { $0.id == top && (drawn[$0.id] ?? 0) < 0.999 ? 0.98 : setOpacity(of: $0) }
+        var paths = spaces.map { _ in [Double]() }
+        for step in 0..<16 {
+            let t = max(Double(step) / 16, 0.001)
+            var seen = 0.0
+            for (index, space) in spaces.enumerated() {
+                let share = (drawn[space.id] ?? 0) * (1 - t) + (goal[space.id] ?? 0) * t
+                seen += share
+                paths[index].append(seen > 0 ? share / seen : 1)
+            }
+        }
+        return zip(paths, spaces).map { $0 + [setOpacity(of: $1)] }
+    }
+
+    /// each layer through its opacities in `paths` at `curve`'s pace, on top of what it is set to meanwhile
+    private func run(_ key: String, along paths: [[Double]], on curve: CABasicAnimation) {
+        for (space, path) in zip(spaces, paths) {
+            guard let layer = hosts[space.id]?.layer else { continue }
+            layer.removeAnimation(forKey: key)
+            let gaps = path.map { $0 - Double(layer.opacity) }
+            guard gaps.contains(where: { abs($0) > 0.001 }) else { continue }
+            let fade = CAKeyframeAnimation(keyPath: "opacity")
+            fade.values = gaps
+            fade.isAdditive = true
+            fade.fillMode = .backwards
+            (fade.duration, fade.timingFunction) = (curve.duration, curve.timingFunction)
+            layer.add(fade, forKey: key)
+        }
     }
 }
 

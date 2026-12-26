@@ -49,6 +49,8 @@ struct CardVaultPanel: View {
     @Environment(\.controlActiveState) private var activeState
     @State private var query = ""
     @State private var opened: Opened?
+    /// the row whose unlock is under way; one that ends after another click, or the panel's close, opens nothing
+    @State private var opening: UUID?
     @State private var editing: SavedCard?
     @State private var isRevealed = false
     @State private var note: String?
@@ -88,7 +90,7 @@ struct CardVaultPanel: View {
             try? await Task.sleep(for: .seconds(2.5))
             if !Task.isCancelled { note = nil }
         }
-        .onDisappear { opened = nil }
+        .onDisappear { (opened, opening) = (nil, nil) }
     }
 
     private var list: some View {
@@ -164,7 +166,7 @@ struct CardVaultPanel: View {
             HStack {
                 Button(isRevealed ? "Hide" : "Reveal") { isRevealed.toggle() }
                 Button("Edit…") {
-                    self.opened = nil
+                    (self.opened, opening) = (nil, nil)
                     editing = card
                 }
                 Spacer()
@@ -207,17 +209,19 @@ struct CardVaultPanel: View {
     }
 
     private func toggle(_ card: SavedCard) {
+        let attempt = UUID()
+        opening = attempt
         guard opened?.card.id != card.id else { return opened = nil }
         Task {
-            guard await OwnerUnlock.authenticate(.cards, "see your \(card.label)"),
-                let number = AutofillStore.shared.number(for: card)
-            else { return }
-            opened = Opened(card: card, number: number, code: AutofillStore.shared.securityCode(for: card))
+            guard await OwnerUnlock.authenticate(.cards, "see your \(card.label)"), opening == attempt else { return }
+            let (number, code) = await AutofillStore.shared.secrets(for: card, withCode: true)
+            guard opening == attempt, let number else { return }
+            opened = Opened(card: card, number: number, code: code)
         }
     }
 
     private func add() {
-        opened = nil
+        (opened, opening) = (nil, nil)
         editing = SavedCard(
             expiryMonth: 1, expiryYear: Calendar.current.component(.year, from: Date()), brand: .other, last4: "",
             profileID: PasswordStore.stored(tab.loginProfile))

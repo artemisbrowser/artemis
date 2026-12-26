@@ -117,9 +117,9 @@ extension BrowserTab {
         return context.makeImage()
     }
 
-    /// `image` as a PNG, scaled down to at most `side` pixels a side
-    @concurrent nonisolated static func png(_ image: CGImage, side: Int) async -> Data? {
-        let scale = min(1, CGFloat(side) / CGFloat(max(image.width, image.height)))
+    /// `image` as a PNG, scaled down to at most `side` pixels a side and `pixels` in all
+    @concurrent nonisolated static func png(_ image: CGImage, side: Int, pixels: Int) async -> Data? {
+        let scale = min(1, CGFloat(side) / CGFloat(max(image.width, image.height)), (CGFloat(pixels) / CGFloat(image.width * image.height)).squareRoot())
         var image = image
         if scale < 1, let context = CGContext(
             data: nil, width: max(1, Int(CGFloat(image.width) * scale)), height: max(1, Int(CGFloat(image.height) * scale)),
@@ -171,13 +171,13 @@ nonisolated enum CaptureLibrary {
     private static let whereFroms = "com.apple.metadata:kMDItemWhereFroms"
     private static let screenCapture = "com.apple.metadata:kMDItemIsScreenCapture"
 
-    /// an unused PNG path in `directory` named after `title`
-    static func freshFile(named title: String, in directory: URL = folder) -> URL {
+    /// an unused PNG path in `directory` named after `title`, and none of `taken`
+    static func freshFile(named title: String, in directory: URL = folder, besides taken: Set<URL> = []) -> URL {
         var units = 0
         let name = String(
             title.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
                 .trimmingCharacters(in: CharacterSet(charactersIn: ". ")).prefix { units += $0.utf16.count; return units <= 120 })
-        return DownloadItem.uniqueURL(for: directory.appendingPathComponent("\(name.isEmpty ? "Capture" : name).png"))
+        return DownloadItem.uniqueURL(for: directory.appendingPathComponent("\(name.isEmpty ? "Capture" : name).png"), besides: taken)
     }
 
     /// the clipboard captures are copied to; a test run swaps in its own
@@ -248,5 +248,35 @@ nonisolated enum CaptureLibrary {
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: side,
                 kCGImageSourceCreateThumbnailWithTransform: true,
             ] as CFDictionary)
+    }
+}
+
+/// the space each capture was taken in, by file name, in a file beside the Captures folder
+@MainActor enum CaptureSpaces {
+    /// names whose file has gone are dropped as it is first read, before this run names a capture
+    private static var spaces = (AppStorageLocation.loadRows([String: UUID].self, from: file) ?? [:]).filter {
+        FileManager.default.fileExists(atPath: CaptureLibrary.folder.appendingPathComponent($0.key).path)
+    }
+    private static let file = AppStorageLocation.file("capture-spaces.json")
+
+    /// nil drops what the name stood for before
+    static func note(_ capture: URL, in space: UUID?) {
+        guard spaces[capture.lastPathComponent] != space else { return }
+        spaces[capture.lastPathComponent] = space
+        AppStorageLocation.writeDurable(encoding: spaces, to: file)
+    }
+
+    /// deleting `space` takes the lock off a capture that is still on disk
+    static func hides(with space: Space) -> Bool {
+        space.requiresUnlock
+            && spaces.contains { $0.value == space.id && FileManager.default.fileExists(atPath: CaptureLibrary.folder.appendingPathComponent($0.key).path) }
+    }
+
+    /// `captures` less those taken in a space that is locked right now
+    static func unlocked(_ captures: [CaptureFile]) -> [CaptureFile] {
+        let locked = SpaceLock.shared.lockedIDs
+        return captures.filter { capture in
+            capture.isScreenshot || spaces[capture.url.lastPathComponent].map(locked.contains) != true
+        }
     }
 }

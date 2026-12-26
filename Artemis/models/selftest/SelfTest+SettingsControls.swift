@@ -70,6 +70,14 @@ extension SelfTest {
         record(
             "settings: a slider whose snap is over a twentieth of its range still steps down",
             halves.count == 1 && box.value == 150, "\(halves.count) sliders, 200 → \(box.value)")
+
+        func plain(_ address: String) -> Bool {
+            IntelligenceEngine(id: UUID(), name: "", baseURL: URL(string: address)!, model: "", wordBudget: 1500).isUnencrypted
+        }
+        record(
+            "settings: an engine reached over plain http is marked unencrypted, unless it is on this Mac",
+            plain("http://api.selftest.example/v1") && plain("http://192.168.1.20:11434/v1") && !plain("http://localhost:11434/v1")
+                && !plain("https://api.selftest.example/v1") && !plain("HTTPS://api.selftest.example/v1"))
     }
 
     /// the Intelligence page drawn with "Icon ideas" off, then on: its switch's frame in each, and the box

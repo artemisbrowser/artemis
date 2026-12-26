@@ -887,6 +887,122 @@ describe("signature grouping", () => {
     assert.ok(body.indexOf("Crashed thread") < body.indexOf("Crash report"));
   });
 
+  // a hang is marked per-thread but sampled like CPU and disk writes: outermost frame first
+  for (const [summary, perThread] of [
+    ["cpu exception: 90 secs", false],
+    ["hang: 2 secs", true],
+  ])
+    test(`a ${summary.split(":")[0]} shows its heaviest path down to the innermost frames`, async () => {
+      const report = crashReport("100");
+      const chain = (name, depth, samples, leaf) => {
+        let frame = { binaryName: leaf, offsetIntoBinaryTextSegment: 1, sampleCount: samples };
+        for (let i = 0; i < depth; i++)
+          frame = {
+            binaryName: name,
+            offsetIntoBinaryTextSegment: i,
+            sampleCount: samples,
+            subFrames: [frame],
+          };
+        return frame;
+      };
+      const busy = chain("SwiftUI", 120, 9, "Hot");
+      const idle = chain("AppKit", 3, 2, "Cold");
+      report.crashes[0].summary = summary;
+      report.crashes[0].payload = {
+        callStackTree: {
+          callStackPerThread: perThread,
+          callStacks: [
+            { callStackRootFrames: [chain("Other", 2, 3, "Elsewhere")] },
+            {
+              threadAttributed: perThread,
+              callStackRootFrames: [
+                { binaryName: "dyld", offsetIntoBinaryTextSegment: 5, sampleCount: 11, subFrames: [idle, busy] },
+              ],
+            },
+          ],
+        },
+      };
+      assert.equal((await post(report)).status, 201);
+      const { body } = gh.issues[0];
+      const shown = body
+        .match(/<summary>Heaviest path<\/summary>\n\n```\n([^`]*)```/)?.[1]
+        .trim()
+        .split("\n");
+      assert.equal(shown?.length, 100);
+      assert.equal(shown.at(-1), "Hot +1");
+      assert.ok(!body.includes("Crashed thread"));
+    });
+
+  test("a cpu exception weighs every branch holding 1% of its samples, and its report still parses", async () => {
+    const report = crashReport("100");
+    const chain = (name, depth, samples, leaf) => {
+      let frame = { binaryName: leaf, binaryUUID: `${leaf}-uuid`, offsetIntoBinaryTextSegment: 1, sampleCount: samples };
+      for (let i = 0; i < depth; i++)
+        frame = { binaryName: name, offsetIntoBinaryTextSegment: i, sampleCount: samples, subFrames: [frame] };
+      return frame;
+    };
+    report.crashes[0].summary = "cpu exception: 90 secs";
+    report.crashes[0].payload = {
+      diagnosticMetaData: { appVersion: "1.2" },
+      callStackTree: {
+        callStacks: [
+          {
+            callStackRootFrames: [
+              {
+                binaryName: "dyld",
+                offsetIntoBinaryTextSegment: 5,
+                sampleCount: 200,
+                subFrames: [chain("SwiftUI", 400, 150, "Hot"), chain("AppKit", 3, 49, "Warm"), chain("Foundation", 2, 1, "Cold")],
+              },
+            ],
+          },
+          { callStackRootFrames: [chain("Idle", 2, 1, "Idle")] },
+          { callStackRootFrames: [{ binaryName: "x\n0 99 Forged +1", binaryUUID: { toString: 1 }, offsetIntoBinaryTextSegment: 2, sampleCount: 3 }] },
+        ],
+      },
+    };
+    assert.equal((await post(report)).status, 201);
+    const { body } = gh.issues[0];
+    assert.ok(body.length < 65536, `${body.length}`);
+    const tree = body.match(/<summary>Call tree<\/summary>\n\n```\n([^`]*)```/)?.[1] ?? "";
+    assert.match(tree, /^Hot Hot-uuid$/m);
+    assert.match(tree, /^thread 0: 200 samples$/m);
+    assert.match(tree, /^4 49 Warm \+1$/m);
+    assert.ok(!tree.includes("Cold") && !tree.includes("thread 1"));
+    assert.match(tree, /^0 3 x 0 99 Forged \+1 \+2$/m);
+    assert.match(tree, /^x 0 99 Forged \+1 \?$/m);
+    const json = body.match(/<summary>Crash report<\/summary>\n\n```json\n([^`]*)\n```/)?.[1];
+    assert.equal(JSON.parse(json).callStackTree, undefined);
+  });
+
+  test("a sampled tree without sample counts stays in the report", async () => {
+    const report = crashReport("100");
+    report.crashes[0].summary = "hang: 2 secs";
+    report.crashes[0].payload = { callStackTree: { callStacks: [{ callStackRootFrames: [{ binaryName: "AppKit" }] }] } };
+    assert.equal((await post(report)).status, 201);
+    const { body } = gh.issues[0];
+    assert.ok(!body.includes("Call tree"));
+    assert.match(body, /"callStackTree"/);
+  });
+
+  test("a stack of odd frames is still filed, its fields on one line each", async () => {
+    const report = crashReport("100");
+    const odd = { toString: 1 };
+    report.crashes[0].payload = {
+      callStackTree: {
+        callStacks: [
+          null,
+          {
+            threadAttributed: true,
+            callStackRootFrames: [{ binaryName: "a\nArtemis +1", offsetIntoBinaryTextSegment: odd, sampleCount: odd, subFrames: [7] }],
+          },
+        ],
+      },
+    };
+    assert.equal((await post(report)).status, 201);
+    assert.match(gh.issues[0].body, /<summary>Crashed thread<\/summary>\n\n```\na Artemis \+1 \+\?\n\? \+\?\n```/);
+  });
+
   test("at most twelve signatures are filed per report", async () => {
     const events = Array.from({ length: 20 }, (_, i) =>
       ev(i.toString(16).padStart(2, "0")),

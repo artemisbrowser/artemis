@@ -63,7 +63,9 @@ struct MenuEntriesView: View {
     }
 
     @ViewBuilder private func label(_ entry: MenuEntry) -> some View {
-        if let systemImage = entry.systemImage {
+        if entry.systemImage == Broom.name {
+            Label { Text(entry.title) } icon: { Image(nsImage: Broom.image) }.labelStyle(.titleAndIcon)
+        } else if let systemImage = entry.systemImage {
             Label(entry.title, systemImage: systemImage).labelStyle(.titleAndIcon)
         } else {
             Text(entry.title)
@@ -117,7 +119,7 @@ private final class ActionItem: NSMenuItem {
         self.run = run
         super.init(title: entry.title, action: run == nil ? nil : #selector(fire), keyEquivalent: "")
         target = self
-        image = entry.systemImage.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        image = entry.systemImage.flatMap { $0 == Broom.name ? Broom.image : NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
     }
 
     required init(coder: NSCoder) { fatalError() }

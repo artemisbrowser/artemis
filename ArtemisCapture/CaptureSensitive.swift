@@ -119,12 +119,17 @@ nonisolated enum CaptureSensitive {
     private static let band = 3000, overlap = 160
     /// barcodes are sought this far past each band edge, so one up to `2 * reach + overlap` px tall is whole in some crop
     private static let reach = 400
-    /// bands read at once; nine concurrent text requests never return from the Neural Engine
+    /// bands read at once, over every open capture; nine concurrent text requests never return from the Neural Engine
     private static let lanes = 2
     /// a self-test's stand-in for a failing recogniser: every Vision request throws it
     nonisolated(unsafe) static var readFailure: (any Error)?
     /// Vision blocks its thread and waits on the shared pool: reads never run on that pool
-    private static let vision = DispatchQueue(label: "dev.findles.Artemis.capture.scan", qos: .userInitiated, attributes: .concurrent)
+    private static let vision = {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = lanes
+        return queue
+    }()
 
     private struct Read: Sendable {
         let line: Line
@@ -143,7 +148,7 @@ nonisolated enum CaptureSensitive {
                     let bottom = min(top + band, image.height)
                     let owned = (index == 0 ? 0 : top + overlap / 2)..<(index == tops.count - 1 ? image.height : bottom - overlap / 2)
                     return await withCheckedContinuation { done in
-                        vision.async { done.resume(returning: read(image, top: top, bottom: bottom, owned: owned)) }
+                        vision.addOperation { done.resume(returning: read(image, top: top, bottom: bottom, owned: owned)) }
                     }
                 }
             }

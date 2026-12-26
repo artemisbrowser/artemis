@@ -111,6 +111,65 @@ extension SelfTest {
         record("card vault: a revealed number hides itself again after a moment", timed && said().contains("Card number, hidden"))
         CardVaultPanel.revealFor = revealFor
 
+        let openToAdd = await open()
+        var isAsked = false, mayAnswer = false
+        OwnerUnlock.check = { _ in
+            isAsked = true
+            await settle(.seconds(10)) { mayAnswer }
+            return true
+        }
+        press("Personal •••• 4242")
+        await settle(.seconds(3)) { isAsked }
+        press("Add Card")
+        await settle(.seconds(3)) { said().contains("Cancel") }
+        let adding = said().contains("Cancel")
+        mayAnswer = true
+        try? await Task.sleep(for: .milliseconds(500))
+        press("Cancel")
+        await settle(.seconds(3)) { said().contains("Add Card") }
+        let listed = said()
+        record(
+            "card vault: an unlock that ends after Add Card was pressed opens no card",
+            openToAdd && isAsked && adding && listed.contains("Add Card") && !listed.contains("Card number, hidden"),
+            "\(openToAdd) \(isAsked) \(adding) \(listed.joined(separator: " | "))")
+        OwnerUnlock.check = { _ in true }
+
+        final class Items: @unchecked Sendable {
+            var held: [String: Data] = [:]
+            var hidesCodes = false
+        }
+        let items = Items()
+        let codesFile = FileManager.default.temporaryDirectory.appendingPathComponent("card-vault-\(UUID().uuidString).json")
+        let codes = AutofillStore(
+            file: codesFile,
+            vault: CardVault(
+                put: { items.held[$0] = $1; return true },
+                read: { items.hidesCodes && $0.hasSuffix(".cvc") ? nil : items.held[$0] }, delete: { items.held[$0] = nil }))
+        let coded = SavedCard(
+            nickname: "Personal", holder: "Ada Lovelace", expiryMonth: 4, expiryYear: 2029, brand: .visa, last4: "4242", profileID: profile)
+        codes.save(coded, number: "4242 4242 4242 4242", code: "737")
+        AutofillStore.shared = codes
+        items.hidesCodes = true
+        let openToEdit = await open()
+        let unlockedToEdit = await unlocked()
+        press("Edit…")
+        await settle(.seconds(3)) { said().contains("Save") }
+        let before = codes.cards.first?.updated
+        // off until the stored number and code have been read
+        await settle(.seconds(3)) {
+            press("Save")
+            return codes.cards.first?.updated != before
+        }
+        let saved = codes.cards.first?.updated != before
+        items.hidesCodes = false
+        let keptCode = codes.securityCode(for: coded)
+        record(
+            "card vault: saving a card whose security code couldn't be read keeps that code",
+            openToEdit && unlockedToEdit && saved && keptCode == "737", "\(openToEdit) \(unlockedToEdit) \(saved) \(keptCode ?? "none")")
+        AutofillStore.shared = store
+        codes.saveNow(keepsBackup: false)
+        try? FileManager.default.removeItem(at: codesFile)
+
         let openWithPage = await open()
         manager.selectedTabID = nil
         await settle(.seconds(2)) { !manager.isCardVaultOpen }

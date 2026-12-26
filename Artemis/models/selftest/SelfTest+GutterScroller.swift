@@ -186,6 +186,17 @@ extension SelfTest {
             "sidebarscroll: a swipe between spaces takes the thumb away as it begins, and it stays away once the swipe lands",
             again && position != position.rounded() && !swiping && !scroll.isActive,
             "shown by the scroll \(again), mid-swipe at \(position) \(swiping), landed \(scroll.isActive) in \(manager.currentSpace.name)")
+        // a swipe moves the pager every frame; the thumb re-runs only as it leaves rest and lands
+        let rest = manager.spacePagePosition.rounded(), toward = rest == 0 ? 1.0 : -1.0
+        let frames = await Bench.bodies {
+            for step in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0] {
+                manager.spacePagePosition = rest + toward * Double(step) / 12
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        }["GutterScroller", default: 0]
+        record(
+            "sidebarscroll: 12 pager frames of a swipe re-run the thumb only as the pager leaves rest and lands",
+            frames <= 2, "\(frames) runs")
         manager.selectSpace(home)
         manager.deleteSpace(other)
         // the next group measures the seam, so the sidebar is at rest where it was first

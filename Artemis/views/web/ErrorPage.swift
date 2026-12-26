@@ -18,12 +18,17 @@ struct ErrorPage: View {
 
     var body: some View {
         let crashed = tab.loadError == BrowserTab.crashLoopError, archive = WebArchiveReader.refusals.contains(tab.loadError ?? "")
+        let ownPage = tab.loadError == BrowserTab.incognitoExtensionError
+        let (symbol, title) =
+            crashed ? ("exclamationmark.triangle", "This page keeps crashing")
+            : archive ? ("doc", "Can't open this web archive")
+            : ownPage ? ("puzzlepiece.extension", "Can't open this in incognito") : ("wifi.exclamationmark", "Couldn't load page")
         VStack(spacing: 12) {
-            Image(systemName: crashed ? "exclamationmark.triangle" : archive ? "doc" : "wifi.exclamationmark")
+            Image(systemName: symbol)
                 .font(.system(size: 40))
                 .foregroundStyle(ink.opacity(0.6))
 
-            Text(crashed ? "This page keeps crashing" : archive ? "Can't open this web archive" : "Couldn't load page")
+            Text(title)
                 .font(.title2)
                 .fontWeight(.semibold)
                 .foregroundStyle(ink)
@@ -46,7 +51,7 @@ struct ErrorPage: View {
             }
 
             HStack(spacing: 10) {
-                if !archive {
+                if !archive, !ownPage {
                     Button(crashed ? "Reload" : "Try Again") {
                         tab.retry()
                     }
@@ -54,10 +59,10 @@ struct ErrorPage: View {
                     .tooltip("Reload this page")
                 }
 
+                let refused = tab.refusedCertificate
                 if tab.certificateFailure != nil {
                     Button("Show Certificate") {
-                        let host = tab.lastAttemptedURL?.host() ?? ""
-                        CertificateTrust.showViewer(trust: tab.serverTrusts[host])
+                        CertificateTrust.showViewer(trust: refused?.trust)
                     }
                     .controlSize(.large)
                     .tooltip("Look at what this server presented")
@@ -66,8 +71,10 @@ struct ErrorPage: View {
                 // the only failure with a way past; accepting trusts that one certificate
                 if tab.certificateFailure == .overridable {
                     Button("Continue Anyway") {
-                        tab.acceptCertificateAndRetry()
+                        tab.accept(refused)
                     }
+                    // a press on one failure's button never lands on the next one's
+                    .id(refused)
                     .controlSize(.large)
                     .tooltip("Trust this certificate for this site")
                 }

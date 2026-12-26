@@ -142,8 +142,8 @@ extension SelfTest {
         spotlight.lit = nil
         let hidden = moved.filter { !$0.isAvailable }
         record(
-            "add-on pages: all 48 settings that moved are indexed on their add-on's page, and each one shown is revealed there",
-            moved.count == 48 && missed.isEmpty && hidden.count <= (addons.installed.contains(.boosts) ? 1 : 5),
+            "add-on pages: all 50 settings that moved are indexed on their add-on's page, and each one shown is revealed there",
+            moved.count == 50 && missed.isEmpty && hidden.count <= (addons.installed.contains(.boosts) ? 1 : 5),
             "moved \(moved.count), missed \(missed), hidden \(hidden.map(\.rawValue))")
         await keep(had)
     }
@@ -234,6 +234,10 @@ extension SelfTest {
         let tall = (window.screen ?? NSScreen.screens[0]).visibleFrame
         window.setFrame(NSRect(x: window.frame.minX, y: tall.minY, width: window.frame.width, height: tall.height), display: true)
         window.makeKeyAndOrderFront(nil)
+        guard window.isKeyWindow else {
+            for id in Addons.ID.offered where !had.contains(id) { addons.uninstall(id) }
+            return note("add-on store demos: skipped — the Settings window never became key")
+        }
         await settle(.seconds(15)) { players().count >= 4 && !playing().isEmpty && agrees() }
         let (held, shown) = (players().count, playing().count)
         record(
@@ -262,6 +266,16 @@ extension SelfTest {
         record(
             "add-on store demos: nothing plays while the Settings window is hidden, and it resumes when shown",
             hidden == 0 && !playing().isEmpty && agrees(), "\(hidden) playing hidden, \(playing().count) after")
+        let browser = BrowserWindows.shared.current.flatMap { BrowserWindows.shared.window(of: $0) }
+        browser?.makeKey()
+        await settle(.seconds(8)) { playing().isEmpty }
+        let (behind, seen) = (playing().count, window.occlusionState.contains(.visible) && !window.isKeyWindow)
+        window.makeKeyAndOrderFront(nil)
+        await settle(.seconds(8)) { !playing().isEmpty && agrees() }
+        record(
+            "add-on store demos: nothing plays while Settings shows but another window is key, and it resumes once Settings is key",
+            browser != nil && seen && behind == 0 && !playing().isEmpty && agrees(),
+            "\(behind) playing while shown and not key \(seen), \(playing().count) after")
 
         SettingsView.open(.addon(.capture))
         await settle(.seconds(10)) { settingsWindow?.title == SettingsPane.addon(.capture).rawValue && players().count == 1 && playing().count == 1 }

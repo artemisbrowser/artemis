@@ -37,8 +37,10 @@ extension SelfTest {
         else { return record("library reopen: the window and its sidebar are up", false) }
         let defaults = UserDefaults.standard
         let saved = (defaults.object(forKey: LibraryMode.storageKey), defaults.object(forKey: "sidebarWidth"))
+        let savedKind = defaults.object(forKey: ArchiveKind.storageKey)
         let wasCollapsed = manager.isSidebarCollapsed, wasSelected = manager.selectedTabID, frame = window.frame
-        defaults.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
+        defaults.set(LibraryMode.archive.rawValue, forKey: LibraryMode.storageKey)
+        defaults.set(ArchiveKind.history.rawValue, forKey: ArchiveKind.storageKey)
         defaults.set(250.0, forKey: "sidebarWidth")
         let seedURL = URL(string: "https://library-reopen.selftest.example/row")!
         manager.history.record(url: seedURL, title: "selftest-reopen")
@@ -62,6 +64,7 @@ extension SelfTest {
             manager.selectedTabID = wasSelected
             manager.history.forget { $0.url == seedURL }
             defaults.set(saved.0, forKey: LibraryMode.storageKey)
+            defaults.set(savedKind, forKey: ArchiveKind.storageKey)
             defaults.set(saved.1, forKey: "sidebarWidth")
             window.setFrame(frame, display: true)
         }
@@ -171,7 +174,7 @@ extension SelfTest {
             // each open from a settled close that has unmounted the Library
             var slid = true, opens: [String] = []
             for _ in 0..<(masked ? 1 : 12) {
-                try? await Task.sleep(for: .seconds(Motion.panelSpring.settlingDuration + 0.5))
+                try? await Task.sleep(for: .seconds(Motion.librarySpring.settlingDuration + 0.5))
                 let shut = panelEdge() ?? -1
                 var edges: [Int] = []
                 var spring: (from: CGFloat, to: CGFloat)?
@@ -242,7 +245,7 @@ extension SelfTest {
         if widen { return await widens("peeked", peek: true) }
         let retracted = Int(host.frame.maxX)
         let hidden = Set(scrollViews(host).map(ObjectIdentifier.init))
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         await rest()
         let inView = libraryShown(besides: hidden), hostX = Int(host.frame.minX)
         manager.isLibraryOpen = false
@@ -255,12 +258,12 @@ extension SelfTest {
         // open while the sidebar collapses away from the pointer, so the Library stays open out of sight
         manager.isSidebarCollapsed = false
         try? await Task.sleep(for: .milliseconds(900))
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         await rest()
         manager.isSidebarCollapsed = true
         await settle(.seconds(3)) { host.frame.maxX <= 0 }
         let away = Int(host.frame.maxX), stillOpen = manager.isLibraryOpen
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         await rest()
         let back = Int(host.frame.maxX)
         manager.isLibraryOpen = false
@@ -269,7 +272,7 @@ extension SelfTest {
             "library reopen: asked for again while open out of sight, the Library comes back into view",
             stillOpen && away <= 0 && back > 0, "sidebar host's right edge at \(away) while open out of sight, then \(back) once asked")
         // a peek the Library asked for outlasts releases that are not its close
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         await rest()
         manager.isDraggingWindow = true
         try? await Task.sleep(for: .milliseconds(100))
@@ -280,7 +283,7 @@ extension SelfTest {
         await settle(.seconds(2)) { host.frame.maxX <= 0 }
         manager.sidebarGlanceRequest += 1
         try? await Task.sleep(for: .milliseconds(300))
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         try? await Task.sleep(for: .seconds(2.5))
         let afterGlance = Int(host.frame.maxX), glanceOpen = manager.isLibraryOpen
         manager.isLibraryOpen = false
@@ -292,7 +295,7 @@ extension SelfTest {
         // asked for just after the Library shuts, a peek or glance is the request's own: the close slide's rest leaves it up
         var stayed: [Bool] = []
         for ask in [{ manager.sidebarPeekRequest += 1 }, { manager.sidebarGlanceRequest += 1 }] {
-            manager.openLibrary(.history)
+            manager.openLibrary(.archive)
             await rest()
             manager.isLibraryOpen = false
             try? await Task.sleep(for: .milliseconds(50))
@@ -311,7 +314,7 @@ extension SelfTest {
         func walk(_ menu: NSMenu?) -> [NSMenuItem] { (menu?.items ?? []).flatMap { [$0] + walk($0.submenu) } }
         NSApp.mainMenu.map(AppDelegate.refresh)
         let item = walk(NSApp.mainMenu).first { $0.title == "Library" && $0.submenu == nil && $0.action != nil }
-        manager.openLibrary(.history)
+        manager.openLibrary(.archive)
         try? await Task.sleep(for: .milliseconds(250))
         let settled = manager.isSidebarSettled, inSight = manager.isSidebarInSight
         if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }

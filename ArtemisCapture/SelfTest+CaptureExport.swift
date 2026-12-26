@@ -183,6 +183,11 @@ extension SelfTest {
             out.map { $0.pathExtension == "jpeg" || $0.pathExtension == "jpg" } == true && out != editor.file
                 && decoded(outRead).map { $0.type == UTType.jpeg.identifier && $0.width == 640 } == true,
             "\(out?.lastPathComponent ?? "none") \(decoded(outRead).map { "\($0)" } ?? "")")
+        record(
+            "capture export: a shared export is written in Artemis's own folder inside the temporary one",
+            out?.deletingLastPathComponent().deletingLastPathComponent().standardizedFileURL.path == CaptureEditor.exports().standardizedFileURL.path
+                && CaptureEditor.exports().deletingLastPathComponent().standardizedFileURL.path == URL.temporaryDirectory.standardizedFileURL.path)
+        await testTidyUp()
         await editor.apply(starters[1])
         record("capture presets: applying one swaps the look and the export", editor.document.look == starters[1].look && editor.export == starters[1].export)
         record(
@@ -296,6 +301,29 @@ extension SelfTest {
         editor.window.close()
         await settle { staged.map { !FileManager.default.fileExists(atPath: $0.path) } ?? true }
         record("capture export: a shared export goes when its window does", staged.map { !FileManager.default.fileExists(atPath: $0.path) } == true)
+    }
+
+    /// two hours old: another app's files, a leftover from before exports had a folder, and an export of ours; and a fresh export
+    private static func testTidyUp() async {
+        let disk = FileManager.default, temp = URL.temporaryDirectory.appending(path: "artemis-selftest-tidy-\(UUID().uuidString)")
+        defer { try? disk.removeItem(at: temp) }
+        let ours = CaptureEditor.exports(in: temp), stale = Date(timeIntervalSinceNow: -7200)
+        let kept = ["capture-otherapp.mov", "capture-session", "capture-\(UUID().uuidString)", "capture-drags/one"].map { temp.appending(path: $0) }
+        let (old, fresh) = (ours.appending(path: "old"), ours.appending(path: "fresh"))
+        do {
+            for folder in kept.dropFirst() + [old, fresh] {
+                try disk.createDirectory(at: folder, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: folder.appending(path: "x.png"))
+            }
+            try Data("x".utf8).write(to: kept[0])
+            for file in kept + [old, temp.appending(path: "capture-drags")] { try disk.setAttributes([.modificationDate: stale], ofItemAtPath: file.path) }
+        } catch { return record("capture export: the tidy-up's folder is laid out", false, "\(error)") }
+        await CaptureEditor.sweep(in: temp)
+        let lost = kept.filter { !disk.fileExists(atPath: $0.path) }.map(\.lastPathComponent)
+        record("capture export: the tidy-up leaves other apps' files alone, whatever they are called", lost.isEmpty, "lost \(lost)")
+        record(
+            "capture export: the tidy-up takes our own export an hour old and keeps a fresh one",
+            !disk.fileExists(atPath: old.path) && disk.fileExists(atPath: fresh.appending(path: "x.png").path))
     }
 }
 #endif

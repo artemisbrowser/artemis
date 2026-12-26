@@ -209,6 +209,10 @@ extension SelfTest {
                 }
             }
         }
+        // a pointer over the sidebar as it collapses keeps it open: the window goes where the pointer is over its page
+        let origin = window.frame.origin
+        defer { window.setFrameOrigin(origin) }
+        window.setFrameOrigin(NSPoint(x: NSEvent.mouseLocation.x - window.frame.width * 0.75, y: origin.y))
         manager.isSidebarCollapsed = true
         await settle(.seconds(5)) { lightsX() < -20 && abs(page().minX - 10) < 0.5 }
         if lightsX() < -20 {
@@ -219,8 +223,53 @@ extension SelfTest {
         } else {
             note("window drag: skipped the collapsed corner — the pointer held the sidebar's peek open")
         }
+        await hoverAreaLeavesPage(content, hit: hit, page: page, away: { lightsX() < -20 })
         manager.isSidebarCollapsed = collapsed
         await settle { collapsed || lightsX() > 0 }
+    }
+
+    /// the hover area is 16 pt unless one was picked, and where it lies over the page the press is the page's
+    private static func hoverAreaLeavesPage(
+        _ content: NSView, hit: (NSPoint) -> NSView?, page: () -> NSRect, away: () -> Bool
+    ) async {
+        let defaults = UserDefaults.standard, key = "sidebarHoverAreaWidth"
+        let saved = defaults.object(forKey: key), inset = defaults.object(forKey: WindowChrome.edgeInsetKey)
+        defer {
+            if let saved { defaults.set(saved, forKey: key) } else { defaults.removeObject(forKey: key) }
+            defaults.set(inset, forKey: WindowChrome.edgeInsetKey)
+        }
+        func watch(_ view: NSView) -> EdgeOverhang.Watch? {
+            view as? EdgeOverhang.Watch ?? view.subviews.lazy.compactMap(watch).first
+        }
+        for (picked, expected) in [(nil, 16), (8, 8), (40, 40)] as [(Double?, CGFloat)] {
+            if let picked { defaults.set(picked, forKey: key) } else { defaults.removeObject(forKey: key) }
+            await settle { watch(content)?.approach.strip == expected }
+            guard away(), let strip = watch(content)?.approach.strip else {
+                note("window drag: skipped the hover area — the pointer held the sidebar's peek open")
+                return
+            }
+            record(
+                "window drag: the hover area is \(Int(expected)) pt with \(picked == nil ? "none" : "that") saved", strip == expected,
+                "\(strip)")
+            for rim in [10.0, 0] {
+                defaults.set(rim, forKey: WindowChrome.edgeInsetKey)
+                await settle { abs(page().minX - rim) < 0.5 }
+                // the frame view claims the outermost points, which resize
+                func taken() -> [String] {
+                    stride(from: max(rim, 6) + 0.5, to: 40, by: 1).compactMap { x in
+                        guard let view = hit(NSPoint(x: x, y: page().midY)) else { return "\(x) nothing" }
+                        let isPage = sequence(first: view, next: \.superview).contains { $0 is WKWebView }
+                        return isPage ? nil : "\(x) \(type(of: view))"
+                    }
+                }
+                // the sidebar's trailing edge is the last of it to slide away
+                await settle { taken().isEmpty }
+                let left = taken()
+                record(
+                    "window drag: at \(Int(expected)) pt and rim \(Int(rim)), a press at the page's edge is the page's",
+                    abs(page().minX - rim) < 0.5 && left.isEmpty, "page \(page().minX); " + left.prefix(3).joined(separator: ", "))
+            }
+        }
     }
 }
 #endif

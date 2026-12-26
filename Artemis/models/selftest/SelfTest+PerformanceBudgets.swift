@@ -174,17 +174,47 @@ extension SelfTest {
         let store = PasswordStore.shared, vault = UUID()
         let imported = (0..<1000).map {
             PasswordStore.ImportEntry(
-                origin: "https://site\($0).selftest.example", username: "user\($0)", password: "p\($0)", code: nil, title: nil,
+                origin: "https://login.site\($0).example", username: "user\($0)", password: "p\($0)", code: nil, title: nil,
                 notes: nil, modified: nil)
         }
         _ = await store.importEntries(imported, into: vault)
         let saved = store.logins.filter { $0.profile == vault }
         var used = 0
-        let fill = measure(iterations: 10) {
-            store.markUsed(saved[used % saved.count])
-            used += 1
+        let fill =
+            saved.isEmpty
+            ? .infinity
+            : measure(iterations: 10) {
+                store.markUsed(saved[used % saved.count])
+                used += 1
+            }
+        // every keystroke in the passwords page's search field rebuilds the page's body
+        let shown = store.logins(in: Profile.defaultID).count
+        let page = ["", "site5"].map { typed in
+            measure(iterations: 3) { _ = PasswordsSettings(profileID: Profile.defaultID, query: typed).body }
+        }
+        let opened = ["", "site5"].map { typed in
+            measure(iterations: 1) {
+                let hosting = NSHostingView(
+                    rootView: PasswordsSettings(profileID: Profile.defaultID, query: typed)
+                        .environment(manager).environment(ExtensionManager.shared).environment(TooltipState()))
+                hosting.frame = NSRect(x: 0, y: 0, width: 700, height: 720)
+                hosting.layoutSubtreeIfNeeded()
+            }
         }
         store.deleteAll(in: vault)
+        #if DEBUG
+            let pageBudget = 0.024
+        #else
+            let pageBudget = 0.008
+        #endif
+        record(
+            "perf: the passwords page's body costs the main actor little among 1000 saved sites, searched or not",
+            shown >= 1000 && page.allSatisfy { $0 < pageBudget },
+            "\(shown) logins shown; body \(ms(page[0])) unsearched, \(ms(page[1])) searching")
+        record(
+            "perf: the passwords page lays out only the sites in view among 1000 saved, searched or not",
+            shown >= 1000 && opened.allSatisfy { $0 < 0.150 },
+            "laid out in \(ms(opened[0])) unsearched, \(ms(opened[1])) searching")
         #if DEBUG
             let fillBudget = 0.003
         #else
@@ -193,6 +223,93 @@ extension SelfTest {
         record(
             "perf: a password fill costs the main actor little among 1000 saved logins",
             saved.count == 1000 && fill < fillBudget, "\(saved.count) logins, \(ms(fill)) per fill")
+
+        // a bridged extension fetch builds its Cookie header from a full jar
+        let data = ProfileStore.dataStore(for: Profile.defaultID)
+        let policies: [HTTPCookieStringPolicy?] = [.sameSiteLax, .sameSiteStrict, nil]
+        await data.httpCookieStore.setCookies((0..<4000).compactMap { i in
+            var properties: [HTTPCookiePropertyKey: Any] = [
+                .domain: ".c\(i / 10).perfjar.example", .path: "/", .name: "k\(i % 10)", .value: "v\(i)",
+                .expires: Date().addingTimeInterval(3600),
+            ]
+            properties[.sameSitePolicy] = policies[i % 3]?.rawValue
+            if i % 2 == 0 { properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE" }
+            return HTTPCookie(properties: properties)
+        })
+        let jarSize = await data.httpCookieStore.allCookies().count
+        let feed = URL(string: "https://c7.perfjar.example/feed")!
+        let bridge = await ExtensionProxyBridge.shared.handle(
+            ["artemisCompat": "fetch.needsBridge", "url": feed.absoluteString], from: "selftest", in: Profile.defaultID)
+        var (carried, header) = (Double.infinity, "")
+        for _ in 0..<5 {
+            let start = Date()
+            header = await ExtensionProxyBridge.cookieHeader(for: feed, in: Profile.defaultID) ?? ""
+            carried = min(carried, -start.timeIntervalSinceNow)
+        }
+        let records = await data.dataRecords(ofTypes: [WKWebsiteDataTypeCookies])
+        await data.removeData(ofTypes: [WKWebsiteDataTypeCookies], for: records.filter { $0.displayName.contains("perfjar") })
+        let carriedCount = header.split(separator: ";").count
+        record(
+            "perf: a bridged extension fetch reads its own site's cookies, not the whole jar",
+            jarSize >= 4000 && bridge["bridge"] as? Bool == true && carriedCount == 10 && carried < 0.002,
+            "\(jarSize) cookies; Cookie header of \(carriedCount) in \(ms(carried))")
+
+        // an extension's lookup of a page asks open tabs, one by one, whether a lock hides them
+        let walls = (0..<5).map { Space(name: "SelfTest Perf Wall \($0)", icon: "square", profileID: manager.currentProfile.id) }
+        manager.spaces.append(contentsOf: walls)
+        var walled: [BrowserTab] = []
+        func asked() -> Double {
+            measure(iterations: 6000 / walled.count) { for tab in walled { _ = tab.isLockedAway } } / Double(walled.count)
+        }
+        let baseline = manager.allTabs.count
+        var few = 0.0
+        for i in 0..<300 {
+            if i == 10 { few = asked() }
+            walled.append(manager.newTab(select: false, in: walls[i % walls.count]))
+        }
+        let many = asked()
+        for tab in walled { manager.close(tab) }
+        manager.spaces.removeAll { space in walls.contains { $0 === space } }
+        record(
+            "perf: asking whether a lock hides a tab costs the same among 300 tabs as among 10",
+            many < few * 1.5,
+            "\(String(format: "%.3f", few * 1e6))µs a tab among 10, \(String(format: "%.3f", many * 1e6))µs among 300, \(baseline) open before")
+
+        // every page commit drops its tab's permission questions; with none queued, no window may redraw
+        let quiet = manager.newTab(select: false)
+        @MainActor final class Woken { var fired = false }
+        let woken = Woken()
+        withObservationTracking { _ = manager.permissionQueue } onChange: { Task { @MainActor in woken.fired = true } }
+        manager.denyPermissions(of: quiet)
+        try? await Task.sleep(for: .milliseconds(200))
+        record(
+            "perf: a page commit with no permission question pending leaves every window's prompt untouched",
+            !woken.fired, "windows woken \(woken.fired)")
+        manager.close(quiet)
+
+        // WebKit asks each tab whether it is selected and where it sits, for every tab on every tabs.query
+        let name = "perf: whether a tab in another space is selected, and where it sits, costs the same among 300 tabs as among 10"
+        guard let context = await throwawayContext([:]) else { return record(name, false, "no extension context") }
+        let rooms = (0..<5).map { Space(name: "SelfTest Perf Room \($0)", icon: "square", profileID: manager.currentProfile.id) }
+        manager.spaces.append(contentsOf: rooms)
+        var roomed: [BrowserTab] = []
+        let already = manager.allTabs.count
+        func queried() -> Double {
+            measure(iterations: 3000 / roomed.count) {
+                for tab in roomed { _ = (tab.isSelected(for: context), tab.indexInWindow(for: context)) }
+            } / Double(roomed.count)
+        }
+        var sparse = 0.0
+        for i in 0..<300 {
+            if i == 10 { sparse = queried() }
+            roomed.append(manager.newTab(select: false, in: rooms[i % rooms.count]))
+        }
+        let crowded = queried()
+        for tab in roomed { manager.close(tab) }
+        manager.spaces.removeAll { space in rooms.contains { $0 === space } }
+        record(
+            name, crowded < sparse * 1.5,
+            "\(String(format: "%.3f", sparse * 1e6))µs a tab among 10, \(String(format: "%.3f", crowded * 1e6))µs among 300, \(already) open before")
     }
 
     /// average seconds per iteration, best of three passes: the budgets assert what the
@@ -294,6 +411,10 @@ extension SelfTest {
             if let status = ["429", "503"].first(where: { path.hasPrefix("/\($0)/") }) {
                 return Data("HTTP/1.1 \(status) Fault\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
             }
+            // a route nobody recorded
+            if path.hasPrefix("/routes/"), !["RYR61FX", "BAW9875"].contains(where: path.contains) {
+                return Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
             let body =
                 if path.hasPrefix("/thumb.png") {
                     thumbnail
@@ -316,11 +437,14 @@ extension SelfTest {
                     Data(
                         (path.hasSuffix("BAW117")
                             ? #"{"ac":[{"alt_baro":38000,"gs":480.3}]}"#
+                            : path.hasSuffix("BAW9876") ? #"{"ac":[{"alt_baro":31000,"gs":450.0,"t":"ZZZZ"}]}"#
                             : path.hasSuffix("RYR61FX") ? #"{"ac":[{"alt_baro":36000,"gs":440.2,"lat":51.0,"lon":-4.0,"t":"B38M"}]}"# : #"{"ac":[]}"#).utf8)
                 } else if path.hasPrefix("/routes/RY/RYR61FX.json") {
                     Data(
                         #"{"_airports":[{"iata":"ACE","location":"Lanzarote Island","lat":28.9455,"lon":-13.6052},{"iata":"MAN","location":"Manchester","lat":53.3537,"lon":-2.275}]}"#
                             .utf8)
+                } else if path.hasPrefix("/routes/BA/BAW9875.json") {
+                    Data(#"{"_airports":[]}"#.utf8)
                 } else if path.hasPrefix("/v1/archive") {
                     Data(#"{"daily":{"time":["2025-07-04"],"weather_code":[3],"temperature_2m_max":[27.7],"temperature_2m_min":[14.3],"precipitation_sum":[0.0],"wind_speed_10m_max":[11.0]}}"#.utf8)
                 } else if path.hasPrefix("/v1/air-quality") {

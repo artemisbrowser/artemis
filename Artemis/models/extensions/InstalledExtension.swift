@@ -104,11 +104,17 @@ final class InstalledExtension: Identifiable {
     var summary: String? { webExtension.displayDescription }
 
     /// the manifest keys WebKit drops that the compat bridge acts on
-    private static let bridgedPermissions: Set<String> = [
-        "browsingData", "clipboardRead", "contentSettings", "downloads", "fontSettings", "history", "identity", "idle",
-        "notifications", "offscreen", "proxy", "search", "sessions", "sidePanel", "system.display",
-        "topSites", "userScripts",
+    nonisolated static let bridgedPermissions: Set<String> = [
+        "browsingData", "clipboardRead", "contentSettings", "declarativeContent", "downloads", "favicon",
+        "fontSettings", "history", "identity", "idle", "notifications", "offscreen", "power", "privacy", "proxy",
+        "search", "sessions", "sidePanel", "system.cpu", "system.display", "system.memory", "tabCapture", "topSites",
+        "tts", "userScripts",
     ]
+
+    var canSetProxy: Bool {
+        func lists(_ key: String) -> Bool { (webExtension.manifest[key] as? [Any] ?? []).contains { $0 as? String == "proxy" } }
+        return lists("permissions") || extraPermissions.contains("proxy") && lists("optional_permissions")
+    }
 
     /// human-readable permissions the extension asks for, for the consent UI: WebKit's own, and
     /// the required `bridgedPermissions`, less those the compat patch added
@@ -197,8 +203,16 @@ final class InstalledExtension: Identifiable {
         case "idle": "See when you're away"
         case "notifications": "Show notifications"
         case "offscreen": "Run hidden pages in the background"
+        case "power": "Keep your Mac awake"
         case "search": "Search with your search engine"
         case "sidePanel": "Show a side panel"
+        case "tabCapture": "Change the volume of tabs it can use"
+        case "tts": "Speak text aloud"
+        case "declarativeContent": "Change its button depending on the page you're on"
+        case "privacy": "Change Artemis's privacy settings"
+        case "system.cpu": "See your Mac's processor"
+        case "system.memory": "See your Mac's memory"
+        case "favicon": "See the icons of sites you've visited"
         case "system.display": "See your displays"
         case "clipboardRead": "Read what you copy"
         case "clipboardWrite": "Write to the clipboard"

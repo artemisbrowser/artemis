@@ -157,12 +157,12 @@ final class RoutingStore {
     private(set) var rules: [RoutingRule] = []
 
     /// `fileURL` is for the test suite
-    private let fileURL: URL
+    let fileURL: URL
     private var saveTask: Task<Void, Never>?
 
     init(fileURL: URL = AppStorageLocation.file("routing.json")) {
         self.fileURL = fileURL
-        rules = AppStorageLocation.loadDurable([RoutingRule].self, from: fileURL) ?? []
+        rules = AppStorageLocation.loadRows([RoutingRule].self, from: fileURL) ?? []
     }
 
     /// the rule that claims this url, or nil

@@ -141,7 +141,7 @@ extension SelfTest {
         }
         manager.setEnabled(ext, true, in: Profile.defaultID)
         let registry = ExtensionInstaller.resourceURL(forStoredID: ext.id)?
-            .appendingPathComponent("__artemis/user/registry.json")
+            .appendingPathComponent("__artemis/userscripts/registry.json")
         for _ in 0..<100
         where registry.flatMap({ try? String(contentsOf: $0, encoding: .utf8) })?.contains("\"probe\"") != true {
             try? await Task.sleep(for: .milliseconds(100))

@@ -10,6 +10,8 @@ enum WindowCard: Equatable {
     case homeIcon
     /// a missing add-on's shortcut or ⌘T action was used
     case addon(Addons.ID)
+    /// asks once whether this Mac counts as active
+    case activeCount
 }
 
 /// "Gift Artemis to a Friend": one line and the site's invite page, whose link preview is the ticket.

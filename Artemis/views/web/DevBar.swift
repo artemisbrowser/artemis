@@ -12,29 +12,8 @@ struct DevBar: View {
     let tab: BrowserTab
 
     var body: some View {
-        let (errors, warnings) = tab.devLog.reduce(into: (0, 0)) { if $1.isError { $0.0 += $1.count } else { $0.1 += $1.count } }
-        let summary = Self.summary(errors: errors, warnings: warnings)
-        let console = Group {
-            if errors + warnings == 0 {
-                HoverIconButton("terminal", boxSize: Self.side) { tab.devOpen = .console }
-            } else {
-                Button {
-                    (tab.devOpen, tab.devToast) = (.console, nil)
-                } label: {
-                    ConsoleCount(errors: errors, warnings: warnings, toast: tab.devToast?.text)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .tooltip(tab.devToast?.text ?? summary, keys: ["⌥", "⌘", "C"])
-        .accessibilityLabel("Console")
-        .accessibilityValue(summary)
-        .popover(isPresented: shows(.console), arrowEdge: .bottom) {
+        let console = ConsoleItem(tab: tab).popover(isPresented: shows(.console), arrowEdge: .bottom) {
             DevConsolePanel(tab: tab) { tab.devOpen = nil; inspect("showConsole") }
-        }
-        .task(id: tab.devToast?.id) {
-            try? await Task.sleep(for: .seconds(5))
-            if !Task.isCancelled { tab.devToast = nil }
         }
         // a row too narrow for every item keeps the console and folds the rest into a menu
         ViewThatFits(in: .horizontal) {
@@ -99,7 +78,7 @@ struct DevBar: View {
     }
 
     /// a button's box in an `ActionCapsule`
-    private static let side: CGFloat = 22
+    fileprivate static let side: CGFloat = 22
 
     static func summary(errors: Int, warnings: Int) -> String {
         guard errors + warnings > 0 else { return "Console: no errors or warnings" }
@@ -162,6 +141,36 @@ struct DevAddress: View {
     }
 }
 
+/// the bar's console button: the only part of the bar that reads the log, so a batch of rows leaves the rest
+/// of the bar, and the open panel's presentation, alone
+private struct ConsoleItem: View {
+    let tab: BrowserTab
+
+    var body: some View {
+        let (errors, warnings) = tab.devLog.reduce(into: (0, 0)) { if $1.isError { $0.0 += $1.count } else { $0.1 += $1.count } }
+        let summary = DevBar.summary(errors: errors, warnings: warnings)
+        Group {
+            if errors + warnings == 0 {
+                HoverIconButton("terminal", boxSize: DevBar.side) { tab.devOpen = .console }
+            } else {
+                Button {
+                    (tab.devOpen, tab.devToast) = (.console, nil)
+                } label: {
+                    ConsoleCount(errors: errors, warnings: warnings, toast: tab.devToast?.text)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .tooltip(tab.devToast?.text ?? summary, keys: ["⌥", "⌘", "C"])
+        .accessibilityLabel("Console")
+        .accessibilityValue(summary)
+        .task(id: tab.devToast?.id) {
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled { tab.devToast = nil }
+        }
+    }
+}
+
 /// each count that isn't zero, and a new error's text for a moment
 private struct ConsoleCount: View {
     @Environment(\.chromeInk) private var ink
@@ -192,7 +201,7 @@ private struct ConsoleCount: View {
         .onHover { isHovering = $0 }
         .animation(Motion.hover, value: isHovering)
         .animation(Motion.pop, value: [errors, warnings])
-        .animation(Motion.pop, value: toast)
+        .animation(Motion.pop, value: toast == nil)
     }
 
     private func count(_ value: Int, _ symbol: String, _ colour: Color) -> some View {

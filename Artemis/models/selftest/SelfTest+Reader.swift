@@ -191,7 +191,7 @@ extension SelfTest {
             ("site colour", [styled(host, colour)]), ("every colour", [styled(all, colour)]),
             ("site both", [styled(host, both)]), ("every both", [styled(all, both)]),
         ] {
-            boosts.forEach { BoostStore.shared.put($0) }
+            boosts.forEach { BoostStore.shared.put($0, unsaved: false) }
             shots[mode] = await shot()
             boosts.forEach(BoostStore.shared.remove)
         }
@@ -202,7 +202,7 @@ extension SelfTest {
             ("recolour every and site dark", [styled(all, dark), styled(host, dark)]),
         ]
         for (mode, boosts) in recoloured {
-            boosts.forEach { BoostStore.shared.put($0) }
+            boosts.forEach { BoostStore.shared.put($0, unsaved: false) }
             shots[mode] = await shot()
             boosts.forEach(BoostStore.shared.remove)
         }
@@ -288,7 +288,7 @@ extension SelfTest {
         _ = await open("<html><body style=\"background:#fff;color:#202124\"><p id=mark>mark</p><script>window.loaded = 1</script></body></html>", "live")
         let colours = "return [getComputedStyle(document.body).backgroundColor, getComputedStyle(mark).color, String(window.loaded)]"
         let before = await page(colours)
-        BoostStore.shared.put(boost)
+        BoostStore.shared.put(boost, unsaved: false)
         try? await Task.sleep(for: .milliseconds(400))
         let on = await page(colours)
         BoostStore.shared.remove(boost)
@@ -333,7 +333,7 @@ extension SelfTest {
         let glyphIDs = ["dark", "red", "photo", "mask", "tile", "logoInk", "logoMark", "pattern"]
         _ = await open(icons, "icons")
         let plainIcons = await pixels(glyphIDs)
-        BoostStore.shared.put(boost)
+        BoostStore.shared.put(boost, unsaved: false)
         _ = await open(icons, "icons")
         try? await Task.sleep(for: .milliseconds(700))
         let darkIcons = await pixels(glyphIDs)
@@ -517,7 +517,7 @@ extension SelfTest {
         {
             var every = Boost(host: Boost.everySite)
             every.style = BoostStyle(dark: true)
-            BoostStore.shared.put(every)
+            BoostStore.shared.put(every, unsaved: false)
             tab.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(served.port)/strict")!))
             await settle(.seconds(20)) { tab.url?.path() == "/strict" && !tab.webView.isLoading }
             try? await Task.sleep(for: .milliseconds(500))
@@ -534,7 +534,7 @@ extension SelfTest {
         {
             var every = Boost(host: Boost.everySite)
             every.style = BoostStyle(dark: true)
-            BoostStore.shared.put(every)
+            BoostStore.shared.put(every, unsaved: false)
             tab.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(served.port)/dim")!))
             await settle(.seconds(20)) { tab.url?.path() == "/dim" && !tab.webView.isLoading }
             try? await Task.sleep(for: .milliseconds(500))
@@ -554,7 +554,7 @@ extension SelfTest {
         {
             var every = Boost(host: Boost.everySite)
             every.style = BoostStyle(dark: true)
-            BoostStore.shared.put(every)
+            BoostStore.shared.put(every, unsaved: false)
             tab.webView.load(URLRequest(url: URL(string: "http://127.0.0.1:\(served.port)/strip")!))
             await settle(.seconds(20)) { tab.url?.path() == "/strip" && !tab.webView.isLoading }
             try? await Task.sleep(for: .milliseconds(800))
@@ -621,7 +621,7 @@ extension SelfTest {
         UserDefaults.standard.set(BoostInjection.Dark.filter.rawValue, forKey: BoostInjection.darkKey)
         var boost = Boost(host: host)
         boost.style = BoostStyle(dark: true)
-        BoostStore.shared.put(boost)
+        BoostStore.shared.put(boost, unsaved: false)
         func open(_ html: String, _ path: String) async {
             tab.webView.loadHTMLString(html, baseURL: URL(string: "http://\(host)/\(path)"))
             await settle(.seconds(20)) { tab.url?.path() == "/\(path)" && !tab.webView.isLoading }
@@ -704,7 +704,7 @@ extension SelfTest {
         let drawnGround = await seen(["map"])
         BoostStore.shared.remove(boost)
         await open("<html><body style=\"margin:0;background:#101418;color:#ddd\"><main id=page style=\"height:100vh\">open before</main></body></html>", "live")
-        BoostStore.shared.put(boost)
+        BoostStore.shared.put(boost, unsaved: false)
         try? await Task.sleep(for: .milliseconds(500))
         let live = await seen(["page"])
         let judged = (try? await tab.webView.callAsyncJavaScript("return window.__artemisJudge", contentWorld: BoostInjection.world)) as? [String: Any] ?? [:]
@@ -727,7 +727,7 @@ extension SelfTest {
         var boost = Boost(host: Boost.everySite)
         boost.style = BoostStyle(dark: true)
         UserDefaults.standard.set(BoostInjection.Dark.filter.rawValue, forKey: BoostInjection.darkKey)
-        BoostStore.shared.put(boost)
+        BoostStore.shared.put(boost, unsaved: false)
         for (name, link, expected) in sites {
             let tab = manager.newTab(url: nil, select: true)
             manager.isCommandBarVisible = false
@@ -823,7 +823,7 @@ extension SelfTest {
                 }
                 var seen: [String] = []
                 for (scope, boosts, extra) in scopes {
-                    boosts.forEach { BoostStore.shared.put($0) }
+                    boosts.forEach { BoostStore.shared.put($0, unsaved: false) }
                     let got = await dark(page)
                     boosts.forEach(BoostStore.shared.remove)
                     if got != engine.rawValue + extra { seen.append("\(scope): \(got)") }
@@ -879,7 +879,7 @@ extension SelfTest {
         boost.style = BoostStyle(dark: true)
         UserDefaults.standard.set(BoostInjection.Dark.recolour.rawValue, forKey: BoostInjection.darkKey)
         for engine in ["off", "recolour"] {
-            if engine == "off" { BoostStore.shared.remove(boost) } else { BoostStore.shared.put(boost) }
+            if engine == "off" { BoostStore.shared.remove(boost) } else { BoostStore.shared.put(boost, unsaved: false) }
             let tab = manager.newTab(url: nil, select: true)
             manager.isCommandBarVisible = false
             tab.webView.loadHTMLString(page, baseURL: URL(string: "http://\(host)/rest-\(engine)"))

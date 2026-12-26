@@ -65,7 +65,6 @@ extension SelfTest {
             if let field = window.firstResponder as? NSTextView {
                 field.insertText(query, replacementRange: NSRange(location: 0, length: (field.string as NSString).length))
             }
-            // typing folds the scope buttons away, which re-hosts the field
             try? await Task.sleep(for: .milliseconds(600))
             let wasKey = window.isKeyWindow
             let typed = window.firstResponder as? NSTextView
@@ -412,7 +411,7 @@ extension SelfTest {
         TabStateStore.save(Data("now".utf8), for: id, immediately: true)
         record(
             "tabstate: an immediate save lands before it returns",
-            TabStateStore.load(id) == Data("now".utf8))
+            TabStateStore.read(id) == Data("now".utf8))
 
         // a queued save never brings back a removed tab's state, nor beats a newer immediate save
         let raceID = UUID()
@@ -423,7 +422,7 @@ extension SelfTest {
         TabStateStore.save(Data("fresh".utf8), for: raceID, immediately: true)
         record(
             "tabstate: a queued save never overwrites a newer immediate save",
-            TabStateStore.load(raceID) == Data("fresh".utf8))
+            TabStateStore.read(raceID) == Data("fresh".utf8))
 
         // closing a tab doesn't wait behind queued writes; a privacy removal does, and is done on return
         let big = Data(repeating: 0x42, count: 500 * 1024)
@@ -443,10 +442,39 @@ extension SelfTest {
         record("tabstate: an immediate removal has deleted the file when it returns", gone)
         for other in crowd { TabStateStore.remove(other) }
 
+        // written states come back from memory: up to 2 MB of them, never an older one, never a card's digits
+        let many = (0..<40).map { _ in UUID() }
+        func onDisk(_ id: UUID) -> URL { AppStorageLocation.directory.appendingPathComponent("tabstate/\(id.uuidString).state") }
+        for (i, other) in many.enumerated() { TabStateStore.save(Data(repeating: UInt8(i), count: 200 * 1024), for: other) }
+        TabStateStore.save(Data("last".utf8), for: raceID, immediately: true)
+        for other in many { try? FileManager.default.removeItem(at: onDisk(other)) }
+        let recent = many.indices.filter { TabStateStore.load(many[$0]) == Data(repeating: UInt8($0), count: 200 * 1024) }
+        record(
+            "tabstate: the newest written states come back without a read, and all of them hold 2 MB at most",
+            recent == Array(30..<40), "\(recent.count) of 40, \(recent)")
+        for other in many { TabStateStore.remove(other) }
+        TabStateStore.save(Data("newer".utf8), for: raceID)
+        let atOnce = TabStateStore.load(raceID)
+        TabStateStore.remove(raceID)
+        TabStateStore.save(Data("again".utf8), for: raceID, immediately: true)
+        let afterRemoval = TabStateStore.load(raceID)
+        TabStateStore.sweep(keeping: [])
+        record(
+            "tabstate: a kept state never comes back once a newer save, a removal or the sweep has passed it",
+            atOnce == Data("newer".utf8) && afterRemoval == Data("again".utf8) && TabStateStore.load(raceID) == nil,
+            "\(atOnce.map { String(decoding: $0, as: UTF8.self) } ?? "none"), \(afterRemoval.map { String(decoding: $0, as: UTF8.self) } ?? "none")")
+        let card = Data("4242424242424242".utf8)
+        TabStateStore.save(withUnsafeBytes(of: UInt32(16).littleEndian) { Data($0) } + card + Data([6, 0, 0, 0]), for: raceID, immediately: true)
+        let kept = TabStateStore.load(raceID), written = try? Data(contentsOf: onDisk(raceID))
+        record(
+            "tabstate: a state comes back as it was written, without a card's digits",
+            kept != nil && kept == written && kept?.range(of: card) == nil)
+        TabStateStore.remove(raceID)
+
         // an oversized blob is dropped rather than written; the tab still comes back at its url
         TabStateStore.save(Data(repeating: 0x41, count: 600 * 1024), for: id)
         try? await Task.sleep(for: .milliseconds(300))
-        record("tabstate: an oversized blob is dropped", TabStateStore.load(id) == nil)
+        record("tabstate: an oversized blob is dropped", TabStateStore.read(id) == nil)
 
         TabStateStore.save(Data("keep".utf8), for: id)
         let doomed = UUID()
@@ -455,7 +483,7 @@ extension SelfTest {
         TabStateStore.sweep(keeping: [id])
         record(
             "tabstate: the sweep drops orphans and keeps the rest",
-            TabStateStore.load(id) != nil && TabStateStore.load(doomed) == nil)
+            TabStateStore.read(id) != nil && TabStateStore.read(doomed) == nil)
         TabStateStore.remove(id)
 
         // end to end: a live page's state is written under the tab's own id, and
@@ -474,7 +502,7 @@ extension SelfTest {
         record("tabstate: a loaded tab has interaction state", live?.isEmpty == false)
         TabStateStore.save(live, for: tab.id)
         try? await Task.sleep(for: .milliseconds(300))
-        record("tabstate: it is filed under the tab's id", TabStateStore.load(tab.id) != nil)
+        record("tabstate: it is filed under the tab's id", TabStateStore.read(tab.id) != nil)
 
         // the restore path: a lazily-restored tab takes the blob, and waking it
         // replays the session entry instead of loading the url fresh

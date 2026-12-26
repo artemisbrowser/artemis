@@ -124,7 +124,7 @@ extension SelfTest {
         manager.closedTabs.removeAll { $0.act === slept }
         manager.selectedTabID = shownBefore
 
-        // an incognito window that closes with its pages falls back onto spaces[0], and leaves it alone
+        // an incognito window emptied by a bulk close stays open; closed, it falls back onto spaces[0] and leaves it alone
         let probe = Space(name: "Probe", icon: "circle.fill")
         let untouched = BrowserTab(restoring: URL(string: "https://bulk-probe.selftest.example/")!, pinned: false)
         probe.tabs = [untouched]
@@ -139,11 +139,13 @@ extension SelfTest {
         incognito.newTab(select: false)
         incognito.selection = Set(incognito.currentSpace.tabs.map(\.id))
         incognito.closeSelection()
+        let stayed = BrowserWindows.shared.manager(for: window) === incognito && incognito.privateSpace?.tabs.isEmpty == true
+        window.close()
+        await settle { incognito.privateSpace == nil }
         record(
             "bulk: an incognito window closed with all its pages leaves the shared spaces as they were",
-            incognito.privateSpace == nil && probe.selectedTabID == nil && untouched.pendingURL != nil,
-            "closed=\(incognito.privateSpace == nil) selected=\(probe.selectedTabID != nil)")
-        window.close()
+            stayed && incognito.privateSpace == nil && probe.selectedTabID == nil && untouched.pendingURL != nil,
+            "stayed=\(stayed) closed=\(incognito.privateSpace == nil) selected=\(probe.selectedTabID != nil)")
         manager.deleteSpace(probe)
 
         // tidy up whatever came back

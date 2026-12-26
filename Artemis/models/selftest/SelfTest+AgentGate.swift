@@ -403,12 +403,14 @@ extension SelfTest {
             "agent secrets: a card form that appears with no input is not pictured, even when asked at once",
             lateCard.failed && lateCard.text.contains("card form"), lateCard.text)
         _ = await holdCall(tab, "document.getElementById('late').remove(); return '';")
-        task.conceal("4111111111111111", in: tab.id)
+        tab.holdsAgentFill = true
         await look()
         let pictured = await agentCall(fd, "screenshot", ["tab": id])
+        tab.labForgetFills()
         record(
-            "agent secrets: what Artemis filled is cut from everything the agent is told, and that tab is no longer pictured",
-            !outline.contains("4111") && outline.contains("[secret]") && pictured.failed, "\(pictured.text) \(outline.suffix(300))")
+            "agent secrets: a tab Artemis filled shows the task its controls but no value or text, and is no longer pictured",
+            !outline.contains("4111") && outline.contains("[secret]") && !outline.contains("- text ") && outline.contains("[uid=")
+                && pictured.failed, "\(pictured.text) \(outline.suffix(300))")
 
         task.send("second")
         await agentSettled(task)
@@ -432,6 +434,26 @@ extension SelfTest {
             "agent task: it shows a tab only while the user is in one of its own",
             away.failed && stayed && !watched.failed, "\(away.text) \(stayed) \(watched.text)")
 
+        do {
+            let collapsed = manager.isSidebarCollapsed, glanced = manager.sidebarGlanceRequest, held = Set(task.space.tabs.map(\.id))
+            manager.isSidebarCollapsed = true
+            if let window = BrowserWindows.shared.window(of: manager) {
+                becomeKey(window)
+                await settle { window.occlusionState.contains(.visible) }
+            }
+            decide = { _ in .once }
+            let stopping = Task { await agentCall(fd, "open_tab", ["url": "http://\(host)/?stopped"]) }
+            await settle(.seconds(10)) { manager.sidebarGlanceRequest > glanced }
+            task.stop()
+            let stopped = await stopping.value
+            let opened = task.space.tabs.filter { !held.contains($0.id) }
+            opened.forEach { manager.close($0) }
+            manager.isSidebarCollapsed = collapsed
+            record(
+                "agent task: Stop while the sidebar peeks for a tab it is opening opens no tab",
+                manager.sidebarGlanceRequest > glanced && stopped.failed && stopped.text.contains("stopped") && opened.isEmpty,
+                "\(manager.sidebarGlanceRequest - glanced) \(stopped.text) \(opened.count)")
+        }
         task.stop()
         let stoppedScroll = await agentCall(fd, "scroll", ["tab": id])
         let stoppedShow = await agentCall(fd, "show_tab", ["tab": id])

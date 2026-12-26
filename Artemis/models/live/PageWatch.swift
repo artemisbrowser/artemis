@@ -50,12 +50,18 @@ nonisolated struct PageWatch: Codable, Identifiable, Hashable, Sendable {
 /// one profile's watches, in its own file
 @Observable
 final class PageWatchStore {
-    private(set) var watches: [PageWatch]
+    private(set) var watches: [PageWatch] {
+        didSet { pages = Set(watches.map(\.url)) }
+    }
+    /// the watched addresses: a finished check writes `watches` and leaves these equal, so their readers rest
+    private(set) var pages: Set<URL>
     @ObservationIgnored private let fileURL: URL
 
     init(fileURL: URL) {
         self.fileURL = fileURL
-        watches = AppStorageLocation.loadDurable([PageWatch].self, from: fileURL) ?? []
+        let watches = AppStorageLocation.loadRows([PageWatch].self, from: fileURL) ?? []
+        self.watches = watches
+        pages = Set(watches.map(\.url))
     }
 
     func add(_ watch: PageWatch) {
@@ -164,12 +170,14 @@ final class PageWatcher {
         }
     }
 
-    private func tick() {
+    /// checks the watch longest due; one whose space can't be read now waits without holding up the rest
+    func tick() {
         reschedule()
         let now = Date()
         let due = BrowserCore.shared.profiles.flatMap { profile in
             profile.pageWatches.watches.filter { watch in
                 !watch.paused && now.timeIntervalSince(watch.checked ?? .distantPast) >= Double(watch.every.rawValue)
+                    && Self.space(for: watch, in: profile) != nil
             }.map { (profile, $0) }
         }
         guard checking == nil, let next = due.min(by: { ($0.1.checked ?? .distantPast) < ($1.1.checked ?? .distantPast) })
@@ -246,12 +254,13 @@ final class PageWatcher {
     static func isWatched(_ tab: BrowserTab) -> Bool {
         guard !tab.isPrivate, let url = tab.url ?? tab.pendingURL, let profile = BrowserCore.shared.profile(tab.profileID)
         else { return false }
-        return profile.pageWatches.watches.contains { PageWatch.same($0.url, url) }
+        return profile.pageWatches.pages.contains { PageWatch.same($0, url) }
     }
 }
 
 /// a page loaded in a web view no window shows, read, then let go
-private final class HiddenPage: NSObject, WKNavigationDelegate {
+final class HiddenPage: NSObject, WKNavigationDelegate {
+    private static weak var reading: HiddenPage?
     private let webView: WKWebView
     private var loaded: CheckedContinuation<Bool, Never>?
 
@@ -277,13 +286,14 @@ private final class HiddenPage: NSObject, WKNavigationDelegate {
     /// the watched part's text, waiting up to 8 s for a scripted page to settle; nil for no page or no part
     static func text(at url: URL, selector: String?, store: WKWebsiteDataStore) async -> String? {
         let page = HiddenPage(store: store)
+        reading = page
         defer {
             page.webView.stopLoading()
             page.webView.navigationDelegate = nil
         }
         guard await page.load(url) else { return nil }
         var last: String?
-        for _ in 0..<16 {
+        for _ in 0..<16 where ProfileStore.isLive(store) {
             let now =
                 try? await page.webView.callAsyncJavaScript(
                     script, arguments: ["selector": selector ?? ""], in: nil, contentWorld: PageWatcher.world) as? String
@@ -292,6 +302,13 @@ private final class HiddenPage: NSObject, WKNavigationDelegate {
             try? await Task.sleep(for: .milliseconds(500))
         }
         return last?.isEmpty == false ? last : nil
+    }
+
+    /// ends the read under way in a deleted profile
+    static func stop(in profile: UUID) {
+        guard let reading, ProfileStore.profileID(of: reading.webView.configuration.websiteDataStore) == profile else { return }
+        reading.webView.stopLoading()
+        reading.finish(false)
     }
 
     private static let script = """
@@ -334,12 +351,15 @@ private final class HiddenPage: NSObject, WKNavigationDelegate {
         completionHandler(answer?.disposition ?? .cancelAuthenticationChallenge, answer?.credential)
     }
 
-    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { finish(false) }
+    // a load cut short by the page's own redirect isn't a failure; `load`'s time limit still ends the wait
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if (error as NSError).code != NSURLErrorCancelled { finish(false) }
+    }
 
     func webView(
         _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error
     ) {
-        finish(false)
+        if (error as NSError).code != NSURLErrorCancelled { finish(false) }
     }
 
     func webView(

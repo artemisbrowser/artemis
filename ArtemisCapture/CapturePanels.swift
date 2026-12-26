@@ -118,6 +118,11 @@ struct CaptureCoverPanel: View {
     let applies: Bool
 
     private var kind: CaptureMark.Kind? { applies ? editor.way.kind : editor.pickedMark?.kind }
+    private var strength: Double {
+        applies
+            ? editor.strength(of: editor.way.kind, sensitive: editor.selection.map(editor.isSensitive) ?? false)
+            : editor.pickedMark?.style.weight ?? 1
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -125,8 +130,8 @@ struct CaptureCoverPanel: View {
                 PanelSegments(title: "Hide With", selection: $editor.way, options: CaptureAction.allCases.filter(\.hidesText).map { ($0, $0.rawValue) })
             }
             PanelSlider(
-                title: "Strength", value: Binding { kind == .pixelate ? editor.pixel : editor.blur } set: { (editor.blur, editor.pixel) = ($0, $0) },
-                range: CaptureStyle.strengths, shown: String(format: "%.1f×", kind == .pixelate ? editor.pixel : editor.blur))
+                title: "Strength", value: Binding { strength } set: { (editor.blur, editor.pixel) = ($0, $0) },
+                range: CaptureStyle.strengths, shown: String(format: "%.1f×", strength))
             .disabled(kind != .blur && kind != .pixelate)
             if applies {
                 Toggle("Only Text", isOn: $editor.textOnly)
@@ -399,7 +404,7 @@ struct CaptureExportPanel: View {
         .padding(16)
         .task(id: Asked(revision: editor.document.revision, export: editor.export)) {
             try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled, let image = editor.document.render() else { return }
+            guard !Task.isCancelled, let image = await editor.document.rendered() else { return }
             result = await editor.export.data(for: image, scale: editor.document.scale)
         }
     }
@@ -449,13 +454,15 @@ struct CaptureScanPanel: View {
         }
     }
 
+    private var strength: Double { editor.strength(of: editor.pixelates ? .pixelate : .blur, sensitive: true) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             GlassSegments(title: "Cover With", selection: $editor.pixelates, options: [(false, "Blur"), (true, "Pixelate")])
                 .frame(maxWidth: .infinity)
             PanelSlider(
-                title: "Strength", value: Binding { editor.pixelates ? editor.pixel : editor.blur } set: { (editor.blur, editor.pixel) = ($0, $0) },
-                range: CaptureStyle.strengths, shown: String(format: "%.1f×", editor.pixelates ? editor.pixel : editor.blur))
+                title: "Strength", value: Binding { strength } set: { (editor.blur, editor.pixel) = ($0, $0) },
+                range: CaptureStyle.strengths, shown: String(format: "%.1f×", strength))
             if editor.scan == nil {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
@@ -486,7 +493,7 @@ struct CaptureScanPanel: View {
             }
             Divider()
             HStack(spacing: 6) {
-                Toggle("Warn before copying, saving or sharing", isOn: $warns)
+                Toggle("Warn before copying, saving, sharing or dragging", isOn: $warns)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
                 Capture.host.design.infoButton("The capture is read on this Mac and nothing is sent anywhere. Emails, phone numbers, cards, IBANs, keys, addresses and passwords are covered for you. Names, web addresses, file names, faces and codes are listed for you to cover.")

@@ -103,6 +103,20 @@ extension SelfTest {
             record("notifications: refusing reaches the page as denied", answer == "denied", answer)
         }
 
+        await load(tab.webView, site + "/")
+        await pressNatively(on: tab.webView)
+        _ = try? await tab.webView.callAsyncJavaScript("Notification.requestPermission(); return 0", contentWorld: .page)
+        for _ in 0..<30 where !asked() { try? await Task.sleep(for: .milliseconds(100)) }
+        if asked() {
+            await load(tab.webView, site + "/")
+            let ignored = await settle(tab.webView, "Notification.permission", to: "default")
+            record(
+                "notifications: a question left unanswered is no refusal on the site's next page",
+                ignored == "default" && !asked(), ignored)
+        } else {
+            note("notifications: skipped the unanswered question (the window isn't key)")
+        }
+
         manager.currentProfile.sitePermissions.set(.allow, for: site, .notifications, ephemeral: false)
         await load(tab.webView, site + "/")
         let remembered = await settle(tab.webView, "Notification.permission", to: "granted")

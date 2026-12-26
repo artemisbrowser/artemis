@@ -8,23 +8,22 @@ import SwiftUI
 import WebKit
 
 extension SelfTest {
-    /// between a space whose profile has favourites and one whose profile has none, the
-    /// favourites grow and shrink with the strip and the tab list moves with them.
-    /// the strip is driven as the sidebar's swipe drives it: by hand, then settled
+    /// a space's favourites sit at the top of its own column and slide with it: between a profile with
+    /// favourites and one without, each column's tabs stay where they rest in it, through a swipe
+    /// held, released, let go short, and a switch by click
     static func testFavouritesReveal(manager: TabManager) async {
-        func sidebarHost(in view: NSView) -> NSView? {
-            view is PassthroughHostingView<AnyView>
-                ? view : view.subviews.lazy.compactMap { sidebarHost(in: $0) }.first
-        }
-        func scrollViews(_ view: NSView) -> [NSView] {
-            (view is NSScrollView ? [view] : []) + view.subviews.flatMap(scrollViews)
-        }
-        guard let window = BrowserWindows.shared.window(of: manager), let content = window.contentView
+        func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
+        guard let window = BrowserWindows.shared.window(of: manager), let content = window.contentView,
+            let host = views(content).first(where: { $0 is PassthroughHostingView<AnyView> })
         else { return record("favourites reveal: the window is up", false) }
-        /// the tab list's top edge in window points, origin bottom-left
-        func listTop() -> CGFloat {
-            guard let host = sidebarHost(in: content) else { return 0 }
-            return scrollViews(host).filter { $0.bounds.height > 40 }.map { $0.convert($0.bounds, to: nil).maxY }.max() ?? 0
+        func lists() -> [NSScrollView] { views(host).compactMap { $0 as? NSScrollView }.filter { $0.bounds.height > 40 } }
+        /// each column's tab list top edge in window points, origin bottom-left
+        func tops() -> [ObjectIdentifier: CGFloat] {
+            Dictionary(lists().map { (ObjectIdentifier($0), $0.convert($0.bounds, to: nil).maxY) }) { a, _ in a }
+        }
+        /// the live column's
+        func liveTop() -> CGFloat {
+            lists().first { views($0).contains { $0 is ScrollViewProbe.Probe } }.map { $0.convert($0.bounds, to: nil).maxY } ?? 0
         }
         let before = manager.sessionSnapshot()
         let wasCollapsed = manager.isSidebarCollapsed
@@ -55,75 +54,72 @@ extension SelfTest {
             manager.toggleEssential(tab)
             try? await Task.sleep(for: .milliseconds(500))
         }
-        let full = listTop()
+        let full = liveTop()
         await land(on: other)
-        let none = listTop()
-        let half = (full + none) / 2
-        func near(_ top: CGFloat, _ target: CGFloat) -> Bool { abs(top - target) < abs(none - full) * 0.2 }
-        /// frames sampled strictly between two tops while `change` plays out
-        func framesBetween(_ start: CGFloat, _ end: CGFloat, _ change: () -> Void) async -> Int {
+        let none = liveTop()
+        /// the most any column's list moved up or down while `change` plays out, sampled every 10 ms
+        func moved(_ change: () -> Void) async -> CGFloat {
+            let start = tops()
             change()
-            var between = 0
-            for _ in 0..<50 {
+            var most: CGFloat = 0
+            for _ in 0..<60 {
                 try? await Task.sleep(for: .milliseconds(10))
-                let top = listTop()
-                if top > min(start, end) + 2 && top < max(start, end) - 2 { between += 1 }
+                for (list, top) in tops() {
+                    if let was = start[list] { most = max(most, abs(top - was)) }
+                }
             }
             try? await Task.sleep(for: .milliseconds(300))
-            return between
+            return most
         }
-        func drag(from slot: Int, toward next: Int) async -> CGFloat {
-            manager.spacePagePosition = Double(slot + next) / 2
-            manager.backdropPosition = Double(slot + next) / 2
-            try? await Task.sleep(for: .milliseconds(300))
-            return listTop()
+        func drag(from slot: Int, toward next: Int) async -> [CGFloat] {
+            let moves = await moved {
+                manager.spacePagePosition = Double(slot + next) / 2
+                manager.backdropPosition = Double(slot + next) / 2
+            }
+            return [moves] + tops().values.sorted()
         }
         func release(to slot: Int) {
             withAnimation(Motion.spaceColorSettle) { manager.backdropPosition = Double(slot) }
-            withAnimation(Motion.carousel) { manager.spacePagePosition = Double(slot) }
+            withTransaction(.carouselSettle) { manager.spacePagePosition = Double(slot) }
         }
         /// the swipe's end: the model catches up once the strip is at rest
-        func commit(_ space: Space) async -> CGFloat {
-            let top = listTop()
-            manager.selectSpace(space)
-            try? await Task.sleep(for: .milliseconds(300))
-            return listTop() - top
-        }
+        func commit(_ space: Space) async -> CGFloat { await moved { manager.selectSpace(space) } }
+        func shows(_ held: [CGFloat], _ top: CGFloat) -> Bool { held.dropFirst().contains { abs($0 - top) < 1 } }
 
         let growing = await drag(from: index, toward: index - 1)
-        let grown = await framesBetween(half, full) { release(to: index - 1) }
+        let grown = await moved { release(to: index - 1) }
         let jumpIn = await commit(favoured)
         let shrinking = await drag(from: index - 1, toward: index)
-        let shrunk = await framesBetween(half, none) { release(to: index) }
+        let shrunk = await moved { release(to: index) }
         let jumpOut = await commit(other)
         record(
-            "favourites reveal: halfway through a swipe they are half grown either way, the tabs below with them",
-            none - full > 20 && near(growing, half) && near(shrinking, half),
-            "tab list top \(full) with favourites, \(none) without, \(growing) swiping in, \(shrinking) swiping out")
+            "favourites reveal: halfway through a swipe each column's tabs sit where they rest, under its own favourites or at the top",
+            none - full > 20 && [growing, shrinking].allSatisfy { $0[0] < 1 && shows($0, full) && shows($0, none) },
+            "tab list top \(full) with favourites, \(none) without; held halfway in (moved, tops) \(growing), out \(shrinking)")
         record(
-            "favourites reveal: a released swipe carries them the rest of the way, and its end moves nothing",
-            grown >= 2 && shrunk >= 2 && abs(jumpIn) < 1 && abs(jumpOut) < 1,
-            "frames between: \(grown) in, \(shrunk) out; moved at the end \(jumpIn) in, \(jumpOut) out")
+            "favourites reveal: a released swipe and its end move no column's tabs up or down",
+            max(grown, shrunk, jumpIn, jumpOut) < 1,
+            "moved: \(grown) settling in, \(shrunk) settling out; at the end \(jumpIn) in, \(jumpOut) out")
 
         _ = await drag(from: index, toward: index - 1)
-        let backOut = await framesBetween(half, none) { release(to: index) }
-        let restNone = listTop()
+        let backOut = await moved { release(to: index) }
+        let restNone = liveTop()
         await land(on: favoured)
         _ = await drag(from: index - 1, toward: index)
-        let backIn = await framesBetween(half, full) { release(to: index - 1) }
-        let restFull = listTop()
+        let backIn = await moved { release(to: index - 1) }
+        let restFull = liveTop()
         record(
-            "favourites reveal: a swipe let go short takes them back the way they came",
-            backOut >= 2 && backIn >= 2 && abs(restNone - none) < 1 && abs(restFull - full) < 1,
-            "frames between: \(backOut) back out, \(backIn) back in; rests at \(restNone) for \(none), \(restFull) for \(full)")
+            "favourites reveal: a swipe let go short moves no column's tabs and rests where it began",
+            max(backOut, backIn) < 1 && abs(restNone - none) < 1 && abs(restFull - full) < 1,
+            "moved \(backOut) back out, \(backIn) back in; rests at \(restNone) for \(none), \(restFull) for \(full)")
 
-        let out = await framesBetween(full, none) { manager.selectSpace(other) }
-        let back = await framesBetween(none, full) { manager.selectSpace(favoured) }
-        let rest = listTop()
+        let out = await moved { manager.selectSpace(other) }
+        let back = await moved { manager.selectSpace(favoured) }
+        let rest = liveTop()
         record(
-            "favourites reveal: a switch by click or shortcut grows and shrinks them through its glide",
-            out >= 2 && back >= 2 && abs(rest - full) < 1,
-            "frames between: \(out) out, \(back) back; rests at \(rest) for \(full)")
+            "favourites reveal: a switch by click or shortcut slides the columns and moves no tabs up or down",
+            max(out, back) < 1 && abs(rest - full) < 1,
+            "moved \(out) out, \(back) back; rests at \(rest) for \(full)")
     }
 }
 #endif

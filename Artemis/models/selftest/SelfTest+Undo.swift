@@ -697,5 +697,17 @@ extension SelfTest {
             "undo: New Space can be undone, and its redo is named for it",
             !manager.spaces.contains { $0.id == extra.id } && undo.redoActionName == "New Space", undo.redoActionName)
     }
+
+    /// a clear inside a disabled stretch leaves registration off until the stretch's own enable
+    static func testUndoKeepsDisable(manager: TabManager) async {
+        let undo = manager.undo
+        undo.disableUndoRegistration()
+        manager.clearAllUndo()
+        let off = !undo.isUndoRegistrationEnabled
+        if off { undo.enableUndoRegistration() }
+        record(
+            "undo: clearing every stack while registration is off keeps it off until its matching enable",
+            off && undo.isUndoRegistrationEnabled, "off after the clear \(off)")
+    }
 }
 #endif

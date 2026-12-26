@@ -70,8 +70,8 @@ struct PageLoadBar: View {
             withAnimation(Motion.fade) { shown = false } completion: { if target == nil { fill = 0 } }
             return
         }
-        if new < fill {
-            // a reload over the last load's tail starts again from the left
+        if new < fill || !shown {
+            // a reload over the last load's tail starts again from the left; a hidden bar has nothing to animate
             fill = new
         } else {
             withAnimation(Motion.progress) { fill = new }

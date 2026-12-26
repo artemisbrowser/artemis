@@ -10,11 +10,12 @@ import WebKit
 
 extension SelfTest {
     /// a loopback page holding one 200×120 card, its status, how often each path was fetched and what it sent to
-    /// "/report?"; `/embed/v1` is the lab's video player, which writes what it could reach into its title
+    /// "/report?", and the cookies "/" was last asked with; `/embed/v1` is the lab's video player, which writes what it could reach into its title
     private final class EaselSite: Sendable {
-        let state = OSAllocatedUnfairLock(initialState: (html: "", status: 200, hits: [String: Int](), report: ""))
+        let state = OSAllocatedUnfairLock(initialState: (html: "", status: 200, hits: [String: Int](), report: "", cookies: ""))
         var hits: Int { loads(of: "/") }
         var report: String { state.withLock { $0.report } }
+        var cookies: String { state.withLock { $0.cookies } }
 
         func loads(of path: String) -> Int { state.withLock { $0.hits[path, default: 0] } }
 
@@ -25,6 +26,11 @@ extension SelfTest {
                     <div id="card" style="position:absolute;left:\(x)px;top:\(y)px;width:200px;height:120px;background:\(color)"></div></body></html>
                     """
             }
+        }
+
+        /// an email-first sign-in page: no card, no password field
+        func askForEmail() {
+            state.withLock { $0.html = "<html><body style='margin:0;background:#fff;height:3000px'><input type=email></body></html>" }
         }
 
         func fail(_ status: Int) { state.withLock { $0.status = status } }
@@ -81,8 +87,9 @@ extension SelfTest {
                         let target = text.hasPrefix("GET ") ? text.split(separator: " ", maxSplits: 2).dropFirst().first.map(String.init) ?? "" : ""
                         let path = String(target.prefix { $0 != "?" })
                         let html = "Content-Type: text/html; charset=utf-8\r\n"
-                        let (page, status, headers) = state.withLock { (site: inout (html: String, status: Int, hits: [String: Int], report: String)) -> (String, Int, String) in
+                        let (page, status, headers) = state.withLock { (site: inout (html: String, status: Int, hits: [String: Int], report: String, cookies: String)) -> (String, Int, String) in
                             site.hits[path, default: 0] += 1
+                            if path == "/" { site.cookies = text.split(separator: "\r\n").first { $0.lowercased().hasPrefix("cookie:") }.map(String.init) ?? "" }
                             if path == "/report" { site.report += (String(target.dropFirst("/report?".count)).removingPercentEncoding ?? "") + ";" }
                             switch path {
                             case "/": return (site.html, site.status, html)
@@ -101,6 +108,53 @@ extension SelfTest {
                 }
             }
             return (fd, UInt16(bigEndian: address.sin_port))
+        }
+    }
+
+    /// times, never fails: 12 live pictures, the most a refresh takes, one after another, and the web processes they start
+    static func probeEaselLive(manager: TabManager) async {
+        let site = EaselSite()
+        site.show(color: "#d00000", x: 40, y: 40)
+        guard let server = site.serve() else { return record("easelprobe: the loopback page serves", false) }
+        defer { close(server.socket) }
+        let store = BrowserCore.shared.profile(of: manager.currentSpace).dataStore
+        let sites = ["127.0.0.1", "localhost"].map { URL(string: "http://\($0):\(server.port)/")! }
+        let source = EaselLiveSource(
+            selector: "#card", crop: CGRect(x: 0, y: 0, width: 200, height: 120), width: 1000, fallback: CGRect(x: 40, y: 40, width: 200, height: 120))
+        for (shared, count) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
+            let before = Set(Bench.family().map(\.pid))
+            let watch = Task.detached {
+                var seen = Set<pid_t>(), most = 0, mb = 0.0
+                while !Task.isCancelled {
+                    let new = Bench.family().filter { !before.contains($0.pid) }
+                    seen.formUnion(new.map(\.pid))
+                    most = max(most, new.count)
+                    mb = max(mb, new.reduce(0) { $0 + $1.mb })
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+                return (seen.count, most, mb)
+            }
+            var each: [Double] = [], pictured = 0
+            let one = shared ? PageSnapshot(store: store) : nil
+            for n in 0..<12 {
+                let page = one ?? PageSnapshot(store: store), started = Date()
+                if case .picture = await page.picture(source, at: sites[n % count]) { pictured += 1 }
+                each.append(Date().timeIntervalSince(started) * 1000)
+                if one == nil { page.close() }
+            }
+            // as the app does: a shared page closes 2 s after the run's last picture
+            if let one {
+                try? await Task.sleep(for: .seconds(2))
+                one.close()
+            }
+            try? await Task.sleep(for: .seconds(3))
+            watch.cancel()
+            let (started, most, mb) = await watch.value, left = Set(Bench.family().map(\.pid)).subtracting(before).count
+            each.sort()
+            record(
+                "easelprobe: 12 live pictures in a row, \(shared ? "one page for all" : "a page each"), \(count == 1 ? "one site" : "two sites in turn")", true,
+                "\(pictured) pictured, \(started) processes started, at most \(most) at once (\(Int(mb)) MB), \(left) still up 3 s after the page closed; "
+                    + String(format: "each p50 %.0f, max %.0f ms", each[each.count / 2], each.last ?? 0))
         }
     }
 
@@ -126,9 +180,8 @@ extension SelfTest {
             manager.selectSpace(home)
             manager.deleteSpace(space)
             for entry in manager.archive.entries where entry.url == url || EaselPages.id(of: entry.url) == id { manager.archive.remove(entry) }
-            service.flushAll()
             for easel in service.easels(in: folder) where !before.contains(easel.id) {
-                try? FileManager.default.removeItem(at: folder.appendingPathComponent(easel.id, isDirectory: true))
+                dropEasel(easel.id, in: folder)
             }
         }
 
@@ -240,6 +293,27 @@ extension SelfTest {
         record(
             "easel live: a good refresh after a failure clears it", recovered.failure == nil && recovered.asset != nil,
             "failure \(recovered.failure ?? "nil")")
+        let good = item()
+        site.askForEmail()
+        await service.refresh(canvas)
+        let missing = item()
+        let still = good.asset.map { FileManager.default.fileExists(atPath: assets.appendingPathComponent($0).path) } ?? false
+        record(
+            "easel live: a page without the captured part keeps the last picture",
+            good.asset != nil && missing.asset == good.asset && missing.refreshed == good.refreshed && missing.failure == "failed" && still,
+            "asset kept \(missing.asset == good.asset), file \(still), failure \(missing.failure ?? "nil")")
+        site.show(color: "#00a000", x: 520, y: 1500)
+        await service.refresh(canvas)
+        let shared = EaselPages.shared.hiddenPage
+        // starts before the last refresh's page is due to close at 2 s and runs past it
+        try? await Task.sleep(for: .milliseconds(1600))
+        await service.refresh(canvas)
+        let again = EaselPages.shared.hiddenPage
+        try? await Task.sleep(for: .milliseconds(2500))
+        record(
+            "easel live: refreshes in a row share one hidden page, let go 2 s after the last",
+            shared != nil && again == shared && EaselPages.shared.hiddenPage == nil && item().failure == nil,
+            "shared \(shared != nil && again == shared), let go \(EaselPages.shared.hiddenPage == nil), failure \(item().failure ?? "nil")")
 
         manager.selectedTabID = page.id
         await settle { manager.isShowing(page) }
@@ -273,6 +347,29 @@ extension SelfTest {
         record(
             "easel live: locked-space-waits", lockedHits == 0 && locked.failure == nil && site.hits == hits + 1,
             "\(lockedHits) loads while locked, failure \(locked.failure ?? "nil"), \(site.hits - hits) after, \(mounted)")
+
+        let owner = manager.currentProfile, mover = manager.createProfile(name: "SelfTest Easel Cookies", icon: "person")
+        for (profile, value) in [(owner, "owner"), (mover, "mover")] {
+            let cookie = HTTPCookie(properties: [.name: "easelwho", .value: value, .domain: "127.0.0.1", .path: "/", .expires: Date(timeIntervalSinceNow: 600)])
+            if let cookie { await profile.dataStore.httpCookieStore.setCookie(cookie) }
+        }
+        manager.setProfile(mover.id, for: space)
+        if let tab = easelTab() { manager.selectedTabID = tab.id }
+        await settle(.seconds(10)) {
+            easelTab().map(manager.isShowing) == true && easelTab().flatMap { EaselPages.canvas(over: $0) }?.window?.occlusionState.contains(.visible) == true
+        }
+        hits = site.hits
+        let moved = easelTab().flatMap { EaselPages.canvas(over: $0) }
+        if let moved { await service.refresh(moved) }
+        record(
+            "easel live: a moved easel's capture refreshes as the profile the easel belongs to",
+            moved != nil && site.hits == hits + 1 && site.cookies.contains("easelwho=owner") && !site.cookies.contains("easelwho=mover"),
+            "canvas \(moved != nil), \(site.hits - hits) loads, sent \(site.cookies)")
+        manager.setProfile(owner.id, for: space)
+        manager.deleteProfile(mover)
+        for cookie in await owner.dataStore.httpCookieStore.allCookies() where cookie.name == "easelwho" {
+            await owner.dataStore.httpCookieStore.deleteCookie(cookie)
+        }
 
         let watch = URL(string: "http://127.0.0.1:\(server.port)/watch/v1")!, embed = URL(string: "http://127.0.0.1:\(server.port)/embed/v1")!
         EaselPlayer.trusted.append { $0 == watch ? embed : nil }
@@ -431,17 +528,15 @@ extension SelfTest {
                 "easel live: pan and zoom keep it on the card",
                 near(zoomed, zoomedWant) && zoomed.width > start.width && near(panned, pannedWant) && panned.minY > zoomed.minY && player.superview === canvas,
                 "\(start) → \(zoomed) → \(panned)")
-            pan(-4000)
-            let pinned = player.frame, gap = canvas.bounds.height - pinned.maxY, margin = 200 * zoomed.width / start.width
-            // the view stops a margin past the card's bottom, or, in a view taller than card and margin, with the card's top at its top
-            let stops = abs(gap - margin) < 1 || (gap > margin && pinned.minY > 0 && pinned.minY < pinned.height / 2)
+            pan(-200)
+            let roamed = player.frame
             record(
-                "easel live: panning stops 200 points past the card, or with the card at the top, and the player stays on it",
-                stops && near(pinned, tests.playerFrame(ofItem: 0, on: canvas)), "\(pinned) in \(canvas.bounds.size), gap \(gap) for \(margin)")
+                "easel live: a pan back up moves the card the whole way, and the player stays on it",
+                abs(roamed.minY - panned.minY + 200) < 1 && near(roamed, tests.playerFrame(ofItem: 0, on: canvas)), "\(panned) → \(roamed)")
             key(29, "0", .command)
         } else {
             record("easel live: pan and zoom keep it on the card", false, "no player")
-            record("easel live: panning stops 200 points past the card, or with the card at the top, and the player stays on it", false, "no player")
+            record("easel live: a pan back up moves the card the whole way, and the player stays on it", false, "no player")
         }
 
         if let player = livePlayer() {
@@ -693,7 +788,7 @@ extension SelfTest {
         defer { close(server.socket) }
         let source = EaselLiveSource(
             selector: "#card", crop: CGRect(x: 0, y: 0, width: 200, height: 120), width: 1000, fallback: CGRect(x: 0, y: 0, width: 200, height: 120))
-        let picturing = Task { await PageSnapshot.picture(source, at: URL(string: "http://127.0.0.1:\(server.port)/")!, store: .nonPersistent()) }
+        let picturing = Task { await PageSnapshot(store: .nonPersistent()).picture(source, at: URL(string: "http://127.0.0.1:\(server.port)/")!) }
         var asked = false
         let started = Date()
         while !site.report.contains("result="), Date().timeIntervalSince(started) < 8 {
@@ -716,7 +811,7 @@ extension SelfTest {
             title, report.contains("rtc=undefined") && !asked && (!answered || report.contains("result=NotAllowedError") || report.contains("result=TypeError")),
             "page reported \(report.isEmpty ? "nothing" : report), asked \(asked)")
 
-        let snapshot = PageSnapshot(store: ProfileStore.dataStore(for: Profile.defaultID), width: 400)
+        let snapshot = PageSnapshot(store: ProfileStore.dataStore(for: Profile.defaultID))
         let user = await vpnAnswer(snapshot, in: WKWebView(), profile: Profile.defaultID)
         record(
             "easel live: a live capture's hidden page answers its profile's VPN proxy with the VPN's own credentials",

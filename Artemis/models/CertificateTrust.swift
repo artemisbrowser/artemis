@@ -6,6 +6,25 @@ import Foundation
 import Security
 import SecurityInterface
 
+/// a certificate the system refused for `host`; equal only for the same host and the same certificate
+struct RefusedCertificate: Hashable {
+    let host: String
+    let trust: SecTrust
+    private let leaf: Data
+
+    init?(host: String, trust: SecTrust) {
+        guard let leaf = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.first else { return nil }
+        (self.host, self.trust, self.leaf) = (host, trust, SecCertificateCopyData(leaf) as Data)
+    }
+
+    static func == (a: Self, b: Self) -> Bool { a.host == b.host && a.leaf == b.leaf }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(host)
+        hasher.combine(leaf)
+    }
+}
+
 /// one profile's hosts whose refused certificate the user chose to trust. each exception
 /// is a `SecTrustCopyExceptions` blob, bound to one certificate: a host that
 /// presents a different one is refused, and asked about, again
@@ -14,35 +33,46 @@ final class CertificateTrust {
     private struct Exception: Codable {
         var blob: Data
         var expires: Date
+
+        init(blob: Data, expires: Date = .now.addingTimeInterval(CertificateTrust.exceptionAge)) {
+            self.blob = blob
+            self.expires = expires
+        }
+
+        /// a file of bare blobs carries no expiry: each gets a full term from now
+        init(from decoder: Decoder) throws {
+            guard let saved = try? decoder.container(keyedBy: CodingKeys.self) else {
+                self.init(blob: try decoder.singleValueContainer().decode(Data.self))
+                return
+            }
+            self.init(blob: try saved.decode(Data.self, forKey: .blob), expires: try saved.decode(Date.self, forKey: .expires))
+        }
     }
     /// regular pages' exceptions, each for `exceptionAge`
     private var exceptions: [String: Exception]
     /// accepted in this profile's incognito windows: never written, and the only ones incognito pages apply
     private var ephemeralExceptions: [String: Data] = [:]
     private static let exceptionAge: TimeInterval = 7 * 86_400
-    private let fileURL: URL
+    let fileURL: URL
 
     /// hosts that sent Strict-Transport-Security over a trusted connection
-    private struct StrictHost: Codable {
+    nonisolated private struct StrictHost: Codable {
         var expires: Date
         var includesSubdomains: Bool
     }
     private var strictHosts: [String: StrictHost]
     /// learned in incognito: never written
     private var ephemeralStrictHosts: [String: StrictHost] = [:]
-    private let strictURL: URL
+    let strictURL: URL
     private static let maxStrictAge: TimeInterval = 365 * 86_400
 
     init(fileURL: URL, strictURL: URL) {
         self.fileURL = fileURL
         self.strictURL = strictURL
         let now = Date()
-        // a file of bare blobs carries no expiry: each gets a full term from now
-        exceptions = (AppStorageLocation.loadDurable([String: Exception].self, from: fileURL)
-            ?? AppStorageLocation.loadDurable([String: Data].self, from: fileURL)?
-                .mapValues { Exception(blob: $0, expires: now.addingTimeInterval(Self.exceptionAge)) }
-            ?? [:]).filter { $0.value.expires > now }
-        strictHosts = (AppStorageLocation.loadDurable([String: StrictHost].self, from: strictURL) ?? [:])
+        exceptions = (AppStorageLocation.loadRows([String: Exception].self, from: fileURL) ?? [:])
+            .filter { $0.value.expires > now }
+        strictHosts = (AppStorageLocation.loadRows([String: StrictHost].self, from: strictURL) ?? [:])
             .filter { $0.value.expires > now }
     }
 
@@ -74,7 +104,7 @@ final class CertificateTrust {
             ephemeralExceptions[host] = blob
             return true
         }
-        exceptions[host] = Exception(blob: blob, expires: .now.addingTimeInterval(Self.exceptionAge))
+        exceptions[host] = Exception(blob: blob)
         save()
         return true
     }
@@ -112,7 +142,7 @@ final class CertificateTrust {
     /// adds `url`'s unexpired learned hosts; a host this profile already holds keeps its own entry
     func learnStrictHosts(from url: URL) {
         let now = Date()
-        let seeded = (AppStorageLocation.loadDurable([String: StrictHost].self, from: url) ?? [:])
+        let seeded = (AppStorageLocation.loadRows([String: StrictHost].self, from: url) ?? [:])
             .filter { $0.value.expires > now }
         guard !seeded.isEmpty else { return }
         strictHosts.merge(seeded) { mine, _ in mine }
@@ -193,10 +223,9 @@ final class CertificateTrust {
     }
 
     private func saveStrict(keepsBackup: Bool = true) {
-        guard let data = try? JSONEncoder().encode(strictHosts) else { return }
         if keepsBackup {
-            AppStorageLocation.writeDurable(data, to: strictURL)
-        } else {
+            AppStorageLocation.writeDurable(encoding: strictHosts, to: strictURL)
+        } else if let data = try? JSONEncoder().encode(strictHosts) {
             AppStorageLocation.writeDurableNow(data, to: strictURL, keepsBackup: false)
         }
     }

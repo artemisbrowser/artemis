@@ -35,6 +35,10 @@ extension SelfTest {
         guard let task = manager.agentTask, let window = BrowserWindows.shared.window(of: manager),
             let editor = window.firstResponder as? NSTextView
         else { return record(name, false, "the field has no focus") }
+        // posted keys reach only the active app's key window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        await settle { NSApp.isActive && window.isKeyWindow }
         editor.insertText("ab", replacementRange: editor.selectedRange())
         editor.setSelectedRange(NSRange(location: 1, length: 0))
         func press(_ flags: NSEvent.ModifierFlags) async {
@@ -49,10 +53,11 @@ extension SelfTest {
         }
         await press([])
         let typed = editor.string, early = task.entries.count
+        let keys = "active \(NSApp.isActive), key \(window.isKeyWindow) of \(NSApp.keyWindow.map { "\(type(of: $0)) \($0.title)" } ?? "none"), field \(window.firstResponder === editor)"
         await press(.command)
         record(
             name, typed == "a\nb" && early == 0 && task.entries.first?.kind == .user && task.entries.first?.text == "a\nb",
-            "\(typed.debugDescription) \(early) \(task.entries.map(\.text))")
+            "\(typed.debugDescription) \(early) \(task.entries.map(\.text)); \(keys)")
     }
 }
 #endif

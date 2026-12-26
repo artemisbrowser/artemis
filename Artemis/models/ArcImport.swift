@@ -32,10 +32,11 @@ nonisolated enum ArcImport {
     /// apps. Default also takes the other profiles' passwords; their cookies and history stay, named in `leftBehind`.
     /// Without a readable sidebar, Default still offers its history, cookies and passwords.
     static func read(root: URL) -> ImportedBrowser? {
-        let sidebar = (try? Data(contentsOf: root.appending(path: "StorableSidebar.json")))
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        let containers = (sidebar?["sidebar"] as? [String: Any])?["containers"] as? [[String: Any]]
-        let container = containers?.first(where: { $0["spaces"] != nil }) ?? [:]
+        var unread: [String] = []
+        let container: [String: Any] = Importers.read(root.appending(path: "StorableSidebar.json"), as: "spaces", unread: &unread) {
+            let sidebar = (try? JSONSerialization.jsonObject(with: $0) as? [String: Any])?["sidebar"] as? [String: Any]
+            return (sidebar?["containers"] as? [[String: Any]])?.first { $0["spaces"] != nil }
+        } ?? [:]
         guard !container.isEmpty || FileManager.default.fileExists(atPath: root.appending(path: "User Data/Default").path)
         else { return nil }
         let items = pairs(container["items"] as? [Any] ?? [])
@@ -84,10 +85,11 @@ nonisolated enum ArcImport {
         }
 
         var archive: [String: [ImportedArchive]] = [:]
-        if let data = try? Data(contentsOf: root.appending(path: "StorableArchiveItems.json")),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            for (_, item) in pairs(json["items"] as? [Any] ?? []) {
+        let archived = Importers.read(root.appending(path: "StorableArchiveItems.json"), as: "archived tabs", unread: &unread) {
+            try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+        }
+        if let archived {
+            for (_, item) in pairs(archived["items"] as? [Any] ?? []) {
                 guard let sidebar = item["sidebarItem"] as? [String: Any],
                     let info = (sidebar["data"] as? [String: Any])?["tab"] as? [String: Any],
                     let raw = info["savedURL"] as? String
@@ -124,8 +126,9 @@ nonisolated enum ArcImport {
                 cookies: cookies.map { [.chromium($0)] } ?? [], logins: logins.isEmpty ? nil : .chromium(logins),
                 searches: searches, addresses: addresses, extensions: ChromiumData.storeExtensions(in: directory),
                 historyCount: hasHistory ? ChromiumData.historyCount(history) : 0,
-                cookieCount: cookies.map(ChromiumData.cookieCount) ?? 0, loginCount: ChromiumData.loginCount(logins),
-                cardCount: cards, pageless: pageless[folder] ?? 0)
+                cookieCount: cookies.map { ChromiumData.cookieCount($0) } ?? 0, loginCount: ChromiumData.loginCount(logins),
+                cardCount: cards, unreadable: unread, pageless: pageless[folder] ?? 0,
+                notImported: cookies.map { ChromiumData.cookieCount($0, partitioned: true) } ?? 0 > 0 ? ["cookies of embedded sites"] : [])
         }
         let leftBehind = rowless.filter {
             ChromiumData.cookieFile(in: $0) != nil || FileManager.default.fileExists(atPath: $0.appending(path: "History").path)

@@ -338,7 +338,7 @@ private struct BoostEditor: View {
             Text("CSS").font(.caption).foregroundStyle(.secondary)
             code($boost.css, height: 140)
             if boost.host != Boost.everySite {
-                InfoLabel("Script", info: "Runs once the page has loaded.")
+                InfoLabel("Script", info: "Runs once the page has loaded. After you turn a Boost off, reload open pages to stop its script.")
                     .font(.caption).foregroundStyle(.secondary)
                 code($boost.js, height: 100)
                 Toggle(isOn: Binding { boost.pageAccess == true } set: { boost.pageAccess = $0 ? true : nil }) {
@@ -375,29 +375,30 @@ struct BoostReview: View {
     /// only CSS waits for approval: every site's Boost never runs a script
     private var cssOnly: Bool { everySite || boost.js.isEmpty }
 
-    private var reach: String? {
+    var reach: String {
         let profile = boost.profile.map { "Only in the profile \(BrowserCore.shared.profile($0)?.name ?? "that no longer exists")." }
-        let incognito = boost.inPrivate == true && !everySite ? "Also runs in incognito windows." : nil
-        let parts = [profile, incognito].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " ")
+        let frames = cssOnly ? nil : "It also runs where another site shows \(boost.host) inside its own page."
+        let incognito =
+            cssOnly ? "It also applies in incognito windows."
+            : boost.inPrivate == true ? "Also runs in incognito windows."
+            : boost.css.isEmpty ? nil : "Its CSS also applies in incognito windows, but its script doesn't."
+        return [profile, frames, incognito].compactMap { $0 }.joined(separator: " ")
+    }
+
+    var power: String {
+        if everySite { return "It can restyle every page you open, and CSS can send parts of a page to another site." }
+        let site = "\(boost.host) and its subdomains"
+        if cssOnly { return "It can restyle \(site), and CSS can send parts of its pages to another site." }
+        return "It can read and change everything on \(site), including what you type there"
+            + (boost.pageAccess == true ? ", and call the site's own code." : ".")
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(everySite ? "Apply this CSS on every site?" : cssOnly ? "Apply this CSS on \(boost.host)?" : "Run this script on \(boost.host)?")
                 .font(.headline)
-            Text(
-                everySite
-                    ? "It can restyle every page you open, and CSS can send parts of a page to another site."
-                    : cssOnly ? "It can restyle that site, and CSS can send parts of its pages to another site."
-                    : boost.pageAccess == true
-                        ? "It can read and change everything on that site, including what you type there, and call the site's own code."
-                        : "It can read and change everything on that site, including what you type there."
-            )
-            .font(.callout).foregroundStyle(.secondary)
-            if let reach {
-                Text(reach).font(.callout)
-            }
+            Text(power).font(.callout).foregroundStyle(.secondary)
+            if !reach.isEmpty { Text(reach).font(.callout) }
             ScrollView {
                 Text(everySite ? boost.css : [boost.css, boost.js].filter { !$0.isEmpty }.joined(separator: "\n\n"))
                     .font(.system(.caption, design: .monospaced))
@@ -411,7 +412,7 @@ struct BoostReview: View {
                 Button(cssOnly ? "Delete CSS" : "Delete Code", role: .destructive) {
                     if var cleared = BoostStore.shared.boosts.first(where: { $0.id == boost.id }) {
                         (cleared.css, cleared.js) = ("", "")
-                        BoostStore.shared.put(cleared)
+                        BoostStore.shared.put(cleared, unsaved: !BoostStore.shared.isSaved(cleared))
                     }
                     onDone()
                 }
@@ -519,7 +520,7 @@ struct ExtensionRow: View {
             }
             .font(.callout)
 
-            if ext.refusesMoreSites || !ext.extraSites.isEmpty || !ext.extraPermissions.isEmpty {
+            if ext.refusesMoreSites || ext.scriptSitesAllowed == false || !ext.extraSites.isEmpty || !ext.extraPermissions.isEmpty {
                 HStack(spacing: 6) {
                     Text("Access since install")
                     InfoButton(

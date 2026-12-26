@@ -121,6 +121,7 @@ extension SelfTest {
                 backing: .buffered, defer: false)
             stray.isReleasedWhenClosed = false
             stray.makeKeyAndOrderFront(nil)
+            ExtensionAPIBridge.shared.gestured(ext.context)
             let opened = await ExtensionAPIBridge.shared.handle(["artemisCompat": "sidePanel.open"], for: ext.context)
             let browser = BrowserWindows.shared.browserScope.flatMap(BrowserWindows.shared.window(of:))
             let isPanel = { (window: NSWindow) in window is NSPanel && window.title == ext.name }
@@ -148,6 +149,114 @@ extension SelfTest {
         } catch {
             record("bridge: probe extension installs", false, error.localizedDescription)
         }
+        await recordOffscreenEverywhere()
+        await recordNativeNamespaces()
+        await recordBrowserNotifications()
+    }
+
+    /// `chrome.offscreen` and `browser.offscreen` in a worker, a popup and a page all act on the document Artemis
+    /// holds, and a worker that restarts while it is open finds it
+    private static func recordOffscreenEverywhere() async {
+        BrowserTab.setFeature("ArtemisNoSuchFeature", false, on: WKPreferences())
+        record("offscreen: switching off a feature this WebKit lacks does nothing", true)
+        let manager = ExtensionManager.shared
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-offscreen-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let shared = #"""
+            const native = (message) => chrome.runtime.sendNativeMessage("app.artemis.compat", message);
+            const tried = (promise) => promise.then(() => "ok", () => "refused");
+            const parameters = { url: "off.html", reasons: ["DOM_PARSER"], justification: "self-test" };
+            const state = async (api) => [
+              (await api.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"] })).length,
+              await api.offscreen.hasDocument(), !!(await native({ artemisCompat: "contexts.list" })).offscreen].join("/");
+            const walk = async (api) => {
+              try {
+                const open = () => tried(api.offscreen.createDocument(parameters));
+                const close = () => tried(api.offscreen.closeDocument());
+                return [await open(), await open(), await state(api), await close(), await state(api), await close()].join(" ");
+              } catch (e) { return "threw " + e.message; }
+            };
+            const guard = async (api) => {
+              try {
+                const found = await api.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"],
+                  documentUrls: [api.runtime.getURL("off.html")] });
+                if (!found.length) await api.offscreen.createDocument(parameters);
+                return (found.length ? "kept " : "created ") + await api.runtime.sendMessage({ to: "offscreen" });
+              } catch (e) { return "threw " + e.message; }
+            };
+            const report = (where, fields) => native({ artemisCompat: "probe.report", where: "offscreen " + where, ...fields });
+            const walked = async (where) =>
+              report(where, { chrome: await walk(chrome), browser: await walk(globalThis.browser) });
+
+            """#
+        let files = [
+            "manifest.json": """
+                {"manifest_version": 3, "name": "Artemis Offscreen Probe", "version": "1.0",
+                 "permissions": ["offscreen", "storage"], "background": {"service_worker": "bg.js"},
+                 "action": {"default_popup": "popup.html"}}
+                """,
+            "bg.js": shared + #"""
+                self.addEventListener("install", () => self.skipWaiting());
+                chrome.storage.local.get("guarded").then(async ({ guarded }) => guarded
+                  ? report("restart", { chrome: await guard(chrome) }) : walked("worker"));
+                """#,
+            "popup.js": shared + #"walked("popup");"#,
+            "page.js": shared + #"""
+                walked("page").then(async () => {
+                  const first = await guard(chrome);
+                  await chrome.storage.local.set({ guarded: true });
+                  report("guard", { chrome: first });
+                });
+                """#,
+            "off.js": #"""
+                chrome.runtime.onMessage.addListener((message, sender, respond) => {
+                  if (message && message.to === "offscreen") respond("hi");
+                });
+                """#,
+            "popup.html": #"<!doctype html><script src="popup.js"></script>"#,
+            "page.html": #"<!doctype html><script src="page.js"></script>"#,
+            "off.html": #"<!doctype html><script src="off.js"></script>"#,
+        ]
+        for (name, body) in files {
+            try? body.write(to: root.appendingPathComponent(name), atomically: true, encoding: .utf8)
+        }
+        guard let tabs = manager.tabManager, let ext = try? await manager.installFromDisk(root) else {
+            return record("offscreen: the probe installs", false)
+        }
+        defer { manager.remove(ext) }
+        let heard = { (where: String, api: String) in
+            ExtensionProxyBridge.shared.probeReports.first { $0["where"] as? String == "offscreen " + `where` }?[api] as? String
+        }
+        let check = { (place: String) in
+            await settle(.seconds(15)) { heard(place, "browser") != nil }
+            for api in ["chrome", "browser"] {
+                let steps = heard(place, api) ?? "no report"
+                record("offscreen: create, second create, getContexts, hasDocument and close agree (\(api), \(place))",
+                    steps == "ok refused 1/true/true ok 0/false/false refused", steps)
+            }
+        }
+        manager.setEnabled(ext, true, in: Profile.defaultID)
+        await check("worker")
+        let context = ext.context(in: Profile.defaultID)
+        let action = manager.action(for: ext)
+        _ = action?.loadedPopupWebView
+        await check("popup")
+        action?.closePopup()
+        let url = context.baseURL.appendingPathComponent("page.html")
+        let page = tabs.newTab(url: url, configuration: context.webViewConfiguration, select: true)
+        page.load(url)
+        await check("page")
+        await settle(.seconds(15)) { heard("guard", "chrome") != nil }
+        tabs.close(page)
+        await settle(.seconds(60)) { context.spiValue(forKey: "_backgroundWebView") == nil }
+        let unloaded = context.spiValue(forKey: "_backgroundWebView") == nil
+        _ = await ExtensionAPIBridge.shared.handle(["artemisCompat": "background.wake"], for: context)
+        await settle(.seconds(15)) { heard("restart", "chrome") != nil }
+        let (first, again) = (heard("guard", "chrome") ?? "no report", heard("restart", "chrome") ?? "no report")
+        record("offscreen: a worker restarted while the document is open finds it, so \"getContexts, else create\" runs clean",
+            unloaded && first == "created hi" && again == "kept hi", "\(first), unloaded \(unloaded), \(again)")
     }
 }
 #endif

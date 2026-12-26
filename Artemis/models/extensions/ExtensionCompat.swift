@@ -14,7 +14,7 @@ nonisolated enum ExtensionCompat {
         "proxy", "privacy", "idle", "notifications", "offscreen", "identity", "sidePanel",
         "tabGroups", "management", "downloads", "search", "browsingData", "history", "topSites",
         "sessions", "fontSettings", "system", "tts", "userScripts", "contentSettings", "favicon", "printerProvider",
-        "pageCapture",
+        "pageCapture", "power", "declarativeContent",
     ]
 
     /// service-worker globals, or a stand-in `document` assigned, keep a background in a real
@@ -33,6 +33,11 @@ nonisolated enum ExtensionCompat {
     /// manifest key holding the host `identity.getRedirectURL` answers with;
     /// `runtime.getManifest()` exposes it to the shim synchronously
     static let redirectHostKey = "artemis_redirect_host"
+    /// manifest key telling the shim whether WebKit runs redirect rules of one priority last listed first
+    static let laterRedirectsFirstKey = "artemis_later_redirects_first"
+    /// a rule knows its place in the list only in a WebKit that sorts redirects by it
+    static let laterRedirectsFirst = NSClassFromString("_WKWebExtensionDeclarativeNetRequestRule")?
+        .instancesRespond(to: Selector(("declarationOrder"))) ?? false
     /// manifest key naming the permissions the patch added, which the consent leaves out
     static let addedPermissionsKey = "artemis_added_permissions"
     /// what the patch can add: the bridge channel, the registry userScripts runs on, and the name
@@ -43,7 +48,7 @@ nonisolated enum ExtensionCompat {
     /// to whether they exist (an empty file) or not (a failed fetch)
     private static let inertImportsKey = "artemis_inert_imports"
     /// bumped whenever the shim or the patch changes, so stored packages re-patch
-    static let shimVersion = 99
+    static let shimVersion = 135
 
     // MARK: - Entry point
 
@@ -71,7 +76,7 @@ nonisolated enum ExtensionCompat {
         }
         let unpacked = dir.appendingPathComponent("unpacked", isDirectory: true)
         try? fm.removeItem(at: unpacked)
-        guard await ZipArchive.extract(zip, to: unpacked), !holdsLink(unpacked),
+        guard await ZipArchive.extract(zip, to: unpacked) == .unpacked, !holdsLink(unpacked),
             let root = ExtensionInstaller.manifestRoot(under: unpacked),
             (try? stripPatchKeys(packageRoot: root)) != nil
         else {
@@ -153,6 +158,7 @@ nonisolated enum ExtensionCompat {
         return !shimmedPermissions.isDisjoint(with: declared)
     }
 
+    /// false when there was nothing to patch or some of it couldn't be written, which the next load patches again
     @discardableResult
     static func patchIfNeeded(packageRoot: URL, storedID: String? = nil) -> Bool {
         let manifestURL = packageRoot.appendingPathComponent("manifest.json")
@@ -160,7 +166,10 @@ nonisolated enum ExtensionCompat {
             var manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             needsShim(manifest: manifest),
             (manifest[markerKey] as? Int) != shimVersion
+                || manifest[laterRedirectsFirstKey] as? Bool != laterRedirectsFirst
         else { return false }
+
+        var isWhole = true
 
         // 1. the shim itself, inside the package so `script-src 'self'` allows it
         let shimDir = packageRoot.appendingPathComponent("__artemis", isDirectory: true)
@@ -171,6 +180,7 @@ nonisolated enum ExtensionCompat {
                 != nil
             else { return false }
         }
+        isWhole = retireUserScripts(in: shimDir)
 
         // 2. a worker that must stay one keeps its URL, which its relative imports resolve
         // against, and imports the shim first; any other becomes a scripts array, which WebKit
@@ -191,14 +201,14 @@ nonisolated enum ExtensionCompat {
                 let file = packageFile(worker, in: packageRoot), let data = try? Data(contentsOf: file)
             {
                 let stripped = withoutShimImport(data)
-                if stripped != data { try? stripped.write(to: file, options: .atomic) }
+                if stripped != data { isWhole = write(stripped, to: file) && isWhole }
             }
             if !scriptsWin, let worker = background["service_worker"] as? String,
                 let file = packageFile(worker, in: packageRoot)
             {
                 let isModule = (background["type"] as? String) == "module"
                 if needsServiceWorkerEnvironment(file, isModule: isModule) {
-                    importShim(into: file, isModule: isModule)
+                    isWhole = importShim(into: file, isModule: isModule) && isWhole
                     manifest[inertImportsKey] = inertImports(packageRoot: packageRoot, worker: worker)
                 } else {
                     background["scripts"] = ["__artemis/compat.js", worker]
@@ -286,25 +296,46 @@ nonisolated enum ExtensionCompat {
         // 5. declarativeNetRequest rulesets trimmed to what WebKit will compile:
         // every enabled ruleset becomes ONE content-rule-list, capped at 150,000
         // rules, and the translator emits one rule per `requestDomains` entry
-        budgetRulesets(packageRoot: packageRoot, manifest: &manifest)
+        let hasRules = budgetRulesets(packageRoot: packageRoot, manifest: &manifest)
 
+        manifest[laterRedirectsFirstKey] = laterRedirectsFirst
         if let storedID {
             manifest[redirectHostKey] = redirectHost(storedID: storedID, manifest: manifest)
         }
-        manifest[markerKey] = shimVersion
-        guard let out = try? JSONSerialization.data(
-            withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
-        else { return false }
-        try? out.write(to: manifestURL, options: .atomic)
+        // 0 is a patch under way: the shim is in, and the next load starts over
+        let mark = { (version: Int) in
+            manifest[markerKey] = version
+            return (try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]))
+                .map { write($0, to: manifestURL) } ?? false
+        }
+        guard mark(0) else { return false }
+        if hasRules { try? FileManager.default.removeItem(at: rulesOffFile(in: packageRoot)) }
 
         // 6. every packaged HTML page loads the shim first
-        patchHTMLFiles(under: packageRoot, sandboxFrames: (manifest["sandbox"] as? [String: Any])?["pages"] != nil)
-        markScriptsUTF8(under: packageRoot)
-        uncommentLocales(under: packageRoot)
+        isWhole = patchHTMLFiles(under: packageRoot, sandboxFrames: (manifest["sandbox"] as? [String: Any])?["pages"] != nil) && isWhole
+        isWhole = markScriptsUTF8(under: packageRoot) && isWhole
+        isWhole = uncommentLocales(under: packageRoot) && isWhole
+        guard hasRules, isWhole, mark(shimVersion) else { return false }
 
         debugLog("compat: patched \(packageRoot.lastPathComponent) (shim v\(shimVersion))")
         return true
     }
+
+    /// user scripts moved out of `user`, whose files WebKit still runs for registrations older shims made. those
+    /// stay, running nothing: WebKit loads none of an extension's registered scripts when a file of one is missing
+    private static func retireUserScripts(in shimDir: URL) -> Bool {
+        let fm = FileManager.default
+        let old = shimDir.appendingPathComponent("user"), scripts = shimDir.appendingPathComponent("userscripts")
+        guard fm.fileExists(atPath: old.path) else { return true }
+        if !fm.fileExists(atPath: scripts.path), (try? fm.copyItem(at: old, to: scripts)) == nil {
+            try? fm.removeItem(at: scripts)
+            return false
+        }
+        return (fm.subpaths(atPath: old.path) ?? []).filter { $0.hasSuffix(".js") }
+            .allSatisfy { write(Data(";".utf8), to: old.appendingPathComponent($0)) }
+    }
+
+    private static func write(_ data: Data, to file: URL) -> Bool { (try? data.write(to: file, options: .atomic)) != nil }
 
     /// Firefox compiles WebAssembly in an MV2 extension's pages whatever their policy says
     static func admittingWasm(_ policy: String?) -> String {
@@ -342,13 +373,16 @@ nonisolated enum ExtensionCompat {
     /// budgets the original rules rather than the trimmed ones
     private static let rulesetSourceKey = "artemis_dnr_sources"
 
+    /// the single rules switched off, by ruleset, while a patch has them back on
+    private static func rulesOffFile(in packageRoot: URL) -> URL { packageRoot.appendingPathComponent("__artemis/rules-off.json") }
+
     /// trim rulesets into `__artemis/dnr/` copies that fit the cap. one oversized
     /// ruleset fails the whole compile, and WebKit then rolls the enabled state
-    /// back, so the extension blocks nothing while its UI reports blocking on
-    private static func budgetRulesets(packageRoot: URL, manifest: inout [String: Any]) {
+    /// back, so the extension blocks nothing while its UI reports blocking on. false when a file couldn't be written
+    private static func budgetRulesets(packageRoot: URL, manifest: inout [String: Any]) -> Bool {
         guard var dnr = manifest["declarative_net_request"] as? [String: Any],
             var resources = dnr["rule_resources"] as? [[String: Any]]
-        else { return }
+        else { return true }
 
         var sources = (manifest[rulesetSourceKey] as? [String: String]) ?? [:]
         let outDir = packageRoot.appendingPathComponent("__artemis/dnr", isDirectory: true)
@@ -364,20 +398,24 @@ nonisolated enum ExtensionCompat {
 
         // single rules switched off come back for the budget, and go off again after it
         let live = { (entry: [String: Any]) in (entry["path"] as? String).flatMap { packageFile($0, in: packageRoot) } }
-        var off: [String: [Int]] = [:]
-        for entry in resources {
-            guard let id = entry["id"] as? String, let file = live(entry),
-                let ids = switchRules(of: id, at: file, in: packageRoot), !ids.isEmpty
-            else { continue }
-            off[id] = ids
-            _ = switchRules(of: id, at: file, in: packageRoot, on: ids)
-        }
-        defer {
+        let offFile = rulesOffFile(in: packageRoot)
+        let cutShort = (try? Data(contentsOf: offFile)).flatMap { try? JSONDecoder().decode([String: [Int]].self, from: $0) }
+        var off = cutShort ?? [:]
+        if cutShort == nil {
             for entry in resources {
-                guard let id = entry["id"] as? String, let ids = off[id], let file = live(entry) else { continue }
-                _ = switchRules(of: id, at: file, in: packageRoot, off: ids)
+                guard let id = entry["id"] as? String, let file = live(entry),
+                    let ids = switchRules(of: id, at: file, in: packageRoot), !ids.isEmpty
+                else { continue }
+                off[id] = ids
             }
+            guard off.isEmpty || (try? JSONEncoder().encode(off)).map({ write($0, to: offFile) }) == true else { return false }
         }
+        var isWhole = true
+        for entry in resources {
+            guard let id = entry["id"] as? String, let ids = off[id], let file = live(entry) else { continue }
+            isWhole = switchRules(of: id, at: file, in: packageRoot, on: ids) != nil && isWhole
+        }
+        guard isWhole else { return false }
 
         // cheapest first, so small rulesets survive whole; costed in a pass of its own so
         // only one parsed ruleset is alive at a time
@@ -407,9 +445,12 @@ nonisolated enum ExtensionCompat {
                 try? FileManager.default.createDirectory(
                     at: outDir, withIntermediateDirectories: true)
                 guard let out = try? JSONSerialization.data(withJSONObject: kept),
-                    let file = packageFile("\(id).json", in: outDir),
-                    (try? out.write(to: file, options: .atomic)) != nil
+                    let file = packageFile("\(id).json", in: outDir)
                 else { return }
+                guard write(out, to: file) else {
+                    isWhole = false
+                    return
+                }
 
                 sources[id] = path
                 resources[index]["path"] = "__artemis/dnr/\(id).json"
@@ -420,10 +461,15 @@ nonisolated enum ExtensionCompat {
             }
         }
 
-        guard trimmed else { return }
+        for entry in resources {
+            guard let id = entry["id"] as? String, let ids = off[id], let file = live(entry) else { continue }
+            isWhole = switchRules(of: id, at: file, in: packageRoot, off: ids) != nil && isWhole
+        }
+        guard trimmed else { return isWhole }
         dnr["rule_resources"] = resources
         manifest["declarative_net_request"] = dnr
         manifest[rulesetSourceKey] = sources
+        return isWhole
     }
 
     /// switch single rules of one static ruleset off or on, answering the ids now off; nil for a
@@ -560,13 +606,13 @@ nonisolated enum ExtensionCompat {
         "if (typeof importScripts === \"function\") importScripts(\"/__artemis/compat.js\");\n"
     private static let moduleImport = "import \"/__artemis/compat.js\";\n"
 
-    private static func importShim(into worker: URL, isModule: Bool) {
-        guard let original = try? Data(contentsOf: worker) else { return }
+    private static func importShim(into worker: URL, isModule: Bool) -> Bool {
+        guard let original = try? Data(contentsOf: worker) else { return true }
         var data = withoutShimImport(original)
         let bom = Data([0xEF, 0xBB, 0xBF])
         let at = data.starts(with: bom) ? bom.count : 0
         data.insert(contentsOf: Data((isModule ? moduleImport : classicImport).utf8), at: at)
-        if data != original { try? data.write(to: worker, options: .atomic) }
+        return data == original || write(data, to: worker)
     }
 
     /// the shim's import is always the file's first line, in any form a shim version has written
@@ -618,32 +664,37 @@ nonisolated enum ExtensionCompat {
     /// WebKit's generated background page has no charset, so its scripts decode
     /// as Windows-1252; Chrome and Firefox read every extension script as UTF-8.
     /// a byte-order mark overrides the page's encoding for that one script
-    private static func markScriptsUTF8(under root: URL) {
+    private static func markScriptsUTF8(under root: URL) -> Bool {
         let bom = Data([0xEF, 0xBB, 0xBF])
         guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)
-        else { return }
+        else { return true }
+        var isWhole = true
         for case let url as URL in walker where ["js", "mjs"].contains(url.pathExtension.lowercased()) {
             guard let data = try? Data(contentsOf: url), !data.starts(with: bom),
                 data.contains(where: { $0 >= 0x80 })
             else { continue }
-            try? (bom + data).write(to: url, options: .atomic)
+            isWhole = write(bom + data, to: url) && isWhole
         }
+        return isWhole
     }
 
     /// Firefox accepts whole-line `//` comments in messages.json; WebKit rejects the file
-    private static func uncommentLocales(under root: URL) {
+    private static func uncommentLocales(under root: URL) -> Bool {
+        var isWhole = true
         let locales = root.appendingPathComponent("_locales")
         for locale in (try? FileManager.default.contentsOfDirectory(at: locales, includingPropertiesForKeys: nil)) ?? [] {
             let file = locale.appendingPathComponent("messages.json")
             guard let json = try? String(contentsOf: file, encoding: .utf8) else { continue }
             let clean = json.replacing(#/(?m)^[ \t]*//.*$/#, with: "")
-            if clean != json { try? clean.write(to: file, atomically: true, encoding: .utf8) }
+            if clean != json { isWhole = write(Data(clean.utf8), to: file) && isWhole }
         }
+        return isWhole
     }
 
-    private static func patchHTMLFiles(under root: URL, sandboxFrames: Bool) {
+    private static func patchHTMLFiles(under root: URL, sandboxFrames: Bool) -> Bool {
         let fm = FileManager.default
-        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return }
+        guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: nil) else { return true }
+        var isWhole = true
         let tag = "<script src=\"/__artemis/compat.js\"></script>"
         for case let url as URL in walker where ["html", "htm"].contains(url.pathExtension.lowercased()) {
             guard let original = try? String(contentsOf: url, encoding: .utf8) else { continue }
@@ -663,8 +714,9 @@ nonisolated enum ExtensionCompat {
                     html.insert(contentsOf: tag, at: range.lowerBound)
                 }
             }
-            if html != original { try? html.write(to: url, atomically: true, encoding: .utf8) }
+            if html != original { isWhole = write(Data(html.utf8), to: url) && isWhole }
         }
+        return isWhole
     }
 
     /// 'self' in a package page's policy covers the package's sandbox pages, which load through
@@ -729,12 +781,15 @@ nonisolated enum ExtensionCompat {
         "permissions", "runtime", "tabs", "windows",
     ]
 
+    private static let bridgedJSON = (try? JSONSerialization.data(withJSONObject: InstalledExtension.bridgedPermissions.sorted()))
+        .map { String(decoding: $0, as: UTF8.self) } ?? "[]"
+
     /// the page shim with only the gap entries this manifest can reach inlined;
     /// nil manifest inlines them all and holds no rule writes
     private static func pageJS(reaching manifest: [String: Any]?) -> String {
         let declared = Set(["permissions", "optional_permissions"].flatMap {
             ((manifest?[$0] as? [Any]) ?? []).compactMap { $0 as? String }
-        })
+        }).subtracting((manifest?[addedPermissionsKey] as? [String]) ?? [])
         let reachable = gaps.filter { name, _ in
             let root = String(name.split(separator: ".")[0])
             // declarativeNetRequestWithHostAccess and kin open declarativeNetRequest
@@ -745,6 +800,7 @@ nonisolated enum ExtensionCompat {
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return shimSource.replacingOccurrences(of: "/*@gaps*/{}", with: json)
             .replacingOccurrences(of: "/*@glob*/null", with: anyGlob)
+            .replacingOccurrences(of: "/*@bridged*/[]", with: bridgedJSON)
             .replacingOccurrences(of: "/*@holdRules*/false", with: String(manifest != nil))
     }
 

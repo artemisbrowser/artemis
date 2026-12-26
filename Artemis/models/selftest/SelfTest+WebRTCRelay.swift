@@ -157,9 +157,9 @@ extension SelfTest {
             "webrtc relay: under a VPN extension's proxy a page gathers nothing but relays, and its TURN server is reached through the proxy",
             relayed["policy"] as? String == "relay" && (relayed["types"] as? [String] ?? ["?"]).allSatisfy { $0 == "relay" }
                 && !relayedURLs.isEmpty && relayedURLs.allSatisfy { $0.hasPrefix("turn:127.0.0.1:") }
-                && gate.heads.contains { $0.hasPrefix("CONNECT turn.selftest.example:3478 ") }
-                && gate.heads.contains { $0.hasPrefix("CONNECT turn.selftest.example:443 ") },
-            "\(relayed) | \(gate.heads.map { $0.prefix(50) })")
+                && gate.tunnelHeads.contains { $0.hasPrefix("CONNECT turn.selftest.example:3478 ") }
+                && gate.tunnelHeads.contains { $0.hasPrefix("CONNECT turn.selftest.example:443 ") },
+            "\(relayed) | \(gate.tunnelHeads.map { $0.prefix(50) })")
         record(
             "webrtc relay: a frame the page makes, blank or written, gets no unhooked WebRTC to gather with",
             ["atOnce", "later", "srcdoc"].allSatisfy { framed[$0] as? String == "relay" }, "\(framed)")
@@ -167,7 +167,7 @@ extension SelfTest {
             "webrtc relay: an extension's own pages, and any site framed in them, gather nothing but relays under a VPN extension's proxy",
             extensionPage["policy"] as? String == "relay"
                 && (extensionPage["types"] as? [String] ?? ["?"]).allSatisfy { $0 == "relay" }
-                && gate.heads.contains { $0.hasPrefix("CONNECT turn3.selftest.example:3478 ") },
+                && gate.tunnelHeads.contains { $0.hasPrefix("CONNECT turn3.selftest.example:3478 ") },
             "\(extensionPage)")
         record(
             "webrtc relay: an extension page can't send itself to a website: it stays on its own page, fetching nothing, and gathers only through the VPN",
@@ -178,12 +178,12 @@ extension SelfTest {
             "\(away) | \(sites.asked)")
         record(
             "webrtc relay: TURN servers on loopback, private or local-network addresses or names, or on low ports, get no tunnel",
-            relayedURLs.count == 2 && !gate.heads.contains { head in refused.contains { head.contains($0) } },
+            relayedURLs.count == 2 && !gate.tunnelHeads.contains { head in refused.contains { head.contains($0) } },
             "\(relayedURLs)")
         record(
             "webrtc relay: a tunnel carries nothing but TURN, so a page can't use it for anything else",
-            (probed["port"] as? String ?? "").isEmpty == false && !gate.heads.contains { $0.contains("turn2.selftest.example") },
-            "\(probed) | \(gate.heads.map { $0.prefix(50) })")
+            (probed["port"] as? String ?? "").isEmpty == false && !gate.tunnelHeads.contains { $0.contains("turn2.selftest.example") },
+            "\(probed) | \(gate.tunnelHeads.map { $0.prefix(50) })")
         record(
             "webrtc relay: without a proxy a page's WebRTC keeps its own servers and policy",
             plain["policy"] as? String == "all" && (plain["types"] as? [String] ?? []).contains("host")

@@ -3,9 +3,9 @@
 
 import WebKit
 
-/// the scripts an extension registers through the `userScripts` shim. they run in a content world
-/// of the extension's own, where `chrome` is only the messaging `configureWorld` allows, and that
-/// messaging is carried from here: to the extension pages listening on `onUserScriptMessage`, and
+/// the scripts an extension registers through the `userScripts` shim. they run in the page's world when they
+/// ask for it, else in one of the extension's own, where `chrome` is only the messaging `configureWorld`
+/// allows, and that messaging is carried from here: to the extension pages listening on `onUserScriptMessage`, and
 /// the extension's `tabs.sendMessage` back to the scripts
 @MainActor
 final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
@@ -25,16 +25,28 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     static let frameKey =
         #"[performance.timeOrigin, (performance.getEntriesByType("navigation")[0] || {}).name, document.referrer].join("|")"#
 
+    /// a script that opens with "use strict", after any comments. possessive, or a header of URLs backtracks for ever
+    private static let strictDirective = #"^(?:\s|//.*+|/\*[\s\S]*?\*/)*+(['"])use strict\1"#
+
+    private let key: String
     private let world: WKContentWorld
     private weak var context: WKWebExtensionContext?
     private var installed: [(controller: WKUserContentController, scripts: [WKUserScript])] = []
     /// the controllers carrying the message handler: each one the world installs to while messaging is on, kept
     /// with no script left so running pages still reach the extension, until `stop`
     private var handled: [WKUserContentController] = []
-    /// `contentScripts.register` scripts by id; `install` leaves them be
-    private var registered: [String: [(controller: WKUserContentController, script: WKUserScript)]] = [:]
-    /// the push ports of the extension pages that have a user-script listener
-    private var listeners: [WKWebExtension.MessagePort] = []
+    /// `contentScripts.register` scripts, in the order they were registered and run; `install` leaves them be
+    private var registered: [Registered] = []
+    private struct Registered {
+        let id: String, code: String, message: [String: Any]
+        var placed: [(controller: WKUserContentController, script: WKUserScript)] = []
+    }
+    /// the sites every script here was built for, as `sites(of:)`
+    private var granted: [String]
+    /// the push ports of each instance's pages that have a user-script listener. a page says so once, whether a
+    /// world is running or not
+    private static var listening: [String: [WKWebExtension.MessagePort]] = [:]
+    private var listeners: [WKWebExtension.MessagePort] { Self.listening[key] ?? [] }
     /// `silent`: the listening pages that have answered a message with nothing
     private var replies: [String: (reply: (String?) -> Void, silent: Int, page: WKWebView)] = [:]
     private var ports: [String: (webView: WKWebView, frame: WKFrameInfo)] = [:]
@@ -46,47 +58,58 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     private var hearing: [String: WKFrameInfo] = [:]
     private var outbox = Task<Void, Never> {}
 
-    private init(context: WKWebExtensionContext) {
+    private init(context: WKWebExtensionContext, key: String) {
         self.context = context
+        self.key = key
+        granted = Self.sites(of: context)
         world = .world(name: "Artemis.UserScripts." + context.uniqueIdentifier)
     }
 
     // MARK: - Lifecycle
 
-    /// rebuild a running extension's world from its registry: when it loads, and after every change to either
+    /// rebuild a running extension's world from its registry: when it loads, and after every change to either or to
+    /// what it may do. without the permission only its `contentScripts.register` scripts run
     static func sync(_ context: WKWebExtensionContext, in profile: UUID) {
         let key = ExtensionAPIBridge.key(of: context, in: profile)
-        if !context.hasAccessToPrivateData, let world = running[key] {
-            let shut = SharedWebContent.userContentController(for: profile, isPrivate: true)
-            for (id, pairs) in world.registered {
-                for (controller, script) in pairs where controller === shut { controller.perform(remove, with: script) }
-                world.registered[id] = pairs.filter { $0.controller !== shut }
-            }
+        if let world = running[key] {
+            world.granted = sites(of: context)
+            for index in world.registered.indices { world.place(index, for: context, in: profile) }
         }
-        guard context.isLoaded, ExtensionData.declares("userScripts", context) else { return }
-        let world = running[key] ?? UserScriptWorld(context: context)
+        let allowed = ExtensionData.declares("userScripts", context)
+        guard context.isLoaded, let world = running[key] ?? (allowed ? UserScriptWorld(context: context, key: key) : nil)
+        else { return }
         running[key] = world
-        world.install(context, in: profile)
+        world.install(context, from: allowed ? ExtensionData.userScriptFolder(of: context, in: profile)?.folder : nil, in: profile)
+    }
+
+    /// a running extension's scripts follow the sites it may reach
+    static func regrant(_ context: WKWebExtensionContext, in profile: UUID) {
+        guard let world = running[ExtensionAPIBridge.key(of: context, in: profile)],
+            world.granted != sites(of: context)
+        else { return }
+        sync(context, in: profile)
+    }
+
+    private static func sites(of context: WKWebExtensionContext) -> [String] {
+        context.currentPermissionMatchPatterns.map(\.string).sorted()
     }
 
     static func stop(_ key: String) {
+        listening[key] = nil
         guard let world = running.removeValue(forKey: key) else { return }
         world.uninstall()
         for controller in world.handled { controller.removeScriptMessageHandler(forName: handlerName, contentWorld: world.world) }
         world.handled = []
-        for (controller, script) in world.registered.values.joined() { controller.perform(remove, with: script) }
-        world.listeners = []
+        for (controller, script) in world.registered.flatMap(\.placed) { controller.perform(remove, with: script) }
         world.held = [:]
         world.drop()
     }
 
-    private func install(_ context: WKWebExtensionContext, in profile: UUID) {
+    private func install(_ context: WKWebExtensionContext, from folder: URL?, in profile: UUID) {
         uninstall()
-        let folder = ExtensionData.userScriptFolder(of: context, in: profile)?.folder
         let registry = folder.flatMap { try? Data(contentsOf: $0.appendingPathComponent("registry.json")) }
             .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
-        let controllers = [false, true].filter { !$0 || context.hasAccessToPrivateData }
-            .map { SharedWebContent.userContentController(for: profile, isPrivate: $0) }.filter { $0.responds(to: Self.remove) }
+        let controllers = Self.controllers(for: context, in: profile)
         let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
         let handles = messaging ? controllers : []
         for controller in handled where !handles.contains(where: { $0 === controller }) {
@@ -98,15 +121,14 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         }
         handled = handles
         guard let folder, let entries = registry["scripts"] as? [String: [String: Any]] else { return }
-        let granted = context.currentPermissionMatchPatterns.map(\.string)
         var scripts: [WKUserScript] = []
-        for script in (registry["order"] as? [String] ?? entries.keys.sorted()).compactMap({ entries[$0] })
-        where script["world"] as? String != "MAIN" {
+        for script in (registry["order"] as? [String] ?? entries.keys.sorted()).compactMap({ entries[$0] }) {
             for path in script["files"] as? [String] ?? [] {
                 // only this profile's own files, whatever path the registry gives
                 let file = folder.appendingPathComponent((path as NSString).lastPathComponent)
                 guard let code = try? String(contentsOf: file, encoding: .utf8),
-                    let made = Self.script(code, script, granted: granted, in: world)
+                    let made = Self.script(
+                        code, script, granted: granted, in: script["world"] as? String == "MAIN" ? .page : world)
                 else { continue }
                 scripts.append(made)
             }
@@ -131,21 +153,41 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     ) -> [String: Any] {
         guard context.isLoaded, let id = message["id"] as? String else { return ["ok": false] }
         let key = ExtensionAPIBridge.key(of: context, in: profile)
-        let world = running[key] ?? UserScriptWorld(context: context)
+        let world = running[key] ?? UserScriptWorld(context: context, key: key)
         running[key] = world
-        for (controller, script) in world.registered.removeValue(forKey: id) ?? [] { controller.perform(remove, with: script) }
+        if let old = world.registered.firstIndex(where: { $0.id == id }) {
+            for (controller, script) in world.registered.remove(at: old).placed { controller.perform(remove, with: script) }
+        }
         guard type == "contentScripts.register", let code = message["code"] as? String else { return ["ok": true] }
-        guard let script = Self.script(
-            code, message, granted: context.currentPermissionMatchPatterns.map(\.string),
-            in: message["world"] as? String == "MAIN" ? .page : world.world)
-        else { return ["ok": false] }
-        for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
-            let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
-            guard controller.responds(to: remove) else { continue }
-            controller.addUserScript(script)
-            world.registered[id, default: []].append((controller, script))
+        regrant(context, in: profile)
+        world.registered.append(Registered(id: id, code: code, message: message))
+        guard world.place(world.registered.endIndex - 1, for: context, in: profile) else {
+            world.registered.removeLast()
+            return ["ok": false]
         }
         return ["ok": true]
+    }
+
+    /// puts a registered script on the pages the extension reaches now; false when it reaches none
+    @discardableResult
+    private func place(_ index: Int, for context: WKWebExtensionContext, in profile: UUID) -> Bool {
+        let entry = registered[index]
+        for (controller, script) in entry.placed { controller.perform(Self.remove, with: script) }
+        registered[index].placed = []
+        guard let script = Self.script(
+            entry.code, entry.message, granted: granted, in: entry.message["world"] as? String == "MAIN" ? .page : world)
+        else { return false }
+        for controller in Self.controllers(for: context, in: profile) {
+            controller.addUserScript(script)
+            registered[index].placed.append((controller, script))
+        }
+        return true
+    }
+
+    /// the profile's page controllers the extension may add scripts to, incognito's only where it is allowed
+    private static func controllers(for context: WKWebExtensionContext, in profile: UUID) -> [WKUserContentController] {
+        [false, true].filter { !$0 || context.hasAccessToPrivateData }
+            .map { SharedWebContent.userContentController(for: profile, isPrivate: $0) }.filter { $0.responds(to: remove) }
     }
 
     private func uninstall() {
@@ -431,14 +473,13 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
 
     /// a page of the extension with a user-script listener, heard on its push port
     static func listen(on port: WKWebExtension.MessagePort, for key: String) {
-        guard let world = running[key], !world.listeners.contains(where: { $0 === port }) else { return }
-        world.listeners.append(port)
+        guard listening[key]?.contains(where: { $0 === port }) != true else { return }
+        listening[key, default: []].append(port)
     }
 
     static func stopped(_ port: WKWebExtension.MessagePort, for key: String) {
-        guard let world = running[key] else { return }
-        world.listeners.removeAll { $0 === port }
-        if world.listeners.isEmpty { world.drop() }
+        listening[key]?.removeAll { $0 === port }
+        if let world = running[key], world.listeners.isEmpty { world.drop() }
     }
 
     /// nothing is listening: every waiting reply is empty and every port closes
@@ -506,25 +547,42 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         return ["ok": true, "heard": true]
     }
 
-    /// `userScripts.execute`: the code runs in the main frame of the tab showing a document `keys` names
+    /// `userScripts.execute`: the code runs in the main frame of the tab showing a document `keys` names, and
+    /// stops with an error once the tab shows another document or is out of the extension's reach
     private func run(
         _ message: [String: Any], for context: WKWebExtensionContext, in profile: UUID
     ) async -> [String: Any] {
         guard let keys = message["keys"] as? [String], let code = message["code"] as? [String] else { return ["ok": false] }
-        let tabs = BrowserWindows.shared.allManagers.flatMap(\.allTabs).filter {
-            ProfileStore.proxyProfile(of: $0.dataStore) == profile && !$0.isHibernated && !$0.isLockedAway
-                && (!$0.isPrivate || context.hasAccessToPrivateData)
+        let reachable = { (tab: BrowserTab) in
+            !tab.isHibernated && !tab.isLockedAway && (!tab.isPrivate || context.hasAccessToPrivateData)
+                && tab.url.map { context.hasAccess(to: $0, in: tab) } == true
         }
-        for tab in tabs {
-            guard let url = tab.url, context.hasAccess(to: url, in: tab),
-                let key = try? await tab.webView.evaluateJavaScript(Self.frameKey, contentWorld: .defaultClient) as? String,
-                keys.contains(key), !tab.isLockedAway
+        let tabs = BrowserWindows.shared.allManagers.flatMap(\.allTabs).filter {
+            ProfileStore.proxyProfile(of: $0.dataStore) == profile
+        }
+        for tab in tabs where reachable(tab) {
+            guard let key = try? await tab.webView.evaluateJavaScript(Self.frameKey, contentWorld: .defaultClient) as? String,
+                keys.contains(key), let quoted = try? JSONEncoder().encode(key)
             else { continue }
+            // part of each source's own evaluation: the page can change between any two
+            let moved = "artemis-document-changed"
+            let check = "if (\(Self.frameKey) !== \(String(decoding: quoted, as: UTF8.self))) throw '\(moved)'; "
             var result: Any = NSNull()
             for source in code {
-                guard !tab.isLockedAway else { return ["ok": false] }
-                let value = try? await tab.webView.evaluateJavaScript(source, contentWorld: world)
-                result = value.flatMap { JSONSerialization.isValidJSONObject([$0]) ? $0 : nil } ?? NSNull()
+                guard reachable(tab) else { return ["ok": false] }
+                let strict = source.range(of: Self.strictDirective, options: .regularExpression) != nil
+                do {
+                    let value = try await tab.webView.evaluateJavaScript(
+                        (strict ? "'use strict'; " : "") + check + source, contentWorld: world)
+                    result = value.flatMap { JSONSerialization.isValidJSONObject([$0]) ? $0 : nil } ?? NSNull()
+                } catch let error as WKError
+                    where error.code == .javaScriptResultTypeIsUnsupported || error.code == .javaScriptExceptionOccurred
+                    && error.userInfo["WKJavaScriptExceptionMessage"] as? String != moved
+                {
+                    result = NSNull()
+                } catch {
+                    return ["ok": false]
+                }
             }
             return tab.isLockedAway ? ["ok": false] : ["ok": true, "result": result]
         }

@@ -10,7 +10,7 @@ cd "$(dirname "$0")/.."
 (($# == 2)) || { sed -n 2,4p "$0"; exit 2; }
 CLONE=$1 MSG=$2
 R=${ARTEMIS_RELEASE_DIR:-"$HOME/Library/Application Support/ArtemisRelease"}
-PATHS=(Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon Vendor docs tools feedback deploy.sh xcede.yml .prettierignore CLA.md LICENSE THIRD-PARTY-NOTICES.md)
+PATHS=(Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon Vendor docs tools active feedback deploy.sh xcede.yml .prettierignore CLA.md LICENSE THIRD-PARTY-NOTICES.md)
 fail() { echo "public-sync: $*" >&2; exit 1; }
 # 0 when the search finds something and 1 when it finds nothing; anything else stops the sync
 found() { local rc=0; "$@" >&2 || rc=$?; ((rc <= 1)) || fail "$1 failed ($rc)"; return $rc; }
@@ -54,7 +54,7 @@ added=$(git -C "$CLONE" -c core.quotepath=off diff --cached --name-only --no-ren
     ':(exclude)ArtemisCapture/SelfTest+CaptureSensitive.swift' ':(exclude)Artemis/models/import' \
     ':(exclude)Artemis/models/ImportModel.swift' ':(exclude)Artemis/models/selftest/SelfTest+ImportReal.swift' \
     ':(exclude)Artemis/models/selftest/SelfTest+ImportFlow.swift' ':(exclude)Artemis/models/selftest/SelfTest+BrowserImport.swift' \
-    ':(exclude)tools/importlab' ':(exclude)Artemis/views/settings/AddonsSettings.swift' | grep '^+' || true)
+    ':(exclude)tools/importlab' | grep '^+' || true)
 found grep -inE "$names" <<<"$added" && fail "a private name would go public"
 found grep -inFf "$R/leak-words" <<<"$added" && fail "a word from leak-words would go public"
 found grep -qi -- "$surname" <<<"$(git -C "$CLONE" -c core.quotepath=off ls-files)" && fail "the legal name is in a public path"

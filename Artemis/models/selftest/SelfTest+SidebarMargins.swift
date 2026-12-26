@@ -28,12 +28,24 @@ extension SelfTest {
             // the widest margins a pinned sidebar gives its content
             let math = EssentialsGridMath(
                 width: sidebar - Sidebar.contentInset * 2, origin: .zero, spacing: metrics.tabSpacing,
-                tileHeight: metrics.essentialTileHeight, minTileWidth: metrics.essentialTileMin)
+                tileHeight: metrics.essentialTileHeight, minTileWidth: metrics.essentialTileMin, inFours: false)
             record(
                 "sidebar: \(perRow) favourites share a row in a \(Int(sidebar))pt sidebar",
                 math.rowCounts(perRow) == [perRow] && math.rowCounts(perRow + 1).count == 2,
                 "\(math.rowCounts(perRow)), then \(math.rowCounts(perRow + 1))")
         }
+        func rows(_ count: Int, inFours: Bool, width: CGFloat = 440) -> [Int] {
+            EssentialsGridMath(
+                width: width, origin: .zero, spacing: 4, tileHeight: 40, minTileWidth: 40, inFours: inFours
+            ).rowCounts(count)
+        }
+        record(
+            "sidebar: favourites share out evenly, five to a row at most",
+            rows(5, inFours: false) == [5] && rows(6, inFours: false) == [3, 3] && rows(9, inFours: false) == [5, 4])
+        record(
+            "sidebar: set to rows of four, favourites fill each row and the rest share the last",
+            rows(5, inFours: true) == [4, 1] && rows(9, inFours: true) == [4, 4, 1] && rows(4, inFours: true, width: 130) == [2, 2],
+            "\(rows(5, inFours: true)), \(rows(9, inFours: true)), narrow \(rows(4, inFours: true, width: 130))")
         for rim in [0.0, 3, 6, 10, 16] {
             for collapsed in [false, true] {
                 // what the eye sees on the right: the sidebar's own margin, plus

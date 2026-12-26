@@ -78,16 +78,18 @@ final class AgentChats {
         for id in gone { loaded[profile.id]?[id] = nil }
         revision += 1
         let files = gone.map { Self.file($0, in: profile) }
-        AppStorageLocation.enqueueDurable {
-            AppStorageLocation.forgetUnsaved(files)
-            for file in files {
-                try? FileManager.default.removeItem(at: file)
-                try? FileManager.default.removeItem(at: file.appendingPathExtension("bak"))
-            }
-        }
+        AppStorageLocation.removeDurable { files }
     }
 
     func delete(_ id: UUID, in profile: Profile) { delete(where: { $0.id == id }, in: profile) }
 
-    func delete(since: Date, in profile: Profile) { delete(where: { $0.updated >= since }, in: profile) }
+    /// `.distantPast` takes every file in the folder, with those of chats that couldn't be read
+    func delete(since: Date, in profile: Profile) {
+        delete(where: { $0.updated >= since }, in: profile)
+        guard since == .distantPast else { return }
+        let folder = Self.folder(profile)
+        AppStorageLocation.removeDurable {
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).map(folder.appendingPathComponent)
+        }
+    }
 }

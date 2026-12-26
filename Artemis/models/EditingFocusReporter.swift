@@ -7,7 +7,7 @@ import WebKit
 /// the sidebar otherwise. runs in a world of its own: it only reads the DOM
 final class EditingFocusReporter: NSObject, WKScriptMessageHandler {
     private static let messageName = "artemisEditing"
-    private static let world = WKContentWorld.world(name: "Artemis.Editing")
+    static let world = WKContentWorld.world(name: "Artemis.Editing")
 
     static func install(into controller: WKUserContentController) {
         controller.add(EditingFocusReporter(), contentWorld: world, name: messageName)

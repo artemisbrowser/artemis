@@ -14,12 +14,22 @@ extension SelfTest {
         document.write({
           '/': `<input autocomplete=one-time-code aria-label="Entry"><input name=smsOtp aria-label="Sms">`
             + `<form method=post action=/done><input name=user autocomplete=username aria-label="User"><input type=password name=pass autocomplete=current-password aria-label="Pass"><input id=otp autocomplete=one-time-code aria-label="Verify"><button>Sign in</button></form><p id=echo></p>`,
+          '/typed': `<input name=answer autocomplete=one-time-code aria-label="Reply"><input name=field3 autocomplete=cc-csc aria-label="Digits">`
+            + `<input id=turned autocomplete=one-time-code aria-label="Turned"><input name=q aria-label="Plain"><div id=host></div>`,
+          '/unmarked': `<label for=u1>Verification code</label><input id=u1 name=q1><span id=u2>Card number</span><input name=q2 aria-labelledby=u2>`
+            + `<input name=q3 title="Security code"><div>${'<span><input name=d maxlength=1></span>'.repeat(6)}</div>`
+            + `<label>Promo code <input name=q4></label><label>Telephone number <input name=q5></label>`
+            + `<div>${'<input name=m maxlength=1>'.repeat(3)}</div><label><input type=checkbox name=q6>Remember my password</label>`,
           '/away': login(`action="http://localhost:${port}/x"`),
           '/window': login('action=/x target=_blank'),
           '/framed': `<iframe src="http://localhost:${port}/login" width=480 height=160></iframe>`,
           '/login': login('action=/x'),
           '/post': `<form method=post action="http://127.0.0.1:${hop}/go"><input name=d value=1></form>`,
         }[location.pathname] ?? '');
+        if (location.pathname == '/typed') {
+          host.attachShadow({ mode: 'open' }).innerHTML = '<input autocomplete=one-time-code aria-label="Inner">';
+          turned.removeAttribute('autocomplete');
+        }
         setInterval(() => {
           const echo = document.getElementById('echo');
           if (echo) echo.textContent = [...document.forms[0].elements].map(e => e.value).filter(Boolean).join(' / ');
@@ -39,6 +49,8 @@ extension SelfTest {
             let hop = serveLoopback("", status: "307 Temporary Redirect\r\nLocation: http://localhost:\(landing.port)/landed")
         else { return record("agent baseline: the pages are served", false) }
         let fake = fakeClaude(first: "claude-fable-5-2", later: "claude-fable-5-2")
+        // an earlier group's fill or script on loopback bars this one's
+        AgentBridge.forgetSites()
         bridge.isEnabled = false
         AgentTask.program = fake
         OwnerUnlock.check = { _ in true }
@@ -133,6 +145,48 @@ extension SelfTest {
             refusals.count == 5 && refusals.allSatisfy { $0.contains("Agents never type those") } && !typed.contains("4242"),
             "\(refusals) '\(typed)'")
 
+        let used = manager.newTab(url: URL(string: "http://\(host)/typed")!, select: true)
+        await used.settle()
+        await settle(.seconds(10)) { !used.webView.isLoading && manager.unlockedContentTab === used }
+        let marks = await holdCall(used, """
+            const inner = host.shadowRoot.querySelector('input'), all = [...document.querySelectorAll('input'), inner];
+            for (const el of all) { el.focus(); document.execCommand('insertText', false, el.name == 'q' ? 'plain words' : '864209'); }
+            return all.map(el => el.value + ':' + el.getAttribute('autocomplete')).join(' ');
+            """)
+        let look = await agentCall(outsider, "take_snapshot", ["tab": used.id.uuidString]).text
+        let secret = look.split(separator: "\n").filter { $0.contains("[secret]") }
+        let taken = await agentCall(
+            outsider, "fill", ["tab": used.id.uuidString, "uid": uidOf("Reply", in: look), "value": "1", "mode": "native"]).text
+        record(
+            "agent secrets: a code typed before an agent's first look reads as [secret], though its field is no longer marked as one",
+            marks == "864209:off 864209:off 864209:null plain words:null 864209:off" && !look.contains("864209") && look.contains("plain words")
+                && ["Reply", "Digits", "Turned", "Inner"].allSatisfy { name in secret.contains { $0.contains("\"\(name)\"") } }
+                && taken.contains("Agents never type those"),
+            "\(marks) | \(look.suffix(700)) | \(taken)")
+        manager.close(used)
+
+        let unmarked = manager.newTab(url: URL(string: "http://\(host)/unmarked")!, select: true)
+        await unmarked.settle()
+        await settle(.seconds(10)) { !unmarked.webView.isLoading && manager.unlockedContentTab === unmarked }
+        _ = await holdCall(unmarked, """
+            const values = { q1: '864209', q2: '864209', q3: '864209', d: '7', q4: 'plain four', q5: 'plain five', m: 'x' };
+            for (const el of document.querySelectorAll('input:not([type=checkbox])')) { el.focus(); document.execCommand('insertText', false, values[el.name]); }
+            return '';
+            """)
+        let bare = await agentCall(outsider, "take_snapshot", ["tab": unmarked.id.uuidString]).text
+        let hidden = bare.split(separator: "\n").filter { $0.contains("[secret]") }
+        let refused = await agentCall(
+            outsider, "fill", ["tab": unmarked.id.uuidString, "uid": uidOf("Verification code", in: bare), "value": "1", "mode": "native"]).text
+        record(
+            "agent secrets: a code or card field only its label or title names, and a row of one-digit boxes, read as [secret]",
+            !bare.contains("864209") && !bare.contains("\"7\"") && hidden.count == 9 && refused.contains("Agents never type those"),
+            "\(hidden.count) hidden | \(bare.suffix(900)) | \(refused)")
+        record(
+            "agent secrets: a promo code, a telephone number, three one-letter boxes and a checkbox about a password stay readable",
+            bare.contains("plain four") && bare.contains("plain five") && bare.components(separatedBy: "\"x\"").count == 4
+                && !hidden.contains { $0.contains("Remember") }, String(bare.suffix(900)))
+        manager.close(unmarked)
+
         bridge.allowsScripts = false
         let scriptsOff = await agentCall(outsider, "evaluate_script", ["tab": plainID, "function": "() => 6 * 7"])
         bridge.allowsScripts = true
@@ -157,6 +211,13 @@ extension SelfTest {
             wasPinned && unclosed.failed && unclosed.text.contains("Pinned tabs") && kept, "\(wasPinned) \(unclosed.text) \(kept)")
 
         manager.focus(tab)
+        let barred = await agentCall(fd, "fill_saved", ["tab": id, "kind": "login"])
+        let unheard = await holdCall(tab, "return document.querySelector('[type=password]').value;")
+        record(
+            "agent secrets: once an outside agent's script ran in the site, the built-in agent gets no saved fill there either",
+            barred.failed && barred.text.contains("could still be listening") && unheard.isEmpty, "\(barred.text) '\(unheard)'")
+        // what a relaunch forgets
+        AgentBridge.forgetSites()
         let signedIn = await agentCall(fd, "fill_saved", ["tab": id, "kind": "login"])
         // the person's own pick of the code field: a trusted ↓ in it
         _ = await holdCall(tab, "document.getElementById('otp').focus(); return '';")
@@ -212,7 +273,7 @@ extension SelfTest {
             plain.holdsAgentFill = holding
             _ = await holdCall(plain, "document.forms[0].submit(); return '';")
             await settle(.seconds(4)) { landed.contains { $0.hasPrefix("POST /landed") } }
-            plain.holdsAgentFill = false
+            plain.labForgetFills()
             return landed.contains { $0.hasPrefix("POST /landed") }
         }
         let held = await redirected(holding: true), free = await redirected(holding: false)

@@ -14,6 +14,25 @@ private final class DockSlot: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
+/// when a page stands still under a blurred picture of itself while its card changes width
+enum PageBlur: String, CaseIterable {
+    case edgeDrag, sidebarSlide, panelSlide
+
+    /// over all three, off by default
+    static let enabledKey = "pageBlur"
+    var key: String { "pageBlur.\(rawValue)" }
+
+    @MainActor
+    var isOn: Bool {
+        UserDefaults.standard.bool(forKey: Self.enabledKey) && UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+}
+
+/// a blurred picture of the page, stretched over the slot; clicks fall through
+private final class Veil: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// a stable slot for a tab's `WKWebView` in a browser window; it sits empty while
 /// the mini-player borrows the view, so SwiftUI never tears the view down
 final class WebHostView: NSView {
@@ -22,6 +41,8 @@ final class WebHostView: NSView {
     private let still = Still()
     /// what WebKit resizes in the page's stead to make room for a docked Web Inspector, so the page's frame stays ours
     private let dockSlot = DockSlot()
+    /// in place only while a page is blurred
+    private var veil: Veil?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -94,7 +115,11 @@ final class WebHostView: NSView {
     /// the other window took the live view: stand its last frame in its place
     override func willRemoveSubview(_ subview: NSView) {
         super.willRemoveSubview(subview)
-        if subview is WKWebView, !Self.isInspector(subview) { showStill() }
+        if let webView = subview as? WKWebView, !Self.isInspector(subview) {
+            fill(webView, with: nil)
+            showStill()
+            removeVeil()
+        }
         needsLayout = true
     }
 
@@ -142,6 +167,10 @@ final class WebHostView: NSView {
     private var settleTask: Task<Void, Never>?
     /// true between the first layout of a run and the settle
     private var isResizing = false
+    /// through a drag of the card's edge: the page is laid out once, as the drag ends, so its words hold still in between
+    var isHeld = false {
+        didSet { if oldValue, !isHeld { settlePage() } }
+    }
 
     /// while the host animates, a page that still covers it keeps its frame, and the exact frame
     /// lands once it stops: each `WKWebView` resize is a full relayout and a new IOSurface. a page
@@ -151,24 +180,124 @@ final class WebHostView: NSView {
         let stage = stage
         if dockSlot.frame != stage { dockSlot.frame = stage }
         still.frame = pageFrame(size: stage.size)
-        guard let webView = page else { return }
+        veil?.frame = still.frame
+        guard let webView = page, !isVeiled else { return }
         guard PerfFlags.settlesPageResize else { return setPageFrame(webView, size: stage.size) }
 
         if !isHiddenOrHasHiddenAncestor {
             let page = webView.frame.size
             let covers =
-                isResizing && page.width >= stage.width.rounded(.down) && page.height >= stage.height.rounded(.down)
+                (isResizing || isHeld) && page.width >= stage.width.rounded(.down) && page.height >= stage.height.rounded(.down)
             setPageFrame(webView, size: covers ? page : stage.size)
         }
 
+        if !isResizing { fill(webView, with: webView.underPageBackgroundColor) }
         isResizing = true
         settleTask?.cancel()
         settleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, let self else { return }
-            isResizing = false
-            if let webView = page { setPageFrame(webView, size: stage.size) }
+            if !Task.isCancelled, let self, !isHeld { settlePage() }
         }
+    }
+
+    private func settlePage() {
+        settleTask?.cancel()
+        isResizing = false
+        guard let webView = page else { return }
+        fill(webView, with: nil)
+        if !isVeiled { setPageFrame(webView, size: stage.size) }
+    }
+
+    // MARK: - Veil
+
+    private var isVeiled = false
+    /// tells a picture or a fade that lands late that its veil is over
+    private var veilRun = 0
+    private nonisolated static let blurs = CIContext()
+    #if ARTEMIS_LAB
+        static var pictures = 0
+    #endif
+
+    /// holds the page at its size under a blurred picture of it, until `unveilPage()`
+    func veilPage() {
+        guard !isVeiled, !isHiddenOrHasHiddenAncestor, let webView = page, webView.bounds.width > 1, webView.bounds.height > 1,
+            let tab, tab.devViewport == nil, EaselPages.canvas(over: tab) == nil
+        else { return }
+        isVeiled = true
+        veilRun += 1
+        guard veil == nil else { return fadeVeil(to: 1) }
+        #if ARTEMIS_LAB
+            Self.pictures += 1
+        #endif
+        let run = veilRun
+        let width = min(webView.bounds.width, 320)
+        let configuration = WKSnapshotConfiguration()
+        configuration.rect = webView.bounds
+        configuration.snapshotWidth = width as NSNumber
+        configuration.afterScreenUpdates = false
+        // 11 pt on the page, in the picture's pixels
+        let sigma = 11 / webView.bounds.width
+        webView.takeSnapshot(with: configuration) { [weak self] image, _ in
+            guard let picture = image?.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+            Task { @MainActor in
+                let soft = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                    ? picture : await Self.blur(picture, sigma: sigma * CGFloat(picture.width))
+                guard let self, self.veilRun == run else { return }
+                let veil = Veil(frame: self.still.frame)
+                veil.wantsLayer = true
+                veil.layer?.contents = soft
+                veil.alphaValue = 0
+                self.addSubview(veil)
+                self.veil = veil
+                self.fadeVeil(to: 1)
+            }
+        }
+    }
+
+    /// gives the page its new size in one step, then clears the picture once the page has drawn at it
+    func unveilPage() {
+        guard isVeiled else { return }
+        isVeiled = false
+        veilRun += 1
+        guard let webView = page else { return }
+        setPageFrame(webView, size: stage.size)
+        guard veil != nil else { return }
+        let run = veilRun
+        let clear = { [weak self] in
+            guard let self, veilRun == run else { return }
+            veilRun += 1
+            fadeVeil(to: 0)
+        }
+        unsafeBitCast(webView, to: WKWebViewPresentationSPI.self)._doAfterNextPresentationUpdate(clear)
+        // a page too busy to draw is shown as it is
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: clear)
+    }
+
+    private func removeVeil() {
+        isVeiled = false
+        veilRun += 1
+        veil?.removeFromSuperview()
+        veil = nil
+    }
+
+    private func fadeVeil(to alpha: CGFloat) {
+        let run = veilRun
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = alpha == 1 ? 0.08 : Motion.reduceMotion ? 0.1 : 0.18
+            veil?.animator().alphaValue = alpha
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                if let self, alpha == 0, self.veilRun == run { self.removeVeil() }
+            }
+        }
+    }
+
+    private nonisolated static func blur(_ picture: CGImage, sigma: CGFloat) async -> CGImage? {
+        await Task.detached(priority: .userInitiated) {
+            let image = CIImage(cgImage: picture)
+            return blurs.createCGImage(
+                image.clampedToExtent().applyingGaussianBlur(sigma: sigma), from: image.extent)
+        }.value
     }
 
     /// the host less a docked Web Inspector, which WebKit adds beside the page along the bottom edge
@@ -204,6 +333,12 @@ final class WebHostView: NSView {
     static func fit(_ viewport: CGSize, in room: CGSize) -> CGFloat {
         let most = max(0.1, min(1, (room.width - 2 * stageMargin) / viewport.width, (room.height - 2 * stageMargin) / viewport.height))
         return most == 1 ? 1 : (viewport.width * most).rounded(.down) / (viewport.width + 0.01)
+    }
+
+    /// what shows where a page that has just grown is yet to draw; nil is WebKit's own grey
+    private func fill(_ webView: WKWebView, with color: NSColor?) {
+        let set = NSSelectorFromString("_setBackgroundColor:")
+        if webView.responds(to: set) { webView.perform(set, with: color) }
     }
 
     private func setPageFrame(_ webView: WKWebView, size: CGSize) {
@@ -261,7 +396,7 @@ final class WebHostView: NSView {
             let webView = page
         else { return }
         if let canvas = tab.flatMap(EaselPages.canvas(over:)) {
-            if tab === BrowserWindows.shared.manager(for: window)?.displayedContentTab,
+            if tab === BrowserWindows.shared.manager(for: window)?.selectedTab,
                 (window.firstResponder as? NSView)?.isDescendant(of: canvas) != true
             {
                 window.makeFirstResponder(canvas)
@@ -269,8 +404,8 @@ final class WebHostView: NSView {
             return
         }
         guard let scheme = webView.url?.scheme, scheme == "http" || scheme == "https",
-            // a window not yet registered has no manager to ask
-            let tab, BrowserWindows.shared.manager(for: window)?.isShowing(tab) != false
+            // of a split's panes only the chosen one; a window not yet registered has no manager to ask
+            let tab, BrowserWindows.shared.manager(for: window).map({ $0.selectedTab === tab || $0.peekTab === tab }) != false
         else { return }
         window.makeFirstResponder(webView)
     }
@@ -307,6 +442,8 @@ struct WebViewContainer: NSViewRepresentable {
     /// false for a page mounted but not looked at. only hiding the host tells
     /// WebKit the page is off screen; at `.opacity(0)` it keeps rendering
     var isVisible = true
+    /// false for a pane on its way out whose page the window now shows elsewhere
+    var takesPage = true
 
     func makeNSView(context: Context) -> WebHostView {
         let container = WebHostView()
@@ -320,7 +457,7 @@ struct WebViewContainer: NSViewRepresentable {
         nsView.tab = tab
         if nsView.hostsLiveView { nsView.coverWake() } else { nsView.showStill() }
         // reading `isMiniPlayerActive` re-runs this when the mini-player hands the view back
-        nsView.host(tab.webView, borrowed: tab.isMiniPlayerActive)
+        if takesPage { nsView.host(tab.webView, borrowed: tab.isMiniPlayerActive) }
         let hidden = !isVisible && PerfFlags.hidesOffscreenPages
         if nsView.isHidden != hidden {
             nsView.isHidden = hidden
@@ -334,26 +471,42 @@ struct WebViewContainer: NSViewRepresentable {
 /// the card's mounted pages, one `WebHostView` each, in a single AppKit view.
 /// only the shown page and the one it fades in over are unhidden
 struct PageStack: NSViewRepresentable {
+    @Environment(TabManager.self) private var tabManager
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSViewType, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
     }
 
     let tabs: [BrowserTab]
     let shownID: BrowserTab.ID?
+    /// a split still lies over the card
+    let isCovered: Bool
 
     func makeNSView(context: Context) -> PageStackView {
         let view = PageStackView()
-        view.update(tabs: tabs, shownID: shownID)
+        tabManager.pageStack = view
+        view.update(tabs: tabs, shownID: shownID, isCovered: isCovered)
         return view
     }
 
     func updateNSView(_ view: PageStackView, context: Context) {
-        view.update(tabs: tabs, shownID: shownID)
+        view.update(tabs: tabs, shownID: shownID, isCovered: isCovered)
     }
 }
 
-@objc private protocol WKWebViewPresentationSPI {
+/// private WKWebView SPI: runs the block once the web view has put its next frame on screen
+@objc protocol WKWebViewPresentationSPI {
     func _doAfterNextPresentationUpdate(_ updateBlock: @escaping () -> Void)
+}
+
+extension TabManager {
+    /// shows WebKit the pages `space` would show, under the card, so they paint before a switch; nil ends the peek
+    func peek(at space: Space?) {
+        guard let stack = pageStack else { return }
+        guard let space, !SpaceLock.shared.isLocked(space), let page = shownPage(in: space) else { return stack.peek(at: []) }
+        guard essential(in: space) == nil, let group = space.splitGroup(containing: page.id) else { return stack.peek(at: [page]) }
+        let panes = group.layoutRoot.paneFrames(in: CGRect(origin: .zero, size: stack.bounds.size), gap: splitPaneGap)
+        stack.peek(at: space.tabs(in: group), sizes: Dictionary(uniqueKeysWithValues: panes.map { ($0.tab, $0.rect.size) }))
+    }
 }
 
 final class PageStackView: NSView {
@@ -364,9 +517,19 @@ final class PageStackView: NSView {
     private var fadeToken = 0
     /// the shown page, mounted before its first commit and held clear until it commits
     private var pendingID: BrowserTab.ID?
+    /// pages at zero opacity while shown or fading: held until they paint, or on their way out alone
+    private var clear: Set<BrowserTab.ID> = []
     private var startedToken = 0
     /// the tabs the card last asked for; a held page outside them goes when its fade lands
     private var mounted: Set<BrowserTab.ID> = []
+    /// pages a swipe heads for, shown at zero alpha so WebKit paints them, at foreground priority, before the lift
+    private var peeking: Set<BrowserTab.ID> = []
+    /// a peeked split's panes, laid out at their pane's size so landing never re-lays them out
+    private var peekSizes: [BrowserTab.ID: CGSize] = [:]
+    /// the pages the last switch landed on while they were peeked
+    private var landedPeek: Set<BrowserTab.ID> = []
+    /// a split lies over the pages, so the one a switch lands on shows as soon as it has painted
+    private var isCovered = false
 
     init() {
         super.init(frame: .zero)
@@ -376,18 +539,29 @@ final class PageStackView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(tabs: [BrowserTab], shownID new: BrowserTab.ID?) {
+    func update(tabs: [BrowserTab], shownID new: BrowserTab.ID?, isCovered: Bool) {
         mounted = Set(tabs.map(\.id))
+        self.isCovered = isCovered
         let switched = new != shownID
         // still unhidden from its own fade out, so no unhide hands it the keyboard
         let warm = switched && new.flatMap { hosts[$0] }?.host.isHidden == false
         if switched {
+            // the space a switch lands on shows its pages; any other gets them back hidden
+            let landed = new.map(peeking.contains) == true
+            landedPeek = landed ? peeking : []
+            for id in peeking {
+                guard let tab = hosts[id]?.host.tab else { continue }
+                if landed { tab.peekMuted = false } else { unpeek(tab) }
+            }
+            peeking = []
+            peekSizes = [:]
             let holds = PerfFlags.holdsCrossfadePage
             // a page that never showed has nothing to fade from
             fadingID = shownID.flatMap { $0 != pendingID && hosts[$0] != nil && (holds || mounted.contains($0)) ? $0 : nil }
             shownID = new
+            clear = []
         }
-        for (id, entry) in hosts where !mounted.contains(id) && id != fadingID {
+        for (id, entry) in hosts where !mounted.contains(id) && id != fadingID && !peeking.contains(id) {
             entry.host.removeFromSuperview()
             hosts[id] = nil
         }
@@ -397,15 +571,7 @@ final class PageStackView: NSView {
                 entry.host.host(tab.webView, borrowed: tab.isMiniPlayerActive)
                 continue
             }
-            hosts[tab.id]?.host.removeFromSuperview()
-            let host = WebHostView(frame: bounds)
-            host.wantsLayer = true
-            host.tab = tab
-            // hidden before it joins the window, so a warm page never starts out visible
-            host.isHidden = isHidden(tab.id)
-            addSubview(host)
-            host.host(tab.webView, borrowed: tab.isMiniPlayerActive)
-            hosts[tab.id] = (host, tab.webViewGeneration)
+            mount(tab)
         }
         applyVisibility()
         if switched {
@@ -417,15 +583,75 @@ final class PageStackView: NSView {
         }
     }
 
+    private func mount(_ tab: BrowserTab) {
+        hosts[tab.id]?.host.removeFromSuperview()
+        let host = WebHostView(frame: peekSizes[tab.id].map { CGRect(origin: bounds.origin, size: $0) } ?? bounds)
+        host.wantsLayer = true
+        host.tab = tab
+        // hidden before it joins the window, so a warm page never starts out visible
+        host.isHidden = isHidden(tab.id)
+        addSubview(host)
+        host.host(tab.webView, borrowed: tab.isMiniPlayerActive)
+        hosts[tab.id] = (host, tab.webViewGeneration)
+    }
+
     private func isHidden(_ id: BrowserTab.ID) -> Bool {
-        id != shownID && id != fadingID && PerfFlags.hidesOffscreenPages
+        id != shownID && id != fadingID && !peeking.contains(id) && PerfFlags.hidesOffscreenPages
+    }
+
+    /// painted under a peek, so a switch to it needn't wait for WebKit
+    func painted(_ id: BrowserTab.ID) -> Bool { peeking.contains(id) || landedPeek.contains(id) }
+
+    /// shows WebKit the pages a swipe heads for, muted, mounting any the card doesn't keep; [] ends the peek
+    func peek(at tabs: [BrowserTab], sizes: [BrowserTab.ID: CGSize] = [:]) {
+        // a page making sound in the background, or shown in another window, is awake; a peeked one stays peeked
+        let windows = BrowserWindows.shared.allManagers
+        // nor one still drawn elsewhere in the window, as a split fading out
+        let tabs = tabs.filter { tab in
+            tab.id != shownID && tab.madeWebView.map { $0.window == nil || $0.isDescendant(of: self) } == true && !tab.isMiniPlayerActive
+                && (peeking.contains(tab.id) || !tab.isAudible && !windows.contains { $0.isShowing(tab) })
+        }
+        let ids = Set(tabs.map(\.id))
+        if peekSizes != sizes {
+            peekSizes = sizes
+            needsLayout = true
+        }
+        guard ids != peeking else { return }
+        for id in peeking.subtracting(ids) {
+            guard let entry = hosts[id] else { continue }
+            if let tab = entry.host.tab { unpeek(tab) }
+            if !mounted.contains(id), id != fadingID {
+                entry.host.removeFromSuperview()
+                hosts[id] = nil
+            }
+        }
+        peeking = ids
+        for tab in tabs {
+            tab.peekMuted = true
+            if hosts[tab.id]?.generation != tab.webViewGeneration { mount(tab) }
+        }
+        applyVisibility()
+    }
+
+    /// a page a peek left: its mute lifts once it shows, or is silent 1.5 s after the peek ends
+    private func unpeek(_ tab: BrowserTab) {
+        let id = tab.id
+        Task { [weak self, weak tab] in
+            try? await Task.sleep(for: .seconds(1.5))
+            while let tab, tab.peekMuted, self?.peeking.contains(id) != true {
+                if !tab.isAudible || BrowserWindows.shared.allManagers.contains(where: { $0.isShowing(tab) }) {
+                    tab.peekMuted = false
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
     }
 
     private func applyVisibility() {
         for (id, entry) in hosts {
             let host = entry.host
             host.layer?.zPosition = id == shownID ? 2 : (id == fadingID ? 1 : 0)
-            host.alphaValue = id == shownID || id == fadingID ? 1 : 0
+            host.alphaValue = (id == shownID || id == fadingID) && !clear.contains(id) ? 1 : 0
             let hidden = isHidden(id)
             guard host.isHidden != hidden else { continue }
             host.isHidden = hidden
@@ -455,11 +681,19 @@ final class PageStackView: NSView {
         hold.fromValue = 0
         hold.toValue = 0
         hold.duration = 1
+        // held by its model value too: a frame composited without the hold must not show it
+        clear.insert(id)
+        host.alphaValue = 0
         if tab.url == nil {
             hold.repeatCount = .infinity
             host.layer?.add(hold, forKey: "hold")
             pendingID = id
-            return crossfade(token, incoming: false)
+            // the page it leaves stays until this one commits, at most 1 s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, token == fadeToken, pendingID == id else { return }
+                crossfade(token, incoming: false)
+            }
+            return
         }
         host.layer?.add(hold, forKey: "hold")
         let start = { [weak self] in
@@ -467,14 +701,18 @@ final class PageStackView: NSView {
             startedToken = token
             crossfade(token)
         }
-        unsafeBitCast(webView, to: WKWebViewPresentationSPI.self)._doAfterNextPresentationUpdate(start)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: start)
+        let present = { unsafeBitCast(webView, to: WKWebViewPresentationSPI.self)._doAfterNextPresentationUpdate(start) }
+        // a page fresh from its commit stays held, over the page it replaces, until it paints something worth showing
+        if tab.hasPainted { present() } else { tab.afterPaint.append(present) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (tab.hasPainted ? 0.25 : 0.6), execute: start)
     }
 
     private func crossfade(_ token: Int, incoming: Bool = true) {
         let animation = CABasicAnimation(keyPath: "opacity")
-        animation.duration = Motion.contentSwapDuration
+        animation.duration = Motion.contentSwapDuration * SplitMorph.pace
         animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        // a frame drawn before the fade's begin time would show its end
+        animation.fillMode = .backwards
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, token == fadeToken else { return }
@@ -485,16 +723,17 @@ final class PageStackView: NSView {
             fadingID = nil
             applyVisibility()
         }
-        if incoming, let id = shownID, let layer = hosts[id]?.host.layer {
+        if incoming, let id = shownID, let host = hosts[id]?.host, let layer = host.layer {
             animation.fromValue = 0
             animation.toValue = 1
-            // a frame drawn before the fade's begin time would show the page at full opacity
-            animation.fillMode = .backwards
             layer.removeAnimation(forKey: "hold")
-            layer.add(animation, forKey: "fade")
+            clear.remove(id)
+            host.alphaValue = 1
+            if !isCovered { layer.add(animation, forKey: "fade") }
         } else if let id = fadingID, let host = hosts[id]?.host {
             animation.fromValue = 1
             animation.toValue = 0
+            clear.insert(id)
             host.alphaValue = 0
             host.layer?.add(animation, forKey: "fade")
         }
@@ -507,9 +746,11 @@ final class PageStackView: NSView {
             BrowserWindows.shared.manager(for: window)?.pageSize = CGSize(
                 width: floor(bounds.width), height: floor(bounds.height))
         }
-        for (host, _) in hosts.values where host.frame != bounds {
-            host.frame = bounds
-            host.needsLayout = true
+        for (id, entry) in hosts {
+            let frame = peekSizes[id].map { CGRect(origin: bounds.origin, size: $0) } ?? bounds
+            guard entry.host.frame != frame else { continue }
+            entry.host.frame = frame
+            entry.host.needsLayout = true
         }
     }
 

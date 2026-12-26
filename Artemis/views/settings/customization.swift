@@ -96,8 +96,15 @@ struct SearchSettings: View {
     @AppStorage(Bangs.enabledKey) private var bangsEnabled = true
     @AppStorage(WebAnswers.enabledKey) private var answersFromWeb = true
     @AppStorage(FullTextIndex.enabledKey) private var indexPageText = false
+    @AppStorage(ScopeLayout.key) private var scopeLayout = ScopeLayout.ring
+    @AppStorage(ScopeHold.openedKey) private var holdAfterOpening = ScopeHold.short
+    @AppStorage(ScopeHold.pressedKey) private var holdWhileOpen = ScopeHold.now
+    @AppStorage(TabManager.preloadsTopHitKey) private var preloadsTopHit = TabManager.preloadsTopHitDefault
     @State private var isEditingEngines = false
     @State private var indexStatus: String?
+    private static let holds: [(ScopeHold, String)] = [
+        (.off, "Off"), (.now, "Straight away"), (.short, "Short delay"), (.long, "Long delay"),
+    ]
 
     var body: some View {
         SettingsPage {
@@ -115,12 +122,37 @@ struct SearchSettings: View {
                     Button("Edit…") { isEditingEngines = true }
                 }
                 .settingsAnchor(.customSearchEngines)
+                SettingsTiles(
+                    title: "Scopes",
+                    info: "Where holding ⌘ in the command bar spreads Tabs, History, Actions and Spaces.",
+                    selection: $scopeLayout.undoable("Scopes"),
+                    options: ScopeLayout.allCases.map { ($0, $0.label) },
+                    picture: CommandBar.ScopePicture.size
+                ) { CommandBar.ScopePicture(layout: $0) }
+                .settingsAnchor(.scopeLayout)
+                SettingsPopUp(
+                    title: "Hold ⌘ after ⌘T",
+                    info: "Shows Tabs, History, Actions and Spaces when you open the command bar and keep ⌘ down.",
+                    selection: $holdAfterOpening.undoable("Hold ⌘ After ⌘T"),
+                    options: Self.holds)
+                .settingsAnchor(.scopesAfterOpening)
+                SettingsPopUp(
+                    title: "Hold ⌘ in the command bar",
+                    info: "Shows Tabs, History, Actions and Spaces when you press ⌘ with the command bar open. A shortcut such as ⌘C puts them away.",
+                    selection: $holdWhileOpen.undoable("Hold ⌘ in the Command Bar"),
+                    options: Self.holds)
+                .settingsAnchor(.scopesWhileOpen)
+                SettingsToggle(
+                    title: "Preload top hit",
+                    info: "Starts loading the site the command bar fills in while you type. The site sees that load even if you don't press Return. Never in incognito or Low Power Mode.",
+                    isOn: $preloadsTopHit.undoable("Preload Top Hit"))
+                .settingsAnchor(.preloadTopHit)
             }
 
             SettingsCard(title: "Answers") {
                 SettingsToggle(
                     title: "Instant answers from the web",
-                    info: "Currency, Wikipedia and weather answers in the command bar. A query is sent only when it asks for one, after you stop typing, and never from incognito. Sums, units, times and definitions are worked out on this Mac either way.",
+                    info: "Looks up weather, air quality, currency, flights, places, people and Wikipedia when you ask, never in incognito. With search engine suggestions on, short searches can go to Wikipedia too. Weather with no place uses the last one, or your time zone's city. Sums, units, times and definitions stay on this Mac.",
                     isOn: $answersFromWeb.undoable("Instant Answers"))
                 .settingsAnchor(.instantAnswers)
             }
@@ -134,8 +166,10 @@ struct SearchSettings: View {
                 SettingsPlainRow(title: indexStatus ?? "") {
                     Button("Erase Index", role: .destructive) {
                         Task {
-                            for profile in tabManager.profiles { await profile.pageIndex.clear() }
+                            var isErased = true
+                            for profile in tabManager.profiles where await !profile.pageIndex.clear() { isErased = false }
                             await refreshIndexStatus()
+                            if !isErased { indexStatus = PrivacyCleaner.outcome(of: .pageText, at: .now, keepsCopy: false) }
                         }
                     }
                     .disabled(indexStatus == nil)
@@ -158,7 +192,7 @@ struct SearchSettings: View {
         indexStatus =
             pages == 0
             ? "Nothing indexed yet."
-            : "\(pages.formatted()) pages indexed, "
+            : "\(ImportModel.count(pages, "page")) indexed, "
                 + ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
     }
 }
@@ -166,12 +200,18 @@ struct SearchSettings: View {
 /// how the sidebar behaves: revealing it from the window edge, and sliding between spaces
 struct SidebarSettings: View {
     @AppStorage("sidebarRevealDelay") private var sidebarRevealDelay = 100.0
-    @AppStorage("sidebarHoverAreaWidth") private var sidebarHoverAreaWidth = 8.0
+    @AppStorage("sidebarHoverAreaWidth") private var sidebarHoverAreaWidth = WindowChrome.defaultHoverArea
     @AppStorage("sidebarRevealDuration") private var sidebarRevealDuration = 0.2
     @AppStorage("spaceTransitionDuration") private var spaceTransitionDuration = 0.2
     @AppStorage(SpaceHeaderStyle.storageKey) private var spaceHeader = SpaceHeaderStyle.name
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
+    @AppStorage(EssentialsGridMath.inFoursKey) private var favouritesInFours = false
+    @AppStorage(SidebarResizeHandle.stepsKey) private var resizesInSteps = false
+    @AppStorage(PageBlur.enabledKey) private var blursPage = false
+    @AppStorage(PageBlur.edgeDrag.key) private var blursEdgeDrag = true
+    @AppStorage(PageBlur.sidebarSlide.key) private var blursSidebarSlide = true
+    @AppStorage(PageBlur.panelSlide.key) private var blursPanelSlide = true
     @AppStorage(FolderPeekDetail.storageKey) private var folderPeekDetailRaw = FolderPeekDetail.none.rawValue
     @AppStorage(FolderTabCount.storageKey) private var folderTabCountRaw = FolderTabCount.count.rawValue
     @State private var focus = SidebarPreviewFocus.layout
@@ -209,7 +249,54 @@ struct SidebarSettings: View {
                 }
                 .settingsAnchor(.tabLayout)
                 .onHover { if $0 { focus = .tabs } }
+
+                SettingsTiles(
+                    title: "Favourites",
+                    info: "Even rows share the favourites out. Rows of four fill up from the top and leave the rest to the last row.",
+                    selection: $favouritesInFours.undoable("Favourites"),
+                    options: [(false, "Even rows"), (true, "Rows of four")]
+                ) { inFours in
+                    VStack(spacing: 3) {
+                        ForEach(inFours ? [4, 1] : [3, 2], id: \.self) { count in
+                            HStack(spacing: 3) {
+                                ForEach(0..<count, id: \.self) { _ in
+                                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                                }
+                            }
+                        }
+                    }
+                    .frame(width: 44, height: 26)
+                }
+                .settingsAnchor(.favouriteRows)
+                .onHover { if $0 { focus = .layout } }
             }
+
+            SettingsCard(title: "Resizing") {
+                SettingsToggle(
+                    title: "Resize the sidebar in steps",
+                    info: "The sidebar and the agent panel move \(Int(SidebarResizeHandle.step)) pt at a time as you drag their edge. "
+                        + "Hold ⇧ to drag the other way: in steps while this is off, smoothly while it's on.",
+                    isOn: $resizesInSteps.undoable("Resize in Steps"))
+                .settingsAnchor(.resizeSteps)
+
+                SettingsToggle(
+                    title: "Blur the page while it changes size",
+                    info: "The page holds still under a blurred picture of itself, then takes its new size in one go.",
+                    isOn: $blursPage.undoable("Page Blur"))
+                .settingsAnchor(.pageBlur)
+
+                if blursPage {
+                    SettingsToggle(title: "Dragging an edge", isOn: $blursEdgeDrag.undoable("Blur on Drag"))
+                        .settingsAnchor(.pageBlurDrag)
+                    SettingsToggle(
+                        title: "Hiding or showing the sidebar", isOn: $blursSidebarSlide.undoable("Blur with the Sidebar"))
+                    .settingsAnchor(.pageBlurSidebar)
+                    SettingsToggle(
+                        title: "Opening or closing the agent panel", isOn: $blursPanelSlide.undoable("Blur with the Agent Panel"))
+                    .settingsAnchor(.pageBlurPanel)
+                }
+            }
+            .onHover { if $0 { focus = .resizing } }
 
             SettingsCard(title: "Reveal") {
                 SettingsSliderRow(
@@ -226,7 +313,7 @@ struct SidebarSettings: View {
                     info: "The strip along the window edge that reveals the sidebar.",
                     chip: "\(Int(sidebarHoverAreaWidth)) pt",
                     value: $sidebarHoverAreaWidth.undoable("Hover Area"),
-                    range: 2...40, step: 1, standard: 8, ends: ("Narrow", "Wide"))
+                    range: 2...40, step: 1, standard: WindowChrome.defaultHoverArea, ends: ("Narrow", "Wide"))
                 .settingsAnchor(.hoverArea)
                 .onHover { if $0 { focus = .hoverArea } }
 
@@ -304,8 +391,10 @@ struct TabsSettings: View {
     @AppStorage("showSplitDropGuides") private var showSplitDropGuides = true
     @AppStorage(TabPreviewCard.enabledKey) private var showsPreviews = true
     @AppStorage(TabManager.newTabOpensPageKey) private var newTabOpensPage = false
+    @AppStorage(Space.foldKeepsAwakeKey) private var foldKeepsAwake = false
     @AppStorage(TabManager.hibernateAfterMinutesKey) private var hibernateAfterMinutes =
         TabManager.defaultHibernateAfterMinutes
+    @AppStorage(TabRow.marksAsleepKey) private var marksSleepingTabs = false
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     let section: TabsSection
@@ -350,16 +439,22 @@ struct TabsSettings: View {
 
                 SettingsPopUp(
                     title: "When separating",
-                    info: "⌘-click an off-anchor pinned tab's favicon to split it in two. This picks which one keeps the pinned slot.",
+                    info: "⌘-click the icon of a pinned tab that has left its page to separate the two. This picks which one stays pinned.",
                     selection: $pinnedSeparationKeepRaw.undoable("Pinned Separation"),
                     options: PinnedSeparationKeep.allCases.map { ($0.rawValue, $0.label) })
                 .settingsAnchor(.pinnedSeparation)
 
                 SettingsPopUp(
-                    title: "Split-off tab goes to",
-                    selection: $pinnedSeparationDestinationRaw.undoable("Split-Off Tab Destination"),
+                    title: "Separated tab goes to",
+                    selection: $pinnedSeparationDestinationRaw.undoable("Separated Tab Destination"),
                     options: PinnedSeparationDestination.allCases.map { ($0.rawValue, $0.label) })
                 .settingsAnchor(.splitOffDestination)
+
+                SettingsToggle(
+                    title: "Folding hides only sleeping pins",
+                    info: "Folding the pinned section leaves pins with an open page in view, and ⌘1–8 count the pins you see.",
+                    isOn: $foldKeepsAwake.undoable("Folding Hides Only Sleeping Pins"))
+                .settingsAnchor(.pinnedFoldKeepsAwake)
             }
 
             SettingsCard(title: "Previews") {
@@ -378,10 +473,16 @@ struct TabsSettings: View {
             SettingsCard(title: "Memory") {
                 SettingsPopUp(
                     title: "Sleep tabs after",
-                    info: "A sleeping tab frees its memory and comes back as you left it. Pinned tabs, favourites and tabs on screen or playing media never sleep.",
+                    info: "A sleeping tab frees its memory and comes back as you left it. Tabs on screen or playing media never sleep, and pinned tabs stay awake while their space is showing.",
                     selection: $hibernateAfterMinutes.undoable("Tab Sleep"),
                     options: [0.0, 5, 15, 30, 60, 180].map { ($0, sleepLabel(for: $0)) })
                 .settingsAnchor(.tabSleep)
+
+                SettingsToggle(
+                    title: "Mark sleeping tabs",
+                    info: "Dims tabs that are asleep or not opened yet, and marks them with a moon.",
+                    isOn: $marksSleepingTabs.undoable("Mark Sleeping Tabs"))
+                .settingsAnchor(.sleepingTabsLook)
             }
         }
     }
@@ -464,7 +565,7 @@ struct TabsSettings: View {
 
                 SettingsToggle(
                     title: "Open links in the next pane",
-                    info: "New splits start linked, so a link clicked in one pane opens in the next. Change it per pane with the link button.",
+                    info: "New splits start linked, so a link clicked in one pane opens in the next. Right-click a page in a split to link or unlink just that one.",
                     isOn: $defaultSplitLinked.undoable("Linked Splits"))
                 .settingsAnchor(.linkedSplits)
                 .onHover { if $0 { splitFocus = .linked } }

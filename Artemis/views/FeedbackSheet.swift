@@ -39,21 +39,32 @@ final class FeedbackDraft {
     private(set) var preview: NSImage?
     let page: URL?
     let isPrivate: Bool
+    /// the space the sheet was opened over, if open then: while that space is locked the sheet is off screen,
+    /// and waits as it was typed
+    private(set) var space: Space?
+    /// off screen behind its space's lock, where the window under it works as with no sheet
+    var isHidden: Bool { space.map { SpaceLock.shared.isLocked($0) } == true }
+    /// the send under way: cancelled, its request stops and the report is not kept for later
+    @ObservationIgnored fileprivate var sending: Task<Void, Never>?
 
     init(page: URL?, isPrivate: Bool) {
         self.page = isPrivate ? nil : page
         self.isPrivate = isPrivate
     }
 
-    /// over `manager`'s window, which comes to the front; a draft already open
-    /// there is kept
+    /// over `manager`'s window, which comes to the front; a draft already open there is kept, and one
+    /// off screen behind its space's lock has the owner asked to open that space
     static func open(in manager: TabManager) {
         guard let window = BrowserWindows.shared.window(of: manager) else { return }
         window.makeKeyAndOrderFront(nil)
-        guard manager.feedback == nil else { return }
+        if let kept = manager.feedback {
+            if let space = kept.space { Task { await SpaceLock.shared.unlock(space) } }
+            return
+        }
         let isPrivate = manager.kind == .incognito || manager.selectedTab?.isPrivate == true
         let draft = FeedbackDraft(page: manager.unlockedContentTab?.url, isPrivate: isPrivate)
         if !isPrivate { draft.capture(window) }
+        if !SpaceLock.shared.isLocked(manager.currentSpace) { draft.space = manager.currentSpace }
         manager.feedback = draft
     }
 
@@ -84,7 +95,7 @@ final class FeedbackDraft {
         let report = body(
             email: email.trimmingCharacters(in: .whitespaces),
             diagnostics: Reports.snapshot(of: manager), events: Array(Diagnostics.recent.suffix(50)))
-        Task {
+        sending = Task {
             let outcome: Reports.Outcome = if let report { await Reports.deliver(report, automatic: false) } else { .rejected }
             switch outcome {
             case .sent(let issue?):
@@ -300,12 +311,15 @@ struct FeedbackSheet: View {
         .toggleStyle(.checkbox)
         .font(.callout)
 
-        Text(draft.keepsPrivate
-            ? "Only the Artemis team will see this."
-            : "Your message will be posted publicly on GitHub. Your email, screenshot and page address stay private.")
-            .font(.subheadline)
-            .foregroundStyle(.primary.opacity(0.55))
-            .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(draft.keepsPrivate
+                ? "Only the Artemis team will see this."
+                : "Your message will be posted publicly on GitHub. Your email, screenshot and page address stay private.")
+                .foregroundStyle(.primary.opacity(0.55))
+                .fixedSize(horizontal: false, vertical: true)
+            InfoButton("Your Mac model, Artemis and macOS versions, and a random ID that stays the same on this Mac are sent too. Only the versions are posted publicly.")
+        }
+        .font(.subheadline)
 
         if draft.phase == .refused {
             Label("That couldn’t be sent. Try without the screenshot or diagnostics.", systemImage: "exclamationmark.triangle.fill")
@@ -314,7 +328,10 @@ struct FeedbackSheet: View {
         }
 
         HStack {
-            Button("Cancel") { tabManager.feedback = nil }
+            Button("Cancel") {
+                draft.sending?.cancel()
+                tabManager.feedback = nil
+            }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.capsule)
                 .controlSize(.large)

@@ -26,6 +26,21 @@ extension SpaceAppearance {
         return Color(hue: Double(h), saturation: Double(min(s, 0.75)), brightness: 0.92)
     }
 
+    /// the Artemis mark's two tones in the space's most colourful hue: pale over a dark backdrop,
+    /// deep over a light one, so they stand off the same-hue card; a grey or glass space draws it in its ink
+    var markGlyph: (light: Color, base: Color) {
+        let light = chromeInk != .white
+        func chroma(_ c: RGBA) -> Double { max(c.r, c.g, c.b) - min(c.r, c.g, c.b) }
+        guard fill != .glass, let vivid = paletteColors.max(by: { chroma($0) < chroma($1) }), chroma(vivid) > 0.12
+        else { return light ? (Color(white: 0.42), Self.darkInk) : (.white, Color(white: 0.72)) }
+        var h: CGFloat = 0, s: CGFloat = 0, v: CGFloat = 0, a: CGFloat = 0
+        (NSColor(vivid.color).usingColorSpace(.sRGB) ?? .gray).getHue(&h, saturation: &s, brightness: &v, alpha: &a)
+        let sat = min(max(Double(s), 0.5), 0.75)
+        return light
+            ? (Color(hue: Double(h), saturation: sat, brightness: 0.55), Color(hue: Double(h), saturation: sat, brightness: 0.38))
+            : (Color(hue: Double(h), saturation: sat * 0.45, brightness: 1), Color(hue: Double(h), saturation: sat * 0.8, brightness: 0.95))
+    }
+
     /// the accent for marks drawn on the backdrop; on a light one it gives way to the ink
     var backdropMark: Color { chromeInk == .white ? accent : chromeInk }
 

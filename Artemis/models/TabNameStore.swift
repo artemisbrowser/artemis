@@ -23,7 +23,7 @@ final class TabNameStore {
     }
 
     private var names: [String: Names] = [:]
-    private let file: URL
+    let file: URL
 
     init(file: URL = AppStorageLocation.file("tabnames.json")) {
         self.file = file
@@ -82,6 +82,14 @@ final class TabNameStore {
             names[key] = entry.isEmpty ? nil : entry
         }
         save()
+    }
+
+    /// `clearAllGenerated` for a clear of all history: no copy on disk keeps a name or title either
+    func eraseGenerated() {
+        clearAllGenerated()
+        needsWrite = needsWrite || AppStorageLocation.isOnDisk(file)
+        AppStorageLocation.discardUnreadable(of: file)
+        saveNow(keepsBackup: false)
     }
 
     private func write(_ entry: Names, at key: String) {
@@ -148,10 +156,10 @@ final class TabNameStore {
 
     /// write any outstanding names synchronously, for `applicationWillTerminate`.
     /// a flushed write is already queued ahead of this one
-    func saveNow() {
+    func saveNow(keepsBackup: Bool = true) {
         saveTask?.cancel()
         guard needsWrite, let data = try? JSONEncoder().encode(names) else { return }
         needsWrite = false
-        AppStorageLocation.writeDurableNow(data, to: file)
+        AppStorageLocation.writeDurableNow(data, to: file, keepsBackup: keepsBackup)
     }
 }

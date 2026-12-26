@@ -22,7 +22,9 @@ struct ClosedTab: Identifiable {
     let pinnedURL: URL?
     let customName: String?
     /// the tab's session blob: its live page's, or the one held while asleep or unrestored
-    let interactionState: Any?
+    var interactionState: Any?
+    /// the tab while its page is still going away, which `interactionState` is completed from
+    weak var closing: BrowserTab?
     let closedAt: Date
     /// shared by every tab closed in the same act, so one ⇧⌘T or ⌘Z brings a
     /// bulk close back as the one thing it was
@@ -31,6 +33,12 @@ struct ClosedTab: Identifiable {
     var profileID: Profile.ID? = nil
     /// a pin or favourite that stayed where it was and only slept: reopening wakes it there
     var sleeps = false
+    /// the profile its page browsed as; once that is gone the page never reopens in another
+    var browsedAs: Profile.ID? = nil
+    /// `browsedAs` was the tab's own choice, not its space's profile
+    var hasOwnProfile = false
+    var keepsLoaded = false
+    var homeLanding: URL? = nil
 
     /// the space whose lock keeps it: none for a favourite, which every space of its profile shows
     var lockSpaceID: Space.ID? { profileID == nil ? spaceID : nil }

@@ -15,7 +15,7 @@ nonisolated enum LocalAnswers {
         let known: Answer? = NumberAnswer.bits(text) ?? NumberAnswer.written(text) ?? NumberAnswer.theory(text) ?? TextAnswer.answer(input) ?? FactAnswer.answer(text)
         if let found = known ?? CountryAnswer.answer(text) ?? EventAnswer.answer(text, now: now, zone: zone) ?? ShapeAnswer.answer(text) ?? ChanceAnswer.answer(text) ?? UnitAnswer.held(text, now: now, zone: zone) ?? TimeAnswer.answer(text, now: now, zone: zone) ?? SpanAnswer.answer(text, now: now, zone: zone) { return found }
         if let found = DateAnswer.answer(text, now: now, zone: zone) ?? NumberAnswer.stamp(text, now: now, zone: zone) { return found }
-        return ParcelAnswer.answer(text) ?? FlightAnswer.flight(in: text).map { FlightAnswer.answer($0) }
+        return ParcelAnswer.answer(text) ?? FlightAnswer.flight(in: text).flatMap { $0.isLikely ? FlightAnswer.answer($0) : nil }
     }
 
     // MARK: - Maths

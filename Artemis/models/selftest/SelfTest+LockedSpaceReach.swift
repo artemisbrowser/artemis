@@ -7,9 +7,53 @@ import SwiftUI
 import WebKit
 
 extension SelfTest {
+    /// the Boost panel left open over a space that locks says nothing of the page under it
+    private static func testLockedBoostPanel(manager: TabManager) async {
+        let home = manager.currentSpace, site = "vault-boost.selftest.example"
+        let vault = manager.createSpace(
+            name: "SelfTest Locked Boost", icon: "lock.fill", appearance: SpacePreset.all[1].appearance,
+            profileID: manager.currentProfile.id)
+        manager.selectSpace(vault, animatePosition: false)
+        let check = OwnerUnlock.check, pane = manager.boostPane
+        OwnerUnlock.check = { _ in false }
+        let tab = manager.newTab(url: nil, select: true)
+        manager.isCommandBarVisible = false
+        defer {
+            manager.isBoostPanelVisible = false
+            manager.boostPane = pane
+            vault.requiresUnlock = false
+            manager.close(tab, files: false)
+            manager.selectSpace(home, animatePosition: false)
+            manager.deleteSpace(vault)
+            OwnerUnlock.check = check
+        }
+        await load(tab, html: "<title>Vault</title><p>v</p>", at: "https://\(site)/")
+        tab.onceZaps = [.init(selector: "p", name: "Vault paragraph")]
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        func words(in e: NSObject, depth: Int = 0) -> [String] {
+            guard depth < 60, !(e is WKWebView) else { return [] }
+            return ["accessibilityLabel", "accessibilityValue", "accessibilityTitle"].compactMap { ax(e, $0) as? String }
+                + (ax(e, "accessibilityChildren") as? [NSObject] ?? []).flatMap { words(in: $0, depth: depth + 1) }
+        }
+        func told() -> [String] {
+            let content = BrowserWindows.shared.window(of: manager)?.contentView
+            return (content.map { words(in: $0) } ?? []).filter { $0.contains(site) || $0.contains("Vault paragraph") }
+        }
+        (manager.boostPane, manager.isBoostPanelVisible) = (.zap, true)
+        await settle { told().count > 1 }
+        let open = told()
+        vault.requiresUnlock = true
+        await settle { told().isEmpty }
+        let locked = told(), isLocked = SpaceLock.shared.isLocked(vault) && manager.isBoostPanelVisible
+        record(
+            "locked reach: the Boost panel names neither a locked space's site nor what is hidden on it",
+            open.count > 1 && isLocked && locked.isEmpty, "open \(open), locked \(isLocked), then \(locked)")
+    }
+
     /// a locked space's tabs, through every reader outside its sidebar: closed rows, ⌃⇥, the archive,
     /// backups, recent searches and the top tab bar, and the shortcuts that would act on them unseen
     static func testLockedSpaceReach(manager: TabManager) async {
+        await testLockedBoostPanel(manager: manager)
         let home = manager.currentSpace
         let vault = manager.createSpace(
             name: "SelfTest Locked Reach", icon: "lock.fill", appearance: SpacePreset.all[1].appearance,
@@ -669,18 +713,14 @@ extension SelfTest {
             let window = NSWindow(
                 contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: ExtensionPopupContainer(action: action) {})
+            window.contentView = NSHostingView(rootView: ExtensionPopupContainer(action: action, window: manager) {})
             window.orderBack(nil)
             defer {
                 action.closePopup()
                 window.orderOut(nil)
             }
-            // the popup view swaps in its own UI delegate once on screen; it alone opens tabs from the popup
-            func watched() -> Bool {
-                (action.loadedPopupWebView?.uiDelegate).map { "\(type(of: $0))".contains("PopupCloseWatch") } == true
-            }
-            for _ in 0..<60 where !watched() { try? await Task.sleep(for: .milliseconds(100)) }
-            guard watched() else { return "popup not shown" }
+            for _ in 0..<60 where action.loadedPopupWebView?.window == nil { try? await Task.sleep(for: .milliseconds(100)) }
+            guard action.loadedPopupWebView?.window != nil else { return "popup not shown" }
             return (try? await action.loadedPopupWebView?.evaluateJavaScript(script)) as? String ?? "nil"
         }
         /// the locked space on screen, over its own tab or a favourite; what the call answered, and the tabs it made

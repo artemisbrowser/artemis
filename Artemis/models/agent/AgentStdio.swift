@@ -20,14 +20,15 @@ enum AgentStdio {
     /// names the built-in task whose CLI launched this server
     static let taskVariable = "ARTEMIS_AGENT_TASK"
     private static let task = ProcessInfo.processInfo.environment[taskVariable]
-    /// the powers any profile gives outside agents, read afresh; each call is checked again in the app
-    private static func powers() -> Set<AgentPower> {
-        guard task == nil else { return [] }
+    /// the powers any profile gives outside agents, and whether the user lets agents have saved ones filled,
+    /// read afresh; each call is checked again in the app
+    private static func offered() -> (powers: Set<AgentPower>, fillsSaved: Bool) {
+        guard task == nil else { return ([], false) }
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
-        return AgentPower.stored().values.reduce([]) { $0.union($1) }
+        return (AgentPower.stored().values.reduce([]) { $0.union($1) }, UserDefaults.standard.bool(forKey: AgentBridge.fillsSavedKey))
     }
     /// what the client's tool list was made from, so a change is announced
-    private static var listed: Set<AgentPower>?
+    private static var listed: (powers: Set<AgentPower>, fillsSaved: Bool)?
 
     static func run() -> Never {
         signal(SIGPIPE, SIG_IGN)
@@ -39,7 +40,7 @@ enum AgentStdio {
                 if errno == EINTR { continue }
                 exit(1)
             }
-            if let shown = listed, case let now = powers(), now != shown {
+            if let shown = listed, case let now = offered(), now != shown {
                 listed = now
                 send(["jsonrpc": "2.0", "method": "notifications/tools/list_changed"])
             }
@@ -87,22 +88,30 @@ enum AgentStdio {
                     "name": "artemis",
                     "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
                 ],
-                "instructions": powers().isEmpty ? instructions : instructions + advancedNote,
+                "instructions": instructions(offered()),
             ])
         case "ping":
             reply(id, [String: Any]())
         case "tools/list":
-            var hidden: Set = task == nil ? ["fill_saved"] : ["list_spaces", "evaluate_script"]
-            let granted = powers()
-            listed = granted
-            hidden.formUnion(AgentPower.tools.filter { !granted.contains($0.value) }.keys)
+            let offer = offered()
+            listed = offer
+            var hidden: Set = task != nil ? ["list_spaces", "evaluate_script"] : offer.fillsSaved ? [] : ["fill_saved"]
+            hidden.formUnion(AgentPower.tools.filter { !offer.powers.contains($0.value) }.keys)
             reply(id, ["tools": tools.filter { !hidden.contains($0["name"] as? String ?? "") }.map { tool in
+                var tool = tool
+                let name = tool["name"] as? String ?? ""
+                if offer.fillsSaved, name == "fill" || name == "type_text" { tool["description"] = "\(tool["description"] ?? "") Agents never type or see those: \(savedNote)" }
+                if offer.fillsSaved, name == "fill_saved" {
+                    tool["description"] = "\(tool["description"] ?? "") Artemis asks over the page, so call show_tab first, then wait_for on the tab for the outcome. "
+                        + "Once filled, the tab shows agents no page text, title or address past its site."
+                }
                 // modifiers widens a basic argument to Meta, which only native input takes
-                guard let extra = advancedArguments[tool["name"] as? String ?? ""]?.filter({ granted.contains(AgentPower.arguments[$0.key] ?? .native) }),
+                guard let extra = advancedArguments[name]?.filter({ offer.powers.contains(AgentPower.arguments[$0.key] ?? .native) }),
                     !extra.isEmpty, var schema = tool["inputSchema"] as? [String: Any]
                 else { return tool }
                 schema["properties"] = (schema["properties"] as? [String: Any] ?? [:]).merging(extra) { _, new in new }
-                return tool.merging(["inputSchema": schema]) { _, new in new }
+                tool["inputSchema"] = schema
+                return tool
             }])
         case "tools/call":
             guard let name = params["name"] as? String else {
@@ -190,16 +199,23 @@ enum AgentStdio {
 
     // MARK: - Catalog
 
-    private static let instructions = """
+    private static func instructions(_ offer: (powers: Set<AgentPower>, fillsSaved: Bool)) -> String {
+        """
         Artemis is the user's own browser: its tabs are real and signed in. The tools work only while \
         the Artemis app is open; if a reply says it isn't, ask the user to open it. Work in tabs \
         you open with open_tab where you can, and leave the user's tabs as they are unless asked. \
         Call take_snapshot before click/fill/hover; uids come from the latest snapshot. Input is \
-        synthesized DOM events, so a few sites may ignore it. Passwords, card details and one-time codes are never typed by agents. \
+        synthesized DOM events, so a few sites may ignore it. \
+        \(offer.fillsSaved ? "Agents never type or see passwords, card details or one-time codes: \(savedNote)" : "Passwords, card details and one-time codes are never typed by agents.") \
+        Where the user lets agents run scripts in pages, evaluate_script has the page's own reach, so it can read what the user \
+        typed there; never in a page Artemis filled, or in its site while that page is open. \
         Downloads, site permissions, page dialogs and file pickers wait for the user, and agents can't answer them. \
         When a reply says Artemis is waiting for the user, that is a safety prompt, not a block to work around: \
         tell the user what to click, then call wait_for on the tab, which returns once they have answered.
-        """
+        """ + (offer.powers.isEmpty ? "" : advancedNote)
+    }
+
+    private static let savedNote = "fill_saved asks Artemis to fill a saved one, and the user approves each fill on screen."
 
     private static let advancedNote = """
          Where the user has given agents more power in a profile, handle_dialog answers a page's \
@@ -207,7 +223,7 @@ enum AgentStdio {
         and change the tab's own site's cookies, never httpOnly ones unless the user allows it; upload_files, download, download_url and saves work \
         with the one folder the user picked for agent files, never replacing a file; mode native sends real input to a \
         tab showing in a window; and repl runs JavaScript with fetch and file access. Password, card and code fields, \
-        tabs Artemis filled them in, and incognito windows stay out of reach, and downloads and dialogs a page raises on its own still wait for the user.
+        tabs Artemis filled them in, and incognito windows stay out of these tools' reach, and downloads and dialogs a page raises on its own still wait for the user.
         """
 
     private static let mode: [String: Any] = [
@@ -244,6 +260,11 @@ enum AgentStdio {
     private static let uid: [String: Any] = [
         "type": "string", "description": "Element uid from the latest take_snapshot, e.g. e12.",
     ]
+
+    private static let byName: [String: Any] = [
+        "type": "string", "description": "Instead of uid: the element's name as take_snapshot shows it, e.g. Signatures. It must pick out one element.",
+    ]
+    private static let byRole: [String: Any] = ["type": "string", "description": "With text: only elements of this role, e.g. tab or button."]
 
     private static func tool(
         _ name: String, _ description: String, _ properties: [String: Any] = [:], required: [String] = []
@@ -287,15 +308,17 @@ enum AgentStdio {
             ["tab": tab,
              "interactive": ["type": "boolean", "description": "Only controls, headings and landmarks; no text."],
              "uid": ["type": "string", "description": "Only this element's part of the page, e.g. a dialog or list from an earlier snapshot."],
+             "role": ["type": "string", "description": "Instead of uid: only the part inside the showing element of this role, e.g. dialog or main."],
+             "text": ["type": "string", "description": "With role: that element's name, where more than one has the role."],
              "max_chars": ["type": "integer", "description": "Character budget, 200 to 60000 (default)."],
              "diff": ["type": "boolean", "description": "Only the lines changed since your last snapshot of this tab with the same interactive and uid."]],
             required: ["tab"]),
-        tool("click", "Click an element.", ["tab": tab, "uid": uid], required: ["tab", "uid"]),
-        tool("hover", "Move the pointer over an element.", ["tab": tab, "uid": uid], required: ["tab", "uid"]),
+        tool("click", "Click an element.", ["tab": tab, "uid": uid, "text": byName, "role": byRole], required: ["tab"]),
+        tool("hover", "Move the pointer over an element.", ["tab": tab, "uid": uid, "text": byName, "role": byRole], required: ["tab"]),
         tool(
             "fill",
             "Set a text field or textarea, pick a select option (value or label), or set a checkbox with \"true\"/\"false\". Refuses password, card and one-time-code fields.",
-            ["tab": tab, "uid": uid, "value": string("The value to set.")], required: ["tab", "uid", "value"]),
+            ["tab": tab, "uid": uid, "text": byName, "role": byRole, "value": string("The value to set.")], required: ["tab", "value"]),
         tool(
             "type_text", "Type text key by key into the focused text field. Refuses password, card and one-time-code fields.",
             ["tab": tab, "text": string("Text to type.")], required: ["tab", "text"]),
@@ -326,7 +349,7 @@ enum AgentStdio {
             required: ["tab"]),
         tool(
             "fill_saved",
-            "Have Artemis fill the user's saved login, one-time code or card into the page's form. The user approves each fill and picks which one when several fit; you never see what was filled. Refused when the user has this off.",
+            "Have Artemis fill the user's saved login, one-time code or card into the page's form. The user approves each fill and picks which one when several fit; you never see what was filled. From then on the tab shows you only its controls; to read the site afterwards, open its page in a new tab. Refused when the user has this off.",
             ["tab": tab, "kind": ["type": "string", "enum": ["login", "code", "card"]]],
             required: ["tab", "kind"]),
         tool(

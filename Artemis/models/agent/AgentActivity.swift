@@ -28,8 +28,10 @@ extension AgentBridge {
         let seen = BrowserWindows.shared.allManagers.contains { $0.isShowing(tab) && Self.isOnScreen($0) }
         guard seen || task != nil else { return }
         let uid = name == "type_text" || name == "press_key" ? "" : arguments["uid"] as? String ?? ""
-        let said = try? await tab.webView.callAsyncJavaScript(
-            AgentPage.library + "return A.aim(uid);", arguments: ["uid": uid], contentWorld: AgentPage.current)
+        let world = AgentPage.current
+        let said = try? await AgentBridge.unlessStalled(tab) {
+            try await tab.webView.callAsyncJavaScript(AgentPage.library + "return A.aim(uid);", arguments: ["uid": uid], contentWorld: world)
+        }
         let point = (said as? String)?.split(separator: " ").compactMap { Double($0) } ?? []
         guard point.count == 2 else { return }
         AgentSprite.aim(over: tab.webView, at: CGPoint(x: point[0], y: point[1]))

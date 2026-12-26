@@ -19,6 +19,7 @@ nonisolated enum RefraxImport {
                 id: Importers.stableID("\(bundleID)/profile/global"), key: "global", name: name, isDefault: true,
                 folder: root, logins: .csvOnly(hint: passwordHint))
             attach(home.appending(path: "Library/HTTPStorages/\(bundleID).binarycookies"), to: &global)
+            global.extensions = extensions(root.appending(path: "Extensions/state.json"))
             let separate = SQLiteCopy.withDatabase(at: store) { db in
                 read(db, global: &global, bundleID: bundleID, home: home, store: store)
             }
@@ -27,9 +28,22 @@ nonisolated enum RefraxImport {
         }
     }
 
+    /// ExtensionManager's state; only a Chrome Web Store id, given or verified from a crx, has a store page
+    private static func extensions(_ state: URL) -> [ImportedTab] {
+        guard let data = try? Data(contentsOf: state),
+            let items = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["installedExtensions"] as? [[String: Any]]
+        else { return [] }
+        return items.compactMap { item in
+            let store = ((item["source"] as? [String: Any])?["chromeWebStore"] as? [String: Any])?["extensionID"] as? String
+            guard let id = store ?? item["verifiedChromeID"] as? String, id.range(of: "^[a-p]{32}$", options: .regularExpression) != nil
+            else { return nil }
+            return ImportedTab(url: "https://chromewebstore.google.com/detail/\(id)", title: item["displayName"] as? String)
+        }
+    }
+
     /// visits of these spaces aggregated by URL, newest first; failed loads are skipped
-    static func history(_ store: URL, spaces: [UUID]) -> [ImportedVisit] {
-        guard !spaces.isEmpty else { return [] }
+    static func history(_ store: URL, spaces: [UUID], excluding: Bool) -> [ImportedVisit] {
+        guard !spaces.isEmpty || excluding else { return [] }
         return SQLiteCopy.withDatabase(at: store) { db in
             var out: [ImportedVisit] = []
             let title = SQLiteCopy.columns(db, "ZHISTORYENTRY").contains("ZTITLE") ? "ZTITLE" : "NULL"
@@ -38,7 +52,7 @@ nonisolated enum RefraxImport {
                 db,
                 """
                 SELECT ZURL, \(title), max(ZVISITEDAT), count(*) FROM ZHISTORYENTRY
-                WHERE \(visits(db, spaces)) GROUP BY ZURL ORDER BY 3 DESC LIMIT \(Importers.historyLimit);
+                WHERE \(visits(db, spaces, excluding)) GROUP BY ZURL ORDER BY 3 DESC LIMIT \(Importers.historyLimit);
                 """
             ) { row in
                 guard let url = SQLiteCopy.text(row, 0), let visited = date(row, 2) else { return }
@@ -51,11 +65,12 @@ nonisolated enum RefraxImport {
         } ?? []
     }
 
-    /// the rows `history` reads
-    private static func visits(_ db: OpaquePointer, _ spaces: [UUID]) -> String {
+    /// the rows `history` reads; a row from before spaces has no ZSPACEID, one from a deleted space names none left
+    private static func visits(_ db: OpaquePointer, _ spaces: [UUID], _ excluding: Bool) -> String {
         let failed = SQLiteCopy.columns(db, "ZHISTORYENTRY").contains("ZFAILEDTOLOAD") ? "coalesce(ZFAILEDTOLOAD, 0) = 0 AND " : ""
         let ids = spaces.map { "x'\($0.uuidString.replacingOccurrences(of: "-", with: ""))'" }
-        return failed + "ZURL IS NOT NULL AND ZSPACEID IN (\(ids.joined(separator: ",")))"
+        let list = "(\(ids.joined(separator: ",")))"
+        return failed + "ZURL IS NOT NULL AND " + (excluding ? "(ZSPACEID IS NULL OR ZSPACEID NOT IN \(list))" : "ZSPACEID IN \(list)")
     }
 
     // MARK: - The store
@@ -87,6 +102,8 @@ nonisolated enum RefraxImport {
         var lastActive: Date?
         var archivedAt: Date?
         var bookmark: Int64?
+        /// `originURL`: a regular tab with one is pinned
+        var home: String?
         var pages: [ImportedTab]
         /// SwiftData's `layoutPosition`; nil or `single` outside a split
         var layout: [String?]
@@ -164,7 +181,7 @@ nonisolated enum RefraxImport {
                    \(SQLiteCopy.column("ZCUSTOMNAME", tabColumns)), \(SQLiteCopy.column("ZGROUP", tabColumns)),
                    \(SQLiteCopy.column("ZGROUPID", tabColumns)), \(SQLiteCopy.column("ZPOSITION", tabColumns)),
                    \(SQLiteCopy.column("ZLASTACCESSED", tabColumns)), \(SQLiteCopy.column("ZARCHIVEDAT", tabColumns)),
-                   \(SQLiteCopy.column("ZLINKEDBOOKMARK", tabColumns))
+                   \(SQLiteCopy.column("ZLINKEDBOOKMARK", tabColumns)), \(SQLiteCopy.column("ZORIGINURL", tabColumns))
             FROM ZTAB ORDER BY \(SQLiteCopy.column("ZPOSITION", tabColumns));
             """
         ) { row in
@@ -180,7 +197,7 @@ nonisolated enum RefraxImport {
                 Tab(
                     space: int(row, 1), isFavourite: favourite, name: nonEmpty(row, 3),
                     group: group.flatMap { groupIDs.contains($0) ? $0 : nil }, position: sqlite3_column_int64(row, 6),
-                    lastActive: date(row, 7), archivedAt: date(row, 8), bookmark: int(row, 9),
+                    lastActive: date(row, 7), archivedAt: date(row, 8), bookmark: int(row, 9), home: nonEmpty(row, 10),
                     pages: held.map(\.tab), layout: held.map(\.layout)))
         }
 
@@ -195,8 +212,10 @@ nonisolated enum RefraxImport {
             guard panes.count > 1 else {
                 guard var only = panes.first else { return nil }
                 only.name = tab.name
+                only.home = tab.home == only.url ? nil : tab.home
                 return .tab(only)
             }
+            // a pinned split pins each pane at its own address
             // panes stacked in one column are rows; anything else reads side by side
             let left = tab.layout.allSatisfy { $0 == "topLeft" || $0 == "bottomLeft" }
             let right = tab.layout.allSatisfy { $0 == "topRight" || $0 == "bottomRight" }
@@ -209,6 +228,11 @@ nonisolated enum RefraxImport {
                 + leaves.compactMap { tab in item(tab).map { (tab.position, $0) } }
             return entries.sorted { $0.0 < $1.0 }.map(\.1)
         }
+        /// Refrax's migration unpins a pinned group and gives each of its tabs a home
+        func pinned(_ group: Group) -> Bool {
+            let own = live.filter { $0.group == group.id }
+            return group.isPinned || (!own.isEmpty && own.allSatisfy { $0.home != nil })
+        }
         func inside(_ group: Group) -> [ImportedItem] {
             ordered(groups.filter { $0.parent == group.id }, live.filter { $0.group == group.id })
         }
@@ -217,9 +241,9 @@ nonisolated enum RefraxImport {
             let roots = groups.filter { $0.space == space.pk && $0.parent == nil && !$0.isArchive }
             spaces[index].imported.id = Importers.stableID(
                 "\(bundleID)/\(space.mode == "separate" ? key(space.id) : "global")/space/\(key(space.id))")
-            spaces[index].imported.pinned = ordered(roots.filter(\.isPinned), [])
-            spaces[index].imported.today = ordered(
-                roots.filter { !$0.isPinned }, live.filter { $0.space == space.pk && $0.group == nil })
+            let loose = live.filter { $0.space == space.pk && $0.group == nil }
+            spaces[index].imported.pinned = ordered(roots.filter(pinned), loose.filter { $0.home != nil })
+            spaces[index].imported.today = ordered(roots.filter { !pinned($0) }, loose.filter { $0.home == nil })
         }
 
         // MARK: Favourites
@@ -254,9 +278,85 @@ nonisolated enum RefraxImport {
         var seen: Set<String> = []
         global.favourites = favourites.filter { seen.insert($0.home ?? $0.url).inserted }
 
+        // MARK: Bookmarks
+
+        // app-wide; placed by the id columns, folders in ZPOSITION order then links newest first;
+        // a favourite at the root comes only as a favourite; a folder out of reach of the root lands there
+        if bookmarkColumns.contains("ZFOLDERID") {
+            let folderColumns = SQLiteCopy.columns(db, "ZBOOKMARKFOLDER")
+            var folders: [(id: UUID, name: String, parent: UUID?)] = []
+            if folderColumns.contains("ZPARENTFOLDERID") {
+                SQLiteCopy.rows(
+                    db,
+                    "SELECT ZID, ZNAME, ZPARENTFOLDERID FROM ZBOOKMARKFOLDER ORDER BY \(SQLiteCopy.column("ZPOSITION", folderColumns)), Z_PK;"
+                ) { row in
+                    if let id = uuid(row, 0) { folders.append((id, nonEmpty(row, 1) ?? "Folder", uuid(row, 2))) }
+                }
+            }
+            let known = Set(folders.map(\.id))
+            func home(_ id: UUID?) -> UUID? { id.flatMap { known.contains($0) ? $0 : nil } }
+            var links: [UUID?: [ImportedItem]] = [:]
+            SQLiteCopy.rows(
+                db,
+                """
+                SELECT ZURL, \(SQLiteCopy.column("ZTITLE", bookmarkColumns)), ZFOLDERID,
+                    coalesce(\(SQLiteCopy.column("ZISFAVORITE", bookmarkColumns)), 0) FROM ZBOOKMARK
+                ORDER BY \(SQLiteCopy.column("ZCREATEDAT", bookmarkColumns)) DESC, Z_PK DESC;
+                """
+            ) { row in
+                let folder = home(uuid(row, 2))
+                guard let url = nonEmpty(row, 0), folder != nil || sqlite3_column_int64(row, 3) == 0 else { return }
+                links[folder, default: []].append(.tab(ImportedTab(url: url, title: SQLiteCopy.text(row, 1))))
+            }
+            let children = Dictionary(grouping: folders) { home($0.parent) }
+            var reached: Set<UUID> = []
+            func reach(_ parent: UUID?) { for folder in children[parent] ?? [] where reached.insert(folder.id).inserted { reach(folder.id) } }
+            reach(nil)
+            let placed = Dictionary(grouping: folders) { reached.contains($0.id) ? home($0.parent) : nil }
+            func tree(_ parent: UUID?) -> [ImportedItem] {
+                (placed[parent] ?? []).map { ImportedItem.folder(name: $0.name, expanded: false, tree($0.id)) } + (links[parent] ?? [])
+            }
+            global.bookmarks = tree(nil)
+        }
+
+        // MARK: Site searches and answers
+
+        // app-wide; `%@` stands for the query and `%%` for a literal `%` (String(format:))
+        let engineColumns = SQLiteCopy.columns(db, "ZCUSTOMSEARCHENGINE")
+        SQLiteCopy.rows(
+            db, "SELECT ZNAME, ZALIAS, ZSEARCHURLTEMPLATE FROM ZCUSTOMSEARCHENGINE ORDER BY \(SQLiteCopy.column("ZSORTORDER", engineColumns)), Z_PK;"
+        ) { row in
+            guard let keyword = nonEmpty(row, 1), let template = nonEmpty(row, 2)?.replacingOccurrences(of: "%@", with: "{q}").replacingOccurrences(of: "%%", with: "%"),
+                template.contains("{q}"), !template.replacingOccurrences(of: "{q}", with: "").contains("{")
+            else { return }
+            global.searches.append(ImportedSearch(name: nonEmpty(row, 0) ?? keyword, keyword: keyword, template: template))
+        }
+        SQLiteCopy.rows(db, "SELECT ZORIGIN, ZSTATERAW FROM ZWEBNOTIFICATIONPERMISSION;") { row in
+            guard let origin = nonEmpty(row, 0)?.lowercased(), origin.hasPrefix("https://") || origin.hasPrefix("http://") else { return }
+            global.permissions[origin, default: [:]][.notifications] = SQLiteCopy.text(row, 1) == "granted"
+        }
+        // Refrax holds a host's answer for its subdomains too; here it holds for https://host alone
+        let answers: [(column: String, kind: SitePermission)] = [
+            ("ZCAMERAPERMISSIONRAW", .camera), ("ZMICROPHONEPERMISSIONRAW", .microphone), ("ZLOCATIONPERMISSIONRAW", .location),
+        ]
+        let settingColumns = SQLiteCopy.columns(db, "ZSITESETTINGS")
+        SQLiteCopy.rows(
+            db, "SELECT ZDOMAIN, \(answers.map { SQLiteCopy.column($0.column, settingColumns) }.joined(separator: ", ")) FROM ZSITESETTINGS;"
+        ) { row in
+            guard let domain = nonEmpty(row, 0)?.lowercased() else { return }
+            for (i, answer) in answers.enumerated() {
+                switch SQLiteCopy.text(row, Int32(i + 1)) {
+                case "allow": global.permissions["https://\(domain)", default: [:]][answer.kind] = true
+                case "deny": global.permissions["https://\(domain)", default: [:]][answer.kind] = false
+                default: break
+                }
+            }
+        }
+
         // MARK: Profiles
 
-        func fill(_ profile: inout ImportedProfile, _ members: [Space]) {
+        /// `others` takes history from every space but theirs
+        func fill(_ profile: inout ImportedProfile, _ members: [Space], others: [Space]? = nil) {
             profile.spaces = members.map(\.imported)
             profile.archive = members.flatMap { space in
                 tabs.filter { $0.space == space.pk && !$0.isFavourite && archived($0) }.flatMap { tab in
@@ -268,16 +368,20 @@ nonisolated enum RefraxImport {
                 }
             }
             let ids = members.map(\.id)
-            guard !ids.isEmpty else { return }
-            profile.history = .refrax(store, spaces: ids)
-            profile.historyCount = SQLiteCopy.scalar(db, "SELECT count(DISTINCT ZURL) FROM ZHISTORYENTRY WHERE \(visits(db, ids));")
+            let owners = others?.map(\.id) ?? ids
+            guard !owners.isEmpty || others != nil else { return }
+            profile.history = .refrax(store, spaces: owners, excluding: others != nil)
+            profile.historyCount = SQLiteCopy.scalar(
+                db, "SELECT count(DISTINCT ZURL) FROM ZHISTORYENTRY WHERE \(visits(db, owners, others != nil));")
         }
-        fill(&global, spaces.filter { $0.mode != "separate" && $0.mode != "private" })
+        fill(&global, spaces.filter { $0.mode != "separate" && $0.mode != "private" }, others: spaces.filter { $0.mode == "separate" || $0.mode == "private" })
         return spaces.filter { $0.mode == "separate" }.map { space in
             var profile = ImportedProfile(
                 id: Importers.stableID("\(bundleID)/profile/\(key(space.id))"), key: key(space.id),
                 name: space.imported.name, folder: global.folder)
             fill(&profile, [space])
+            // every space but a private one shares the answers
+            profile.permissions = global.permissions
             attach(
                 home.appending(path: "Library/WebKit/\(bundleID)/WebsiteDataStore/\(key(space.id))/Cookies/Cookies.binarycookies"),
                 to: &profile)

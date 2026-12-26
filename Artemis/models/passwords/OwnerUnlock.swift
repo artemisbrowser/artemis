@@ -50,6 +50,9 @@ enum OwnerUnlock {
 
         var key: String { "unlock" + rawValue.capitalized }
 
+        /// as Settings names what it guards
+        var name: String { self == .addresses ? "details" : rawValue }
+
         var standard: UnlockPolicy {
             switch self {
             case .passwords: .fiveMinutes
@@ -127,6 +130,9 @@ enum OwnerUnlock {
         }
     }
 
+    /// posted on the main thread when the Mac locks, sleeps or hands the screen to another user
+    static let away = Notification.Name("OwnerUnlock.away")
+
     private static func forget() {
         unlockedAt = nil
     }
@@ -141,7 +147,15 @@ enum OwnerUnlock {
 
     private static let forgetting: [NSObjectProtocol] = forgetOn.map { center, name in
         center.addObserver(forName: name, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { forget() }
+            MainActor.assumeIsolated {
+                forget()
+                NotificationCenter.default.post(name: away, object: nil)
+            }
         }
     }
+
+    #if ARTEMIS_LAB
+        /// the lapse timer's turn, taken early by a self-test that has backdated the check
+        static func lapseNow() { lockTimer?.fire() }
+    #endif
 }

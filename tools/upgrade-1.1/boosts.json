@@ -1,0 +1,16 @@
+[
+ {
+  "id": "B2000000-0000-4000-8000-000000000040",
+  "host": "styled.upgrade.example",
+  "css": "body { color: teal }",
+  "js": "document.title = 'Boosted'",
+  "isEnabled": true
+ },
+ {
+  "id": "B2000000-0000-4000-8000-000000000041",
+  "host": "off.upgrade.example",
+  "css": "",
+  "js": "document.title = 'Off'",
+  "isEnabled": false
+ }
+]

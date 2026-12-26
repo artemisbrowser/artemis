@@ -16,7 +16,7 @@ struct AutofillSettings: View {
     var body: some View {
         SettingsPage {
             if store.isUnreadable {
-                Label("Artemis couldn't read its saved addresses and cards, so nothing new will be saved.", systemImage: "exclamationmark.triangle")
+                Label("Artemis couldn't read its saved details and cards, so nothing new will be saved.", systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(.warning)
                     .padding(.horizontal, 10)
@@ -85,6 +85,8 @@ struct AutofillSettings: View {
         }
         .sheet(item: $editingAddress) { AddressEditor(address: $0) }
         .sheet(item: $editingCard) { CardEditor(card: $0) { editingCard = nil }.frame(width: 400) }
+        // a saved card or address leaves the screen when the Mac locks or sleeps
+        .onReceive(NotificationCenter.default.publisher(for: OwnerUnlock.away)) { _ in (editingAddress, editingCard) = (nil, nil) }
     }
 
     private func savedRow(
@@ -105,7 +107,7 @@ struct AutofillSettings: View {
     }
 
     private func open(_ address: SavedAddress) {
-        Task { if await OwnerUnlock.authenticate(.addresses, "edit your address") { editingAddress = address } }
+        Task { if await OwnerUnlock.authenticate(.addresses, "edit your details") { editingAddress = address } }
     }
 
     private func open(_ card: SavedCard) {
@@ -113,8 +115,26 @@ struct AutofillSettings: View {
     }
 }
 
+/// why something wasn't saved; VoiceOver reads the words alone
+struct WarningNote: View {
+    let message: String
+
+    init(_ message: String) { self.message = message }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.warning)
+                .accessibilityHidden(true)
+            Text(message).fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+    }
+}
+
 /// a grouped form whose ideal height is its rows, so a fitted sheet shows them all and scrolls only when it
-/// gets less room than that
+/// gets less room than that. also its maximum: AppKit offers a sheet its title bar's 32 pt too when it is
+/// the first since its window changed size. it never drops, so taking rows away moves no buttons
 private struct FittedForm: ViewModifier {
     @State private var height: CGFloat?
 
@@ -125,9 +145,9 @@ private struct FittedForm: ViewModifier {
             .onScrollGeometryChange(for: CGFloat.self) {
                 $0.contentSize.height + $0.contentInsets.top + $0.contentInsets.bottom
             } action: { _, rows in
-                height = rows
+                height = max(height ?? 0, rows)
             }
-            .frame(idealHeight: height)
+            .frame(idealHeight: height, maxHeight: height)
     }
 }
 
@@ -137,6 +157,7 @@ private struct AddressEditor: View {
     @State var address: SavedAddress
     @State private var added: Set<Part> = []
     @FocusState private var focused: Part?
+    @State private var refused = false
 
     private enum Part: CaseIterable {
         case company, address, phone, email
@@ -228,11 +249,13 @@ private struct AddressEditor: View {
                     }
                     .fixedSize()
                 }
+                if refused {
+                    WarningNote("Artemis couldn't write to disk, so these details weren't saved.")
+                }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    AutofillStore.shared.save(address)
-                    dismiss()
+                    if AutofillStore.shared.saveNow(address) { dismiss() } else { refused = true }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(isEmpty)
@@ -269,6 +292,10 @@ struct CardEditor: View {
     let close: () -> Void
     @State private var number = ""
     @State private var code = ""
+    /// the card has a code the Keychain didn't give; left blank, it is kept
+    @State private var hasUnreadCode = false
+    @State private var isLoaded = false
+    @State private var isSaving = false
     @State private var refused = false
     @FocusState private var editingNumber: Bool
 
@@ -336,28 +363,38 @@ struct CardEditor: View {
             HStack {
                 // beside the buttons, so it never changes the form's height
                 if let message = refused ? "Your keychain didn't keep this card, so it wasn't saved." : problem {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.warning)
-                        .fixedSize(horizontal: false, vertical: true)
+                    WarningNote(message)
                 }
                 Spacer()
-                Button("Cancel", action: close).keyboardShortcut(.cancelAction)
+                Button("Cancel", action: close)
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
                 Button("Save") {
                     card.nickname = card.nickname.trimmingCharacters(in: .whitespaces)
-                    if AutofillStore.shared.save(card, number: number.isEmpty ? nil : number, code: code) { close() } else { refused = true }
+                    let code = hasUnreadCode && code.isEmpty ? nil : code
+                    (isSaving, refused) = (true, false)
+                    Task {
+                        let isKept = await AutofillStore.shared.saveInBackground(card, number: number.isEmpty ? nil : number, code: code)
+                        isSaving = false
+                        if isKept { close() } else { refused = true }
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled((number.isEmpty ? isNew : !CardBrand.isValid(number)) || !isCodeValid || card.isExpired)
+                .disabled(!isLoaded || isSaving || (number.isEmpty ? isNew : !CardBrand.isValid(number)) || !isCodeValid || card.isExpired)
             }
             .padding()
         }
         .presentationSizing(.fitted)
         .background(CaptureShield())
-        .onAppear {
+        .interactiveDismissDisabled(isSaving)
+        .task {
+            defer { isLoaded = true }
             guard !isNew else { return }
-            number = CardBrand.grouped(AutofillStore.shared.number(for: card) ?? "")
-            code = AutofillStore.shared.securityCode(for: card) ?? ""
+            let stored = await AutofillStore.shared.secrets(for: card, withCode: true)
+            // what was typed meanwhile stays
+            if number.isEmpty { number = CardBrand.grouped(stored.number ?? "") }
+            if code.isEmpty { code = stored.code ?? "" }
+            hasUnreadCode = card.hasSecurityCode && stored.code == nil
         }
     }
 }

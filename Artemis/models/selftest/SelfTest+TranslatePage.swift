@@ -192,6 +192,21 @@ extension SelfTest {
         await settle(.seconds(2)) { released == nil }
         record("translate page: a stopped translator is let go while its frames still wait for text", released == nil)
 
+        weak var dropped: PageTranslator?
+        do {
+            let translator = PageTranslator(webView: tab.webView, from: german, to: to)
+            dropped = translator
+            translator.start()
+        }
+        await settle(.seconds(8)) { await text("document.getElementById('z').textContent").lowercased().contains("bread") }
+        let untouched = await text("document.getElementById('z').textContent")
+        record(
+            "translate page: a translator let go before it starts never translates the page",
+            dropped == nil && untouched == "Das Brot ist frisch.", untouched)
+        if untouched != "Das Brot ist frisch." {
+            _ = try? await tab.webView.callAsyncJavaScript(PageTranslation.restore, contentWorld: PageTranslation.world)
+        }
+
         let closing = manager.newTab(select: false)
         await open(page, in: closing)
         await closing.toggleTranslation()
@@ -468,22 +483,6 @@ extension SelfTest {
             stray.manager === manager && behind != nil)
         for tab in [stray, behind].compactMap({ $0 }) { manager.close(tab) }
         manager.close(first)
-    }
-
-    /// ⌘⌥N's launcher: a panel that opens and closes on its own, and hands what
-    /// you pick to a Scout window rather than to the browser's tabs.
-    static func testQuickLaunch(manager: TabManager) {
-        let before = BrowserWindows.shared.allManagers.count
-        QuickLaunch.toggle()
-        record("launcher: ⌘⌥N puts a panel up", NSApp.windows.contains { $0 is NSPanel && $0.isVisible })
-        record(
-            "launcher: which is not a browser window",
-            BrowserWindows.shared.allManagers.count == before,
-            "it must not mint a manager until you choose something")
-        QuickLaunch.toggle()
-        record(
-            "launcher: pressing it again takes the panel away",
-            !NSApp.windows.contains { $0 is NSPanel && $0.isVisible && $0.frame.width == 560 })
     }
 
     /// A Scout window drives its own manager over a space private to it, so

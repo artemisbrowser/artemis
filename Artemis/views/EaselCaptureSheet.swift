@@ -10,24 +10,30 @@ struct EaselCaptureOverlay: View {
 
     var body: some View {
         if let draft = tabManager.easelCaptureDraft {
-            if draft.isPicking {
-                Text("Click the part to capture. ↑ widens. Esc cancels.")
-                    .font(.callout.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .glassEffect(.regular, in: .capsule)
-                    .frame(maxHeight: .infinity, alignment: .top)
-                    .padding(.top, 14)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            } else {
-                ZStack {
-                    Color.black.opacity(0.25)
-                        .contentShape(Rectangle())
-                        .onTapGesture { tabManager.endEaselCapture() }
-                    EaselCaptureSheet(draft: draft)
-                        .offset(y: -20)
+            Group {
+                if draft.isPicking {
+                    Text("Click the part to capture. ↑ widens. Esc cancels.")
+                        .font(.callout.weight(.medium))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(.regular, in: .capsule)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .padding(.top, 14)
+                        .allowsHitTesting(false)
+                        .transition(.opacity)
+                } else {
+                    ZStack {
+                        Color.black.opacity(0.25)
+                            .contentShape(Rectangle())
+                            .onTapGesture { tabManager.endEaselCapture() }
+                        EaselCaptureSheet(draft: draft)
+                            .offset(y: -20)
+                    }
                 }
+            }
+            // read only while a capture runs: the shown tab changing by any route ends it
+            .onChange(of: tabManager.unlockedContentTab?.id) { _, id in
+                if let draft = tabManager.easelCaptureDraft, draft.tab.id != id { tabManager.endEaselCapture() }
             }
         }
     }

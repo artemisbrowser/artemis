@@ -4,10 +4,10 @@
 
 # Symbolicate the crashes in an Artemis report: tools/symbolicate.sh report.json
 # Walks each attributed thread innermost-first; frames whose binary has a dSYM
-# that deploy.sh kept (filed by UUID) are resolved with atos.
+# that tools/keep-symbols.sh filed by UUID are resolved with atos.
 set -euo pipefail
 /usr/bin/python3 -I - "$1" "$HOME/Library/Developer/Artemis/dSYMs" <<'PY'
-import json, os, subprocess, sys
+import glob, json, subprocess, sys
 
 report, dsyms = json.load(open(sys.argv[1])), sys.argv[2]
 for crash in report.get("crashes") or [{"summary": "", "payload": report}]:
@@ -17,11 +17,11 @@ for crash in report.get("crashes") or [{"summary": "", "payload": report}]:
     frame = (stack.get("callStackRootFrames") or [None])[0]
     while frame:
         offset, binary = frame["offsetIntoBinaryTextSegment"], frame.get("binaryName", "?")
-        dwarf = f'{dsyms}/{frame.get("binaryUUID")}/Artemis.app.dSYM/Contents/Resources/DWARF/Artemis'
+        dwarf = glob.glob(f'{dsyms}/{frame.get("binaryUUID")}/*.dSYM/Contents/Resources/DWARF/*')
         symbol = f"+{offset}"
-        if os.path.exists(dwarf):
+        if dwarf:
             symbol = subprocess.run(
-                ["atos", "-arch", report.get("arch", "arm64"), "-o", dwarf, "-l", "0x100000000",
+                ["atos", "-arch", report.get("arch", "arm64"), "-o", dwarf[0], "-l", "0x100000000",
                  hex(0x100000000 + offset)], capture_output=True, text=True).stdout.strip()
         print(f"  {binary:<28} {symbol}")
         frame = (frame.get("subFrames") or [None])[0]

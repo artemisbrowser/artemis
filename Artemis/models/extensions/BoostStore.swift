@@ -22,11 +22,11 @@ final class BoostStore {
     /// after every change to `boosts`, saved or synced
     @ObservationIgnored var onChange: (() -> Void)?
 
-    @ObservationIgnored private let fileURL = AppStorageLocation.file("boosts.json")
+    @ObservationIgnored let fileURL = AppStorageLocation.file("boosts.json")
 
     private init() {
         let file = AppStorageLocation.file("boosts.json")
-        if let stored = AppStorageLocation.loadDurable([Boost].self, from: file) {
+        if let stored = AppStorageLocation.loadRows([Boost].self, from: file) {
             boosts = stored
         } else if let data = UserDefaults.standard.data(forKey: Self.legacyKey),
             let decoded = try? JSONDecoder().decode([Boost].self, from: data) {
@@ -54,36 +54,46 @@ final class BoostStore {
         onChange?()
     }
 
+    /// a Boost made in incognito stays in memory only
     func setEnabled(_ boost: Boost, _ enabled: Bool) {
         guard let i = boosts.firstIndex(where: { $0.id == boost.id }) else { return }
         boosts[i].isEnabled = enabled
         persist()
     }
 
-    /// save an edited Boost in place (the editor's Save), unless its site can't hold it
+    /// a Boost made in incognito is saved from now on, with its approval
+    private func keep(_ id: UUID) {
+        if unsaved.remove(id) != nil { BoostInjection.forget(always: true) }
+    }
+
+    /// save an edited Boost in place (the editor's Save), one made in incognito too, unless its site can't hold it
     func update(_ boost: Boost) {
         guard let i = boosts.firstIndex(where: { $0.id == boost.id }), let host = free(boost.host, for: boost.id) else { return }
         boosts[i] = boost
         boosts[i].host = host
+        keep(boost.id)
         persist()
     }
 
     /// Settings' editor's Save: its site, CSS, script and page access over the Boost as stored now.
-    /// an approval it had stays; code that arrived unapproved still waits for review
+    /// an approval it had stays; code that arrived unapproved still waits for review, and so does a script
+    /// that came with every site's Boost, whose approval never covers one
     func save(_ edited: Boost) {
         guard var current = boosts.first(where: { $0.id == edited.id }) else { return }
-        let keepsTrust = BoostInjection.isTrusted(current)
+        let gainsScript = current.host == Boost.everySite && !current.js.isEmpty && !edited.js.isEmpty
+        let keepsTrust = BoostInjection.isTrusted(current) && (!gainsScript || Self.host(of: edited.host) == Boost.everySite)
         (current.host, current.css, current.js, current.pageAccess) = (edited.host, edited.css, edited.js, edited.pageAccess)
         update(current)
         if keepsTrust, let saved = boosts.first(where: { $0.id == edited.id }) { BoostInjection.trust(saved) }
     }
 
     /// adds `boost` or replaces the one with its id. a preview skips the disk until the change that ends it;
-    /// `unsaved` keeps a Boost this adds in memory only, and leaves a saved one as it is
-    func put(_ boost: Boost, saving: Bool = true, unsaved: Bool = false) {
+    /// `unsaved` keeps a Boost this adds in memory only until a saving `put` without it, and leaves a saved one as it is
+    func put(_ boost: Boost, saving: Bool = true, unsaved: Bool) {
         if let i = boosts.firstIndex(where: { $0.id == boost.id }) {
             guard !unsaved || self.unsaved.contains(boost.id) else { return }
             boosts[i] = boost
+            if saving, !unsaved { keep(boost.id) }
         } else {
             boosts.append(boost)
             if unsaved { self.unsaved.insert(boost.id) }
@@ -136,10 +146,11 @@ final class BoostStore {
         return fresh.count
     }
 
-    /// `boost` as an .artemisboost file: its id, profile, incognito switch and approval stay here
+    /// `boost` as an .artemisboost file: its id, profile, incognito switch and approval stay here, and so do the
+    /// zaps' names, which can quote the page
     static func file(of boost: Boost) -> Data? {
         var out = Boost(host: boost.host, css: boost.css, js: boost.js)
-        (out.name, out.zaps, out.zapNames, out.pageAccess, out.style) = (boost.name, boost.zaps, boost.zapNames, boost.pageAccess, boost.style)
+        (out.name, out.zaps, out.pageAccess, out.style) = (boost.name, boost.zaps, boost.pageAccess, boost.style)
         return try? JSONEncoder().encode(out)
     }
 
@@ -151,7 +162,7 @@ final class BoostStore {
         return merge([boost]) == 1
     }
 
-    private func persist() {
+    func persist() {
         onChange?()
         guard let data = try? JSONEncoder().encode(saved) else { return }
         AppStorageLocation.writeDurableNow(data, to: fileURL)

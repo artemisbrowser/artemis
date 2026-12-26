@@ -46,16 +46,17 @@ actor Intelligence {
         return engine.isOnThisMac || !inPrivate
     }
 
-    /// a profile that had the single master switch keeps what that switch had on
+    /// the single master switch carries over to the two features it had, each with its own switch;
+    /// stored as off, it keeps every feature off
     @MainActor
     static func adoptSwitches() {
         let defaults = UserDefaults.standard
         let master = "intelligenceEnabled"
         guard let wasOn = defaults.object(forKey: master) as? Bool else { return }
-        defaults.removeObject(forKey: master)
-        for key in featureKeys {
+        for key in wasOn ? [tidyTitlesKey, askPageKey] : featureKeys {
             defaults.set(wasOn && (defaults.object(forKey: key) as? Bool ?? true), forKey: key)
         }
+        defaults.removeObject(forKey: master)
     }
 
     /// the page's words fenced as quoted data; untrusted text appears here and

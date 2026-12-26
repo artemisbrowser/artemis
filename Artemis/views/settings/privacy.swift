@@ -12,7 +12,11 @@ struct PrivacySettings: View {
 
     private var blocker = ContentBlocker.shared
     private var permissions: SitePermissionStore { tabManager.currentProfile.sitePermissions }
+    /// names whose permissions the card holds, once there is more than one profile
+    private var inProfile: String { tabManager.profiles.count > 1 ? " in “\(tabManager.currentProfile.name)”" : "" }
     @AppStorage(FingerprintNoise.enabledKey) private var fingerprintDefence = true
+    @AppStorage(LinkCleaner.enabledKey) private var cleansLinks = LinkCleaner.enabledByDefault
+    @AppStorage(LinkCopy.swappedKey) private var copiesLinksClean = false
     @AppStorage(Reports.enabledKey) private var sendsErrorReports = false
     @AppStorage(Scripting.allowsJavaScriptKey) private var allowsScriptedJavaScript = false
     @AppStorage(Scripting.showsIncognitoKey) private var showsIncognitoToScripts = true
@@ -30,10 +34,16 @@ struct PrivacySettings: View {
                     SettingsToggle(title: list.name, info: list.detail, isOn: Binding(
                             get: { blocker.isOn(list) },
                             set: { blocker.setList(list, enabled: $0) }
-                        ).undoable(list.name))
+                        ).undoable(list.name.capitalized))
                     .disabled(blocker.isUpdating)
                     .settingsAnchor(list.id == "cookies" ? .hideCookies : .hideAnnoyances)
                 }
+
+                SettingsToggle(title: "Clean links", info: "Takes out the codes that tell a site who you are or what you clicked. A site with blocking off is left alone.", isOn: $cleansLinks.undoable("Clean Links"))
+                    .settingsAnchor(.cleanLinks)
+
+                SettingsToggle(title: "Copy Clean Links with ⌘C", info: "⌘C and Copy Link take tracking out of a copied address, and \(Shortcuts.shared.combo(.copyURL)?.description ?? "holding ⇧") copies it as it is. When off, it's the other way round.", isOn: $copiesLinksClean.undoable("Copy Clean Links with ⌘C"))
+                    .settingsAnchor(.copyCleanLinks)
 
                 SettingsPlainRow(title: blocker.statusLine) {
                     if blocker.isUpdating {
@@ -65,11 +75,18 @@ struct PrivacySettings: View {
                         get: { incognitoRequiresUnlock },
                         set: { on in Task { await SpaceLock.shared.setIncognitoRequiresUnlock(on) } }))
                 .settingsAnchor(.incognitoTouchID)
-                SettingsToggle(title: "Keep adult sites out of history", info: "Adult sites are left out of history and suggestions. The check happens on your Mac, and nothing is blocked.", isOn: Binding(
-                        get: { blocker.keepsAdultSitesOutOfHistory },
-                        set: { blocker.keepsAdultSitesOutOfHistory = $0 }
-                    ).undoable("Keep Adult Sites Out of History"))
-                .settingsAnchor(.adultHistory)
+                VStack(alignment: .leading, spacing: 2) {
+                    SettingsToggle(title: "Keep adult sites out of history", info: "Adult sites are left out of history and suggestions. The check happens on your Mac, and nothing is blocked.", isOn: Binding(
+                            get: { blocker.keepsAdultSitesOutOfHistory },
+                            set: { blocker.keepsAdultSitesOutOfHistory = $0 }
+                        ).undoable("Keep Adult Sites Out of History"))
+                    .settingsAnchor(.adultHistory)
+                    if blocker.awaitsAdultList {
+                        Text("History is paused until the adult-site list downloads.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 SettingsToggle(title: "Site icons from DuckDuckGo", info: "Sites whose own icon can't be found get one from DuckDuckGo, which sees the site's name. Off shows a globe instead.", isOn: $faviconsFromDuckDuckGo.undoable("Site Icons from DuckDuckGo"))
                 .settingsAnchor(.faviconsFromDuckDuckGo)
                 SettingsPlainRow(title: "Browsing data") {
@@ -82,7 +99,7 @@ struct PrivacySettings: View {
                 .settingsAnchor(.fingerprintDefence)
             }
 
-            SettingsCard(title: "Site Permissions", info: "A site only gets what you granted to its exact origin, in this profile. Answers given in incognito are never saved to disk.") {
+            SettingsCard(title: "Site Permissions" + inProfile, info: "A site only gets what you granted to its exact origin, in this profile. Answers given in incognito are never saved to disk.") {
                 if permissions.sorted.isEmpty {
                     Text(
                         "No site has been given the camera, the microphone, your location, notifications or downloads yet. Artemis asks the first time a site wants one, and remembers your answer here."
@@ -118,7 +135,7 @@ struct PrivacySettings: View {
                         .settingsAnchor(record.id == permissions.sorted.first?.id ? .sitePermissions : nil)
                     }
                     Button("Forget All Sites", role: .destructive) { forgettingAll = true }
-                        .confirmationDialog("Forget what every site may do?", isPresented: $forgettingAll) {
+                        .confirmationDialog("Forget what every site may do\(inProfile)?", isPresented: $forgettingAll) {
                             Button("Forget All Sites", role: .destructive) { tabManager.currentProfile.forgetSites() }
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -126,32 +143,37 @@ struct PrivacySettings: View {
                 }
             }
 
-            SettingsCard(title: "Blocking by Site", info: "Sites where trackers, ads or cookie banners differ from the switches above. Change it from a page's site settings. Forget a site to follow them again.") {
-                if blocker.siteChoices.isEmpty {
+            SettingsCard(title: "Blocking by Site", info: "Sites where blocking is off, or where trackers, ads or cookie banners differ from the switches above. Change it from a page's site settings. Forget a site to follow them again.") {
+                let sites = blocker.sitesOff.union(blocker.siteChoices.keys).sorted()
+                if sites.isEmpty {
                     Text("No site has its own blocking yet.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.siteBlocking)
                 } else {
-                    ForEach(blocker.siteChoices.keys.sorted(), id: \.self) { site in
+                    ForEach(sites, id: \.self) { site in
                         HStack(alignment: .firstTextBaseline) {
                             Text(site)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 12)
-                            ForEach(BlockingKind.allCases) { kind in
-                                if let on = blocker.siteChoices[site]?[kind] {
-                                    Label(kind.label, systemImage: kind.icon)
-                                        .labelStyle(.iconOnly)
-                                        .foregroundStyle(on ? .success : .secondary)
-                                        .tooltip("\(kind.label): \(on ? "on" : "off")")
+                            if blocker.sitesOff.contains(site) {
+                                Text("Off").foregroundStyle(.secondary)
+                            } else {
+                                ForEach(BlockingKind.allCases) { kind in
+                                    if let on = blocker.siteChoices[site]?[kind] {
+                                        Label(kind.label, systemImage: kind.icon)
+                                            .labelStyle(.iconOnly)
+                                            .foregroundStyle(on ? .success : .secondary)
+                                            .tooltip("\(kind.label): \(on ? "on" : "off")")
+                                    }
                                 }
                             }
                             Button("Forget") { blocker.forgetSite(site) }
                                 .buttonStyle(.link)
                         }
-                        .settingsAnchor(site == blocker.siteChoices.keys.min() ? .siteBlocking : nil)
+                        .settingsAnchor(site == sites.first ? .siteBlocking : nil)
                     }
                 }
             }

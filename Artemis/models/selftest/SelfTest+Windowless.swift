@@ -27,6 +27,7 @@ extension SelfTest {
     static func testWindowless() async {
         reportedCancel = true
         await Task { @MainActor in
+            await testPagesLeftOpen()
             @MainActor func closeAll() async {
                 let windows = BrowserWindows.shared.allManagers.compactMap { BrowserWindows.shared.window(of: $0) }
                 for window in windows { window.close() }
@@ -79,6 +80,37 @@ extension SelfTest {
                 "windowless: a Dock click with every window closed opens one window and leaves AppKit none to add",
                 handled == false && BrowserWindows.shared.mainManagers.count == 1,
                 "handled \(String(describing: handled)) windows \(BrowserWindows.shared.mainManagers.count)")
+
+            // an extension from before the install sheet listed its scripts' sites, loaded with no window open
+            await closeAll()
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("selftest-sites-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let manifest: [String: Any] = [
+                "manifest_version": 3, "name": "Artemis Sites Probe", "version": "1.0",
+                "content_scripts": [["matches": ["https://scripted.example/*"], "js": ["cs.js"]]],
+            ]
+            try? JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"))
+            try? Data().write(to: folder.appendingPathComponent("cs.js"))
+            if let ext = try? await ExtensionManager.shared.installFromDisk(folder) {
+                let extensions = ExtensionManager.shared
+                ext.scriptSitesAllowed = nil
+                extensions.escalationAnswerForTesting = .deny
+                extensions.escalationsAskedForTesting = 0
+                extensions.askAboutScriptSites(ext)
+                try? await Task.sleep(for: .seconds(1))
+                let early = extensions.escalationsAskedForTesting
+                press("n")
+                await settle(.seconds(15)) { ext.scriptSitesAllowed != nil }
+                extensions.escalationAnswerForTesting = nil
+                record(
+                    "windowless: the question about an extension's script sites waits for the first window",
+                    early == 0 && extensions.escalationsAskedForTesting == 1 && ext.scriptSitesAllowed == false,
+                    "asked \(early) then \(extensions.escalationsAskedForTesting), answer \(String(describing: ext.scriptSitesAllowed))")
+                extensions.remove(ext)
+            } else {
+                record("windowless: the question about an extension's script sites waits for the first window", false, "no extension")
+            }
 
             await closeAll()
             let scoutWindow = ScoutWindow.open(URL(string: "about:blank")!)
@@ -194,6 +226,37 @@ extension SelfTest {
             _ = AppDelegate.shared?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false)
             await settle(.seconds(15)) { !BrowserWindows.shared.mainManagers.isEmpty }
         }.value
+    }
+
+    /// the last browser window's close puts its own tabs to sleep, never a page another window still shows
+    private static func testPagesLeftOpen() async {
+        let windows = BrowserWindows.shared, scoutWindow = ScoutWindow.open(URL(string: "about:blank")!)
+        let incognito = await Scripting.openWindow(incognito: true)
+        await settle { windows.manager(for: scoutWindow)?.selectedTab != nil }
+        guard let main = windows.mainManagers.first, let scout = windows.manager(for: scoutWindow)?.selectedTab, let incognito else {
+            return record("windowless: a browser, a Scout and an incognito window open", false)
+        }
+        await scout.settle()
+        let hidden = incognito.newTab(url: nil, select: true), behind = main.newTab(url: nil, select: true)
+        let shown = [("Scout", scout), ("incognito", hidden)]
+        for (name, tab) in shown + [("browser", behind)] {
+            let html = "<p>\(name)</p><script>window.kept = '\(name)'</script>"
+            await load(tab, html: html, at: "https://\(name.lowercased()).open.selftest.example/")
+        }
+        let ready = shown.allSatisfy { $0.1.canHibernate } && behind.canHibernate
+        for manager in windows.mainManagers { windows.window(of: manager)?.close() }
+        await settle(.seconds(15)) { behind.isHibernated }
+        try? await Task.sleep(for: .seconds(3))
+        for (name, tab) in shown {
+            let kept = (try? await tab.webView.evaluateJavaScript("window.kept")) as? String
+            record(
+                "windowless: closing the last browser window leaves the page on screen in another window as it was (\(name))",
+                ready && behind.isHibernated && !tab.isHibernated && kept == name,
+                "ready \(ready), browser tab asleep \(behind.isHibernated), page asleep \(tab.isHibernated), holds \(kept ?? "nothing")")
+        }
+        scoutWindow.close()
+        windows.window(of: incognito)?.close()
+        windows.seed?.close(behind, files: false)
     }
 
     /// take a run's own visits back out of the user's history and archive: the

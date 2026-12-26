@@ -8,7 +8,7 @@ extension AppIconChoice {
     /// what the bundle's custom icon was last written as: "<choice>-<dark>", "" for none
     private static let writtenKey = "appIconWritten"
 
-    /// the 256 px preview the app ships; the full render is `AppIconAddons.data`
+    /// the 256 px preview the app ships, whose full render is `AppIconAddons.data`; the full render if it `shipsWhole`
     func image(dark: Bool) -> NSImage? {
         NSImage(named: "icon-\(rawValue)-\(dark ? "dark" : "light")")
     }
@@ -25,11 +25,12 @@ extension AppIconChoice {
     /// whose render isn't downloaded shows the bundled icon until it is
     static func apply() {
         let choice = current, dark = iconsAreDark
-        let data = choice == bundled ? nil : AppIconAddons.data(choice, dark: dark)
-        if choice != bundled, data == nil {
+        let downloads = choice != bundled && !choice.shipsWhole
+        let data = downloads ? AppIconAddons.data(choice, dark: dark) : nil
+        if downloads, data == nil {
             Task { if await AppIconAddons.shared.fetch(choice), current == choice { apply() } }
         }
-        let image = data.flatMap(NSImage.init(data:))
+        let image = choice.shipsWhole ? choice.image(dark: dark) : data.flatMap(NSImage.init(data:))
         NSApp.applicationIconImage = image
 
         let bundle = Bundle.main.bundlePath

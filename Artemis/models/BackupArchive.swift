@@ -11,6 +11,9 @@ extension BackupArchive {
         TabManager.autoArchiveHoursKey,
         TabManager.autoPictureInPictureKey,
         TabManager.swipeNavigationKey,
+        Haptics.reorderKey,
+        Haptics.spaceSwitchKey,
+        Haptics.resizeStepKey,
         DownloadManager.asksEachTimeKey,
         CaptureLibrary.showsScreenshotsKey,
         TabManager.hibernateAfterMinutesKey,
@@ -25,6 +28,9 @@ extension BackupArchive {
         MiniPlayer.skipSecondsKey,
         ContentBlocker.enabledKey,
         "sidebarWidth",
+        EssentialsGridMath.inFoursKey,
+        SidebarResizeHandle.stepsKey,
+        PageBlur.enabledKey,
         "sidebarRevealDelay",
         "sidebarHoverAreaWidth",
         "sidebarRevealDuration",
@@ -38,7 +44,7 @@ extension BackupArchive {
         "showSplitDropGuides",
         TabPreviewCard.enabledKey,
         Shortcuts.storageKey,
-    ] + TabPreviewCard.Kind.allCases.map(\.storageKey)
+    ] + TabPreviewCard.Kind.allCases.map(\.storageKey) + PageBlur.allCases.map(\.key)
 
     @MainActor
     static func make(from manager: TabManager) -> BackupArchive {
@@ -75,7 +81,7 @@ enum BackupIO {
         panel.nameFieldStringValue = "Artemis \(Date().formatted(date: .numeric, time: .omitted)).\(fileExtension)"
         panel.allowedContentTypes = [.json]
         panel.allowsOtherFileTypes = true
-        panel.message = "Everything: spaces, tabs, favourites and settings."
+        panel.message = "Spaces, tabs, favourites, Boosts and some settings. Easels, captures, history, passwords and extensions aren't included."
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
         let archive = BackupArchive.make(from: manager)
@@ -121,7 +127,9 @@ enum BackupIO {
     static func chooseAndRestore(into manager: TabManager) {
         guard let archive = chooseArchive() else { return }
         guard restoreAlert(for: archive).runModal() == .alertFirstButtonReturn else { return }
-        restore(archive, options: .init(), into: manager)
+        if !restore(archive, options: .init(), into: manager) {
+            alert("The backup couldn't be restored. Nothing was changed.", nil)
+        }
     }
 
     /// the confirmation: its first button restores
@@ -140,7 +148,11 @@ enum BackupIO {
             let boosts = archive.boosts.count
             alert.informativeText +=
                 "\n\n\(boosts) \(boosts == 1 ? "Boost arrives" : "Boosts arrive") switched off. "
-                + "Turn on the ones you trust in Settings › Extensions."
+                + "Turn on the ones you trust in Settings › \(Addons.ID.boosts.title)."
+        }
+        let tabs = archive.session.spaces.flatMap(\.tabs) + archive.session.profiles.flatMap(\.favourites)
+        if tabs.contains(where: { [$0.url, $0.pinnedURL ?? ""].contains { EaselPages.id(of: URL(string: $0)) != nil } }) {
+            alert.informativeText += "\n\nEasels aren't in backups. Their tabs open only if the easel is on this Mac."
         }
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Restore")
@@ -156,10 +168,31 @@ enum BackupIO {
         alert.runModal()
     }
 
-    /// apply a backup: spaces are replaced, profiles and Boosts merged; its Boosts arrive switched off
+    /// apply a backup: spaces are replaced, profiles and Boosts merged; its Boosts arrive switched off.
+    /// false, with nothing applied, when its session can't be written
+    @discardableResult
     static func restore(
         _ archive: BackupArchive, options: RestoreOptions, into manager: TabManager
-    ) {
+    ) -> Bool {
+        if options.spaces {
+            // restored through the session file, the same path as a launch; a profile
+            // the backup doesn't name stays, or the reload would sweep its jar
+            var session = archive.session
+            let named = Set(session.profiles.map(\.id))
+            // a kept profile's favourite can be a tab the backup holds too: one id, one tab
+            let taken = Set(
+                session.spaces.flatMap(\.tabs).map(\.id) + session.profiles.flatMap(\.favourites).map(\.id))
+            for var profile in manager.sessionSnapshot().profiles where !named.contains(profile.id) {
+                for i in profile.favourites.indices where taken.contains(profile.favourites[i].id) {
+                    profile.favourites[i].id = UUID()
+                }
+                session.profiles.append(profile)
+            }
+            guard SessionStore.replace(with: session) else {
+                manager.scheduleSave()
+                return false
+            }
+        }
         if options.preferences {
             for (key, value) in archive.preferences where BackupArchive.preferenceKeys.contains(key) {
                 UserDefaults.standard.set(value.raw, forKey: key)
@@ -177,23 +210,8 @@ enum BackupIO {
         if options.boosts {
             BoostStore.shared.merge(archive.boosts)
         }
-        if options.spaces {
-            // restored through the session file, the same path as a launch; a profile
-            // the backup doesn't name stays, or the reload would sweep its jar
-            var session = archive.session
-            let named = Set(session.profiles.map(\.id))
-            // a kept profile's favourite can be a tab the backup holds too: one id, one tab
-            let taken = Set(
-                session.spaces.flatMap(\.tabs).map(\.id) + session.profiles.flatMap(\.favourites).map(\.id))
-            for var profile in manager.sessionSnapshot().profiles where !named.contains(profile.id) {
-                for i in profile.favourites.indices where taken.contains(profile.favourites[i].id) {
-                    profile.favourites[i].id = UUID()
-                }
-                session.profiles.append(profile)
-            }
-            SessionStore.save(session)
-            manager.reloadFromDisk()
-        }
+        if options.spaces { manager.reloadFromDisk() }
         debugLog("backup: restored \(archive.session.spaces.count) spaces")
+        return true
     }
 }

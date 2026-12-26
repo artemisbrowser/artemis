@@ -41,6 +41,8 @@ REMOTE=${ARTEMIS_PUBLIC_REMOTE:-https://github.com/artemisbrowser/artemis.git}
 REPO=artemisbrowser/artemis
 TEAM=Z49XSUZ64Q
 FEED=https://artemisbrowser.app/appcast.xml
+# the project and every path it builds from, local packages included
+SOURCES=(Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon Vendor)
 FIN=(-c user.name=Fin -c user.email=188496222+devfindles@users.noreply.github.com)
 
 out() { if [[ -n $DRY ]]; then printf 'would run:'; printf ' %q' "$@"; echo; else "$@"; fi; }
@@ -89,9 +91,11 @@ prepare() {
   [[ -f $NOTES ]] || die "no notes file $NOTES"
   # a build from the private tree announces itself on Discord, and that post needs a collage Fin approved
   COLLAGE=${COLLAGE:+$(cd "$(dirname "$COLLAGE")" && pwd)/$(basename "$COLLAGE")}
+  python3 -I tools/acknowledgements.py >&2 || die "Settings > About > Acknowledgements misses something, see tools/acknowledgements.py"
   if [[ -f discord/release/post.mjs ]]; then
     [[ -n $COLLAGE && -f $COLLAGE ]] && grep -q '"approved": *true' "$COLLAGE" ||
       die "an update post needs COLLAGE=spec.json, with \"approved\": true once Fin has seen it"
+    python3 -I tools/credits.py >&2 || die "Settings > About > Acknowledgements misses someone, see tools/credits.py"
   fi
   [[ -f $R/sparkle_ed25519 ]] || die "missing $R/sparkle_ed25519"
 
@@ -148,7 +152,7 @@ PY
   if [[ $CHANNEL == nightly ]]; then
     SRC=$OUT/source
     mkdir "$SRC"
-    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon Vendor |
+    git archive HEAD -- "${SOURCES[@]}" |
       tar -x -C "$SRC"
     CONDITIONS=$(printf '%s ' "$CONDITIONS" \
     )
@@ -202,12 +206,11 @@ PY
   [[ "$(codesign -d --entitlements - --xml "$APP" 2>/dev/null)" != *get-task-allow* ]] ||
     die "the app carries get-task-allow"
   [[ "$(codesign -dvv "$APP" 2>&1)" == *"TeamIdentifier=$TEAM"* ]] || die "the app isn't signed by team $TEAM"
-  # crash reports name the binary by UUID, which tools/symbolicate.sh looks up here
-  for uuid in $(xcrun dwarfdump --uuid "$APP/Contents/MacOS/Artemis" | awk '{print $2}'); do
-    mkdir -p "$HOME/Library/Developer/Artemis/dSYMs/$uuid" && cp -R "$APP.dSYM" "$HOME/Library/Developer/Artemis/dSYMs/$uuid/"
-  done
-  # the app ships stripped; this stays local, publish uploads only $ASSET
-  ditto -c -k --keepParent "$APP.dSYM" "$OUT/${ASSET%.dmg}.dSYM.zip"
+  # crash reports name each binary by UUID: the app's, the kit's, the add-ons' and Sparkle's all need their dSYM kept
+  SYMBOLS=$(tools/keep-symbols.sh "${APP%/*}" "$APP" "${APP%/*}"/*.bundle | sort -u) ||
+    die "a binary of this build has no debug symbols"
+  # the build ships stripped; this stays local, publish uploads only $ASSET
+  (cd "${APP%/*}" && sed 's|.*/||' <<<"$SYMBOLS" | zip -qry "$OUT/${ASSET%.dmg}.dSYM.zip" -@)
 
   echo "→ DMG"
   swift tools/dmg/background.swift "$OUT" && tiffutil -cathidpicheck "$OUT/bg.png" "$OUT/bg@2x.png" -out "$OUT/bg.tiff" >/dev/null
@@ -270,7 +273,7 @@ publish() {
     rm -f "$OUT/pushed"
     git -C "$PUB" reset -q --hard "$SOURCE"
     git -C "$PUB" "${FIN[@]}" rebase -q origin/main || { git -C "$PUB" rebase --abort; die "the source commit doesn't rebase onto public main"; }
-    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon ||
+    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- "${SOURCES[@]}" ||
       die "the public app sources changed since prepare"
     # content-addressed, so every app's pinned zips stay; the catalogue is replaced
     mkdir -p "$PUB/website/src/static/addons" && cp -R "$OUT/addons/" "$PUB/website/src/static/addons/"
@@ -355,7 +358,7 @@ PY
   [[ -n $DRY ]] || served_signed || die "$FEED isn't signed with the app's update key"
   if ((${#POST[@]})); then
     echo "→ Discord"
-    POSTED=$(out "${POST[@]}") || echo "Discord post failed" >&2
+    POSTED=$(out "${POST[@]}") || echo "Discord post failed: publish again to finish it" >&2
     echo "$POSTED"
     # the post's link, which the next nightly opens with; once it's kept, no rerun posts again
     if [[ -z $DRY && $POSTED == *"posted https://"* ]]; then sed -n 's/^posted //p' <<<"$POSTED" >"$OUT/posted"; fi

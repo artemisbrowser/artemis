@@ -33,6 +33,15 @@ struct OnboardingCards: View {
 
     init(profile: Profile, isReplay: Bool, finish: @escaping () -> Void) {
         _profile = State(initialValue: profile)
+        if !isReplay, let saved = Progress.saved {
+            _step = State(initialValue: Step(rawValue: saved.step) ?? .bringAlong)
+            _sites = State(initialValue: saved.sites)
+            _visitedCount = State(initialValue: saved.visitedCount)
+            _picked = State(initialValue: saved.picked)
+            _starters = State(initialValue: saved.starters)
+            _wanted = State(initialValue: saved.wanted)
+            _hasPickedEngine = State(initialValue: saved.hasPickedEngine)
+        }
         #if ARTEMIS_LAB
             if let step = Onboarding.labStep.flatMap(Step.init) { _step = State(initialValue: step) }
         #endif
@@ -42,6 +51,33 @@ struct OnboardingCards: View {
 
     private enum Step: Int, CaseIterable {
         case bringAlong, search, sidebar, yours, habits, addons, ready
+    }
+
+    /// the card and the picks a quit part-way through leaves for the next launch
+    struct Progress: Codable, Equatable {
+        var step: Int
+        var sites: [Site]
+        var visitedCount: Int
+        var picked: Set<String>
+        var starters: Set<String>
+        var wanted: Set<Addons.ID>
+        var hasPickedEngine: Bool
+
+        static var saved: Progress? {
+            get { UserDefaults.standard.data(forKey: "onboardingProgress").flatMap { try? JSONDecoder().decode(Progress.self, from: $0) } }
+            set { UserDefaults.standard.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "onboardingProgress") }
+        }
+    }
+
+    struct Site: Hashable, Codable {
+        let name: String
+        let host: String
+    }
+
+    private var progress: Progress {
+        Progress(
+            step: step.rawValue, sites: sites, visitedCount: visitedCount, picked: picked, starters: starters, wanted: wanted,
+            hasPickedEngine: hasPickedEngine)
     }
 
     private static let engines: [SearchEngine] = [.duckduckgo, .google, .brave, .kagi, .ecosia, .startpage, .perplexity]
@@ -98,6 +134,9 @@ struct OnboardingCards: View {
         .task(id: step) {
             if step == .search { await suggestSites() }
         }
+        .onChange(of: progress, initial: true) { _, progress in
+            if !isReplay { Progress.saved = progress }
+        }
         .onDisappear(perform: settle)
     }
 
@@ -106,9 +145,10 @@ struct OnboardingCards: View {
     /// starts the search for other browsers' data once, so the first card has it by the time it shows; the likeliest first
     @discardableResult
     static func lookForBrowsers() -> Task<[ImportedBrowser], Never> {
+        guard !AppStorageLocation.isTestRun else { return Task { [] } }
         if let search { return search }
         let started = Task.detached(priority: .utility) {
-            let found = Importers.detect(home: .homeDirectory)
+            let found = Importers.detect(home: .homeDirectory, inContainers: false)
             return ImportModel.preferred(found).map { first in [first] + found.filter { $0.id != first.id } } ?? found
         }
         search = started
@@ -326,7 +366,7 @@ struct OnboardingCards: View {
                 .fixedSize()
             }
             switchRow(
-                "Block Ads & Trackers", "Built in, with no extension to install.",
+                "Block ads & trackers", "Built in, with no extension to install.",
                 isOn: Binding(get: { blocker.isEnabled }, set: { blocker.isEnabled = $0 }))
             ForEach(ContentBlocker.catalog) { list in
                 switchRow(
@@ -362,7 +402,7 @@ struct OnboardingCards: View {
         let offered = Addons.ID.offered
         return VStack(alignment: .leading, spacing: 14) {
             Rows(items: Addons.Persona.allCases.filter { $0.picks.isSubset(of: offered) }, columns: 4) { persona in
-                Button { wanted = persona.picks } label: {
+                Button { wanted = persona.start(from: wanted, adding: isReplay) } label: {
                     Tile(name: persona.title, isPicked: wanted == persona.picks) {
                         Image(systemName: persona.symbol).font(.system(size: 16, weight: .semibold)).frame(width: 22, height: 22)
                     }
@@ -493,12 +533,12 @@ struct OnboardingCards: View {
 
     private func settle() {
         Self.search = nil
-        let names = Set(ownSpaces.map(\.name))
+        let own = ownSpaces
         let links = sites.filter { picked.contains($0.host) }.compactMap { site in
             URL(string: "https://\(site.host)/").map { BookmarkImport.Link(title: site.name, url: $0) }
         }
         tabManager.addFavourites(links, to: profile)
-        for (name, symbol) in Self.starterSpaces where starters.contains(name) && !names.contains(name) {
+        for (name, symbol) in Self.starterSpaces where own.count <= 1 && starters.contains(name) && !own.contains(where: { $0.name == name }) {
             let preset = SpacePreset.all[tabManager.spaces.count % SpacePreset.all.count]
             tabManager.spaces.append(Space(name: name, icon: symbol, appearance: preset.appearance, profileID: profile.id))
         }
@@ -506,7 +546,15 @@ struct OnboardingCards: View {
         let addons = Addons.shared, wanted = wanted
         for id in Addons.added.subtracting(wanted) { addons.uninstall(id) }
         Addons.added.formUnion(wanted)
-        Task { await addons.update() }
+        Task { [tabManager, wanted] in
+            await addons.update()
+            guard let failed = Addons.ID.allCases.first(where: { wanted.contains($0) && addons.failed[$0] != nil }) else { return }
+            // the count question the end of setup may put up goes first; any other card keeps the slot
+            for await card in Observations({ tabManager.card }) where card != .activeCount {
+                if card == nil { tabManager.card = .addon(failed) }
+                break
+            }
+        }
     }
 
     private func found(_ browsers: [ImportedBrowser]) -> String {
@@ -560,11 +608,6 @@ struct OnboardingCards: View {
             Text(meaning)
         }
     }
-}
-
-private struct Site: Hashable {
-    let name: String
-    let host: String
 }
 
 /// a pickable square: an icon over a short name
@@ -693,7 +736,7 @@ private struct BrowserFan: View {
 private struct WindowSketch: View {
     let showsToolbar: Bool
     let blocks: Bool
-    let favourites: [Site]
+    let favourites: [OnboardingCards.Site]
     let spaces: [String]
 
     var body: some View {

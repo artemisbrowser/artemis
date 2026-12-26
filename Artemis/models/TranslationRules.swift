@@ -17,7 +17,7 @@ final class TranslationRules {
     }
 
     private var saved: Saved
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored let fileURL: URL
 
     init(fileURL: URL) {
         self.fileURL = fileURL
@@ -70,7 +70,7 @@ final class TranslationRules {
         save()
     }
 
-    private func save() {
+    func save() {
         guard let data = try? JSONEncoder().encode(saved) else { return }
         AppStorageLocation.writeDurable(data, to: fileURL)
     }

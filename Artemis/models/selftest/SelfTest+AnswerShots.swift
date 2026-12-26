@@ -149,6 +149,7 @@ extension SelfTest {
             let row = spoken(in: window) ?? "nothing"
             if !row.contains(": \(kind), ") || !row.hasSuffix("Return") || row.hasPrefix(":") { unread.append("\(name) reads \(row)") }
             if name == "maths", !row.hasSuffix("Fill, Tab, Copy, Return") { unread.append("maths keys read \(row)") }
+            if name == "callsign", !row.contains(", Boeing 737 MAX 8, ") || row.contains("Photo") { unread.append("a flight's plane reads \(row)") }
             if name == "wikipedia", !row.hasSuffix("Copy, Command C, Open, Return") { unread.append("wikipedia keys read \(row)") }
         }
         if NSApp.responds(to: enhanced) {

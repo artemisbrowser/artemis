@@ -956,12 +956,12 @@ extension SelfTest {
             if let capture = listed.first(where: { $0.url.lastPathComponent == shot.lastPathComponent }) {
                 let (savedSize, resized) = (defaults.string(forKey: CaptureEditor.sizeKey), CGSize(width: 910, height: 610))
                 defer { defaults.set(savedSize, forKey: CaptureEditor.sizeKey) }
-                CaptureEditor.show(capture.url, source: capture.source, isScreenshot: true)
+                await CaptureEditor.show(capture.url, source: capture.source, isScreenshot: true)
                 if let first = CaptureEditor.open.first {
                     first.window.setFrame(CGRect(origin: first.window.frame.origin, size: resized), display: false)
                     first.windowDidEndLiveResize(Notification(name: NSWindow.didEndLiveResizeNotification))
                     first.window.close()
-                    CaptureEditor.show(capture.url, source: capture.source, isScreenshot: true)
+                    await CaptureEditor.show(capture.url, source: capture.source, isScreenshot: true)
                     record(
                         "capture window: the next editor opens at the size the last one was dragged to",
                         CaptureEditor.open.first?.window.frame.size == resized, "\(String(describing: CaptureEditor.open.first?.window.frame.size))")
@@ -979,6 +979,7 @@ extension SelfTest {
                     record("captures: a screenshot opens in the editor", false)
                 }
             }
+            await closesKeepingFiles(written: write)
             restore()
         }
 
@@ -1020,6 +1021,54 @@ extension SelfTest {
         } else {
             record("capture: an incognito window has a page to capture", false)
         }
+    }
+
+    /// an editor opened from the Library closes at once and leaves its file; a capture just taken still asks
+    private static func closesKeepingFiles(written: (String, Bool) -> URL) async {
+        let defaults = UserDefaults.standard, disk = FileManager.default
+        let asks = defaults.object(forKey: CaptureKeys.asksToDelete)
+        defer { defaults.set(asks, forKey: CaptureKeys.asksToDelete) }
+        /// presses the editor's close button, then takes away what is left of it and says what happened
+        func close(_ editor: CaptureEditor) async -> (asked: Bool, closed: Bool) {
+            editor.window.performClose(nil)
+            try? await Task.sleep(for: .milliseconds(300))
+            let sheet = editor.window.attachedSheet, closed = !CaptureEditor.open.contains { $0 === editor }
+            if let sheet { editor.window.endSheet(sheet, returnCode: .alertSecondButtonReturn) }
+            if !closed { editor.window.close() }
+            return (sheet != nil, closed)
+        }
+        for (kind, isScreenshot) in [("a macOS screenshot", true), ("an earlier capture", false)] {
+            for told in [false, true] {
+                defaults.set(!told, forKey: CaptureKeys.asksToDelete)
+                let file = written("Kept \(UUID().uuidString).png", isScreenshot)
+                defer {
+                    for left in [file, URL.homeDirectory.appending(path: ".Trash/\(file.lastPathComponent)")] { try? disk.removeItem(at: left) }
+                }
+                await CaptureEditor.show(file, source: nil, isScreenshot: isScreenshot)
+                guard let editor = CaptureEditor.open.first(where: { $0.file == file }) else {
+                    record("captures: \(kind) opens in the editor", false)
+                    continue
+                }
+                let before = try? Data(contentsOf: file)
+                if !isScreenshot { editor.document.add(CaptureMark(kind: .box, from: .zero, to: CGPoint(x: 20, y: 20), color: .green)) }
+                let end = await close(editor)
+                if !isScreenshot { await settle { (try? Data(contentsOf: file)) != before } }
+                let after = try? Data(contentsOf: file)
+                record(
+                    "captures: closing \(kind) opened from the Library \(told ? "after Don't show me again " : "")asks nothing and keeps the file",
+                    !end.asked && end.closed && after != nil && (after == before) == isScreenshot,
+                    "asked \(end.asked), closed \(end.closed), file \(after == nil ? "gone" : after == before ? "as it was" : "changed")")
+            }
+        }
+        defaults.set(true, forKey: CaptureKeys.asksToDelete)
+        let fresh = written("Fresh \(UUID().uuidString).png", false)
+        defer { try? disk.removeItem(at: fresh) }
+        guard let source = CGImageSourceCreateWithURL(fresh as CFURL, nil), let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return record("captures: closing a capture just taken still asks", false, "no image") }
+        let end = await close(CaptureEditor(image: image, scale: 1, file: fresh, source: nil, copied: false))
+        record(
+            "captures: closing a capture just taken still asks", end.asked && !end.closed && disk.fileExists(atPath: fresh.path),
+            "asked \(end.asked), closed \(end.closed)")
     }
 }
 #endif

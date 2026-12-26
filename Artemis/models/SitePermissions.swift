@@ -74,11 +74,11 @@ final class SitePermissionStore {
     private(set) var records: [String: SitePermissionRecord] = [:]
     /// answers given in incognito, never written
     private var ephemeral: [String: SitePermissionRecord] = [:]
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored let fileURL: URL
 
     init(fileURL: URL) {
         self.fileURL = fileURL
-        records = AppStorageLocation.loadDurable([String: SitePermissionRecord].self, from: fileURL) ?? [:]
+        records = AppStorageLocation.loadRows([String: SitePermissionRecord].self, from: fileURL) ?? [:]
     }
 
     /// the remembered answer, or nil if the site has never been asked. incognito
@@ -108,6 +108,54 @@ final class SitePermissionStore {
         record.updated = Date()
         records[origin] = record
         save()
+    }
+
+    static let blocksSeededKey = "sitePermissions.blocksSeeded", blocksOwedKey = "sitePermissions.blocksOwed"
+
+    /// every profile existing when answers became per profile gets the app-wide blocks once, never the grants.
+    /// Each is owed them until its copy is on disk, one a lost session left out while that session may come back.
+    /// Call before anyone can answer or forget a site in `profiles`
+    static func copyOwedBlocks(into profiles: [Profile]) {
+        let defaults = UserDefaults.standard, isWhole = !SessionStore.awaitsRecovery()
+        guard !defaults.bool(forKey: blocksSeededKey), let home = profiles.first(where: \.isDefault) else { return }
+        let others = profiles.filter { !$0.isDefault }, ids = others.map(\.id.uuidString)
+        if defaults.stringArray(forKey: blocksOwedKey) == nil {
+            defaults.set(ids + (isWhole ? [] : Profile.folderIDs().map(\.uuidString)), forKey: blocksOwedKey)
+            // without the list on disk a later launch would copy again, over what was forgotten since
+            guard defaults.synchronize() else { return defaults.removeObject(forKey: blocksOwedKey) }
+        }
+        var owed = Set(defaults.stringArray(forKey: blocksOwedKey) ?? [])
+        for profile in others where owed.contains(profile.id.uuidString) {
+            if profile.sitePermissions.takeBlocks(of: home.sitePermissions.records) { owed.remove(profile.id.uuidString) }
+        }
+        if isWhole { owed.formIntersection(ids) }
+        defaults.set(Array(owed), forKey: blocksOwedKey)
+        guard owed.isEmpty else { return }
+        defaults.set(true, forKey: blocksSeededKey)
+        defaults.removeObject(forKey: blocksOwedKey)
+    }
+
+    /// a deleted profile is owed nothing, should its id come back
+    static func forgetOwedBlocks(of profile: UUID) {
+        guard let owed = UserDefaults.standard.stringArray(forKey: blocksOwedKey) else { return }
+        UserDefaults.standard.set(owed.filter { $0 != profile.uuidString }, forKey: blocksOwedKey)
+    }
+
+    /// adds the refusals in `answers` this store has no answer of its own for; none when the write fails, which is false
+    private func takeBlocks(of answers: [String: SitePermissionRecord]) -> Bool {
+        let own = records
+        var changed = false
+        for (origin, answer) in answers {
+            var record = records[origin] ?? SitePermissionRecord(origin: origin, decisions: [:], updated: answer.updated)
+            for (permission, decision) in answer.decisions where decision == .deny && record.decisions[permission] == nil {
+                record.decisions[permission] = .deny
+                records[origin] = record
+                changed = true
+            }
+        }
+        guard changed, !saveNow() else { return true }
+        records = own
+        return false
     }
 
     func forget(_ origin: String) {
@@ -149,10 +197,11 @@ final class SitePermissionStore {
     }
 
     /// write synchronously, for app termination, where a queued write dies
-    /// with the process
-    func saveNow(keepsBackup: Bool = true) {
-        guard let data = try? JSONEncoder().encode(records) else { return }
-        AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
+    /// with the process. false when the write failed
+    @discardableResult
+    func saveNow(keepsBackup: Bool = true) -> Bool {
+        guard let data = try? JSONEncoder().encode(records) else { return false }
+        return AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
     }
 
     /// `scheme://host[:port]`, the key a decision is stored under; a default port

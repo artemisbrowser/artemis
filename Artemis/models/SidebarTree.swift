@@ -4,16 +4,16 @@
 import SwiftUI
 
 /// which of a space's two lists an entry hangs in
-enum SidebarSection: Equatable, Hashable { case pinned, today }
+nonisolated enum SidebarSection: Equatable, Hashable { case pinned, today }
 
 /// one entry in a space's sidebar tree
-enum SidebarEntry: Equatable, Hashable {
+nonisolated enum SidebarEntry: Equatable, Hashable {
     case tab(BrowserTab.ID)
     case folder(TabFolder.ID)
 }
 
 /// where an entry sits: straight in a section, or inside a folder
-enum SidebarContainer: Equatable, Hashable {
+nonisolated enum SidebarContainer: Equatable, Hashable {
     case section(SidebarSection)
     case folder(TabFolder.ID)
 }
@@ -79,8 +79,6 @@ struct SidebarRow: Identifiable {
 extension Space {
     /// folder levels a space may hold; deeper entries are dropped by `normalizeTree`
     nonisolated static let maxFolderDepth = 5
-
-    func folder(_ id: TabFolder.ID) -> TabFolder? { folders.first { $0.id == id } }
 
     func entries(in container: SidebarContainer) -> [SidebarEntry] {
         switch container {
@@ -395,6 +393,32 @@ extension Space {
     /// every visible row, pinned above today — the order ⌘1–⌘8 and ⇧-click
     /// ranges count in, which is the order on screen and not the order in `tabs`
     var visibleRows: [SidebarRow] {
-        (pinnedCollapsed ? [] : rows(in: .pinned)) + rows(in: .today)
+        shownPinnedRows(keepingAwake: UserDefaults.standard.bool(forKey: Self.foldKeepsAwakeKey)) + rows(in: .today)
+    }
+
+    /// the option under which folding the pinned section hides only its sleeping pins
+    static let foldKeepsAwakeKey = "pinnedFoldKeepsAwake"
+
+    /// the pinned rows on screen: all unfolded; folded, none, or with `keepingAwake` the awake pins and the folders holding them
+    func shownPinnedRows(keepingAwake: Bool) -> [SidebarRow] {
+        guard pinnedCollapsed else { return rows(in: .pinned) }
+        guard keepingAwake else { return [] }
+        var kept: [SidebarRow] = []
+        for row in rows(in: .pinned).reversed() {
+            // walking upward, the last kept row is the nearest one below, inside this row if deeper
+            let holdsKept = if case .folder = row.kind { kept.last.map { $0.depth > row.depth } ?? false } else { false }
+            if holdsKept || row.tabs.contains(where: { !$0.isAsleep }) { kept.append(row) }
+        }
+        return kept.reversed()
+    }
+
+    /// the fold control's name for what it does now
+    func foldLabel(keepingAwake: Bool) -> String {
+        (pinnedCollapsed ? "Show " : "Hide ") + (keepingAwake ? "Sleeping " : "") + "Pinned Tabs"
+    }
+
+    /// what VoiceOver hears of the fold on the space's header
+    func foldValue(keepingAwake: Bool) -> String {
+        pinnedCollapsed ? (keepingAwake ? "sleeping pinned tabs hidden" : "pinned tabs hidden") : ""
     }
 }

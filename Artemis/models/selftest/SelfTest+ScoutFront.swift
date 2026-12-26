@@ -157,9 +157,11 @@ extension SelfTest {
             record("lobby: with two browser windows, the one last key gets key back", false, "no second window")
         }
 
-        // ⌘⌥N from another app
+        // ⌘⌥N from another app: ↵ fronts the Scout alone, esc hands the keyboard back
         becomeKey(main)
         if await handOff() {
+            let sampler = StackSampler(watching: main.windowNumber, under: theirs())
+            known = scouts()
             QuickLaunch.toggle()
             for _ in 0..<30 where !NSApp.isActive { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .milliseconds(800))
@@ -167,9 +169,94 @@ extension SelfTest {
             record("lobby: Quick Launch from another app still opens, key",
                 NSApp.isActive && key.map { "\(type(of: $0))".contains("Launcher") && $0.isVisible } == true,
                 "active \(NSApp.isActive), key \(key.map { "\(type(of: $0))" } ?? "none")")
-            if key.map({ "\(type(of: $0))".contains("Launcher") }) == true { QuickLaunch.toggle() }
+            record("launcher: open over another app, nothing can pick it as a main window", key?.canBecomeMain == false,
+                "can become main \(key?.canBecomeMain ?? true)")
+            let shown = sampler.take()
+            if let field = QuickLaunch.panel?.firstResponder as? NSTextView {
+                field.insertText("https://example.org/", replacementRange: field.selectedRange())
+                try? await Task.sleep(for: .milliseconds(200))
+                field.insertNewline(nil)
+            }
+            let scout = await scoutArrival(after: known)
+            try? await Task.sleep(for: .milliseconds(1500))
+            let opened = sampler.take()
+            sampler.stop()
+            record("launcher: from another app, ↵ fronts its Scout window and no browser window comes up",
+                scout?.isKeyWindow == true && shown.raises + opened.raises == 0 && !Lobby.isHolding,
+                "scout key \(scout?.isKeyWindow ?? false), raises \(shown.raises) opening the bar over \(shown.samples) samples, \(opened.raises) on ↵ over \(opened.samples)")
+            if let scout {
+                await close(scout)
+                let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                record("launcher: closing that Scout hands focus back to the app it was opened over",
+                    front == other.processIdentifier, "front \(front == other.processIdentifier ? "the app" : "pid \(front ?? 0)")")
+            }
         } else {
             skipped("Quick Launch")
+        }
+        becomeKey(main)
+        if await handOff(), let panel = QuickLaunch.panel {
+            QuickLaunch.toggle()
+            for _ in 0..<30 where !panel.isKeyWindow { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(500))
+            if let escape = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: panel.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                isARepeat: false, keyCode: 53)
+            {
+                panel.sendEvent(escape)
+            }
+            for _ in 0..<30 where NSApp.isActive || panel.isVisible { try? await Task.sleep(for: .milliseconds(100)) }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            record("launcher: esc from another app closes it and hands the keyboard back to that app",
+                !QuickLaunch.isShown && !panel.isVisible && front == other.processIdentifier,
+                "shown \(QuickLaunch.isShown), visible \(panel.isVisible), front \(front == other.processIdentifier ? "the app" : "pid \(front ?? 0)")")
+        } else {
+            skipped("Quick Launch esc")
+        }
+        becomeKey(main)
+        if await handOff(), let panel = QuickLaunch.panel {
+            QuickLaunch.toggle()
+            for _ in 0..<30 where !panel.isKeyWindow { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(500))
+            QuickLaunch.toggle()
+            QuickLaunch.toggle()
+            try? await Task.sleep(for: .milliseconds(1500))
+            let reopened = QuickLaunch.isShown && panel.isKeyWindow && NSApp.isActive
+            QuickLaunch.toggle()
+            for _ in 0..<30 where NSApp.isActive || panel.isVisible { try? await Task.sleep(for: .milliseconds(100)) }
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            record("launcher: reopened from another app before its esc lands, it keeps the keyboard, and esc still returns to that app",
+                reopened && !panel.isVisible && front == other.processIdentifier,
+                "reopened with the keyboard \(reopened), visible \(panel.isVisible), front \(front == other.processIdentifier ? "the app" : "pid \(front ?? 0)")")
+        } else {
+            skipped("Quick Launch reopen")
+        }
+        // no app opens: the hand-off is stubbed
+        let link = URL(string: "mailto://qwyx.selftest.example")!
+        becomeKey(main)
+        if ExternalSchemes.handlerName(for: link) == nil {
+            note("launcher: app link skipped — nothing claims mailto")
+        } else if await handOff(), let panel = QuickLaunch.panel {
+            let handOver = ExternalSchemes.open
+            var opened: [URL] = []
+            ExternalSchemes.open = { opened.append($0) }
+            QuickLaunch.toggle()
+            for _ in 0..<30 where !panel.isKeyWindow { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(500))
+            if let field = panel.firstResponder as? NSTextView {
+                field.insertText(link.absoluteString, replacementRange: field.selectedRange())
+                try? await Task.sleep(for: .milliseconds(300))
+                field.insertNewline(nil)
+            }
+            for _ in 0..<30 where panel.isVisible { try? await Task.sleep(for: .milliseconds(100)) }
+            try? await Task.sleep(for: .milliseconds(500))
+            ExternalSchemes.open = handOver
+            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            record("launcher: an app link picked over another app leaves the focus to the app it opens, never handing it back first",
+                opened == [link] && front != other.processIdentifier,
+                "opened \(opened.map(\.absoluteString)), front \(front == other.processIdentifier ? "the app it was opened over" : "pid \(front ?? 0)")")
+        } else {
+            skipped("Quick Launch app link")
         }
 
         // a file: its tab in the browser window, nothing invisible left key
@@ -411,7 +498,7 @@ extension SelfTest {
         manager.isCommandBarVisible = false
 
         let space = manager.currentSpace
-        let page = manager.newTab(url: nil)
+        let page = manager.newTab(url: nil, opensBar: false)
         for path in ["one", "two"] {
             let url = URL(string: "https://menus.selftest.example/\(path)")!
             page.webView.loadSimulatedRequest(URLRequest(url: url), responseHTML: "<title>Menus</title>")
@@ -427,13 +514,13 @@ extension SelfTest {
         record(
             "menus: Reload, Back and Forward are off behind a locked space",
             SpaceLock.shared.isLocked(space) && unlocked == "Reload Page=on,Back=on"
-                && ["Reload Page", "Reload From Origin", "Back", "Forward"].allSatisfy { item($0)?.isEnabled == false },
-            "before \(unlocked), locked \(seen("Reload Page", "Reload From Origin", "Back", "Forward"))")
-        let pageItems = ["Copy Page Link", "Print…", "Translate Page", "Picture in Picture"]
+                && ["Reload Page", "Reload from Origin", "Back", "Forward"].allSatisfy { item($0)?.isEnabled == false },
+            "before \(unlocked), locked \(seen("Reload Page", "Reload from Origin", "Back", "Forward"))")
+        let pageItems = ["Copy Clean Link", "Print…", "Translate Page", "Mini-Player"]
         record(
             "menus: page commands (link, print, translate, PiP) are off behind a locked space",
             pageItems.allSatisfy { item($0)?.isEnabled == false },
-            seen("Copy Page Link", "Print…", "Translate Page", "Picture in Picture"))
+            seen("Copy Clean Link", "Print…", "Translate Page", "Mini-Player"))
         space.requiresUnlock = false
         OwnerUnlock.check = check
         // each menu last read with its item off, as opening it then leaves it: the event path, not
@@ -482,7 +569,7 @@ extension SelfTest {
         }
         func tabItem(_ event: NSEvent?) -> String? {
             guard let event, let menu = NSApp.mainMenu else { return nil }
-            return AppDelegate.tabSwitchItem(in: AppDelegate.refresh(menu, for: event), for: event).map { $0.0.items[$0.1].title }
+            return AppDelegate.keyItem(in: AppDelegate.refresh(menu, for: event), for: event).map { $0.0.items[$0.1].title }
         }
         let next = tabItem(key(0x1E, "]", [.command, .shift]))
         let dvorak = tabItem(key(0x18, "]", [.command, .shift]))
@@ -544,11 +631,6 @@ extension SelfTest {
         if main.isKeyWindow, editor.webView.window === main {
             main.makeFirstResponder(editor.webView)
             let pasteboard = NSPasteboard.general
-            let saved = (pasteboard.pasteboardItems ?? []).map { item in
-                let copy = NSPasteboardItem()
-                for type in item.types { item.data(forType: type).map { copy.setData($0, forType: type) } }
-                return copy
-            }
             pasteboard.clearContents()
             pasteboard.setString("<b>styled</b>", forType: .html)
             pasteboard.setString("styled", forType: .string)
@@ -571,13 +653,53 @@ extension SelfTest {
                 return result.hasSuffix("|styled")
             }
             if let gone, slot >= 0, gone.menu == nil { holder?.insertItem(gone, at: min(slot, holder?.numberOfItems ?? 0)) }
-            pasteboard.clearContents()
-            pasteboard.writeObjects(saved)
             record("menus: ⇧⌘V reaches the page, then pastes plain text", result == "⇧V|text/plain|styled", result)
         } else {
             note("menus: ⇧⌘V in a page skipped (the window isn't key)")
         }
         manager.close(editor)
+
+        // Navigate opened for real over a Scout writes its items for the Scout; no test refresh in between
+        func pressOne() async -> Bool {
+            manager.isCommandBarVisible = true
+            manager.commandBarScope = nil
+            try? await Task.sleep(for: .milliseconds(300))
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                NSEvent.keyEvent(
+                    with: type, location: .zero, modifierFlags: .command, timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: main.windowNumber, context: nil, characters: "1", charactersIgnoringModifiers: "1",
+                    isARepeat: false, keyCode: 18
+                ).map { NSApp.postEvent($0, atStart: false) }
+            }
+            await settle { manager.commandBarScope == .tabs }
+            let picked = manager.commandBarScope == .tabs
+            manager.commandBarScope = nil
+            manager.isCommandBarVisible = false
+            return picked
+        }
+        let navigate = NSApp.mainMenu?.items.first { $0.title == "Navigate" }?.submenu
+        func tabOne() -> String {
+            navigate?.items.first { $0.title == "Go to Tab" }?.submenu?.items.first.map { $0.isEnabled ? "on" : "off" } ?? "missing"
+        }
+        let control = await pressOne()
+        let opened = ScoutWindow.open(URL(string: "https://example.com")!)
+        try? await Task.sleep(for: .milliseconds(800))
+        becomeKey(opened)
+        await settle { BrowserWindows.shared.current?.kind == .scout }
+        try? await Task.sleep(for: .milliseconds(800))
+        navigate?.perform(#selector(NSMenu.cancelTracking), with: nil, afterDelay: 0.5, inModes: [.eventTracking])
+        _ = navigate?.popUp(positioning: nil, at: NSPoint(x: opened.frame.midX, y: opened.frame.midY), in: nil)
+        let inScout = tabOne()
+        opened.performClose(nil)
+        becomeKey(main)
+        await settle { BrowserWindows.shared.current === manager && main.isKeyWindow }
+        try? await Task.sleep(for: .milliseconds(300))
+        let inBrowser = tabOne()
+        let picked = await pressOne()
+        record(
+            "menus: Navigate opened over a Scout, then the Scout closed, leaves ⌘1 live in the browser window",
+            control && picked,
+            "⌘1 before \(control), Tab 1 \(inScout) in the Scout, \(inBrowser) back in the browser, ⌘1 picked Tabs \(picked)")
 
         let scout = ScoutWindow.open(URL(string: "https://example.com")!)
         try? await Task.sleep(for: .milliseconds(800))

@@ -109,6 +109,7 @@ final class BrowserUndo: UndoManager, TimedSteps {
     private static let serial = UserInfoKey("serial")
     private var serials = 0
     private var moved: [Int: TimeInterval] = [:]
+    private var disabled = 0
     /// the act this stack opened, and the event it opened in
     private var opener: (serial: Int, event: NSEvent?)?
 
@@ -189,9 +190,21 @@ final class BrowserUndo: UndoManager, TimedSteps {
         moved[step.serial] = step.at
     }
 
+    override func disableUndoRegistration() {
+        super.disableUndoRegistration()
+        disabled += 1
+    }
+
+    override func enableUndoRegistration() {
+        super.enableUndoRegistration()
+        disabled -= 1
+    }
+
+    /// a disable outlives the clear, which on its own re-enables and lets the matching enable raise
     override func removeAllActions() {
         super.removeAllActions()
         moved = [:]
+        for _ in 0..<disabled { super.disableUndoRegistration() }
     }
 
     /// the act ⌘Z would take back

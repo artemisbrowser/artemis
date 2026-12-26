@@ -100,18 +100,36 @@ final class AddonPlugins {
         classes[id].map { $0.cdhash == cdhash } ?? true
     }
 
-    /// `bundle` must have passed `valid` for `cdhash` just before
-    func load(_ id: Addons.ID, _ bundle: URL, cdhash: String) -> Bool {
+    /// a mapped plug-in's entry, and in a lab build its coverage writer; none of its code has run
+    nonisolated struct Code: @unchecked Sendable {
+        let entry: UnsafeMutableRawPointer
+        #if ARTEMIS_LAB
+            var coverage: UnsafeMutableRawPointer? = nil
+        #endif
+    }
+
+    /// `bundle`'s code mapped, off the main thread; `bundle` must have passed `valid` just before, and be `loadable`
+    nonisolated static func map(_ bundle: URL) -> Code? {
+        // built against a newer kit, it names symbols this one lacks and dlopen refuses it
+        guard let loaded = CFBundleCreate(nil, bundle as CFURL), CFBundleLoadExecutableAndReturnError(loaded, nil),
+            let entry = CFBundleGetFunctionPointerForName(loaded, "artemisAddon" as CFString)
+        else { return nil }
+        #if ARTEMIS_LAB
+            return Code(entry: entry, coverage: CFBundleGetFunctionPointerForName(loaded, "artemisCoverageWrite" as CFString))
+        #else
+            return Code(entry: entry)
+        #endif
+    }
+
+    /// `code` is what `map` found in a bundle that had just passed `valid` for `cdhash`
+    func load(_ id: Addons.ID, _ code: Code, cdhash: String) -> Bool {
         guard running[id] == nil else { return true }
         if classes[id] == nil {
-            // built against a newer kit, it names symbols this one lacks and dlopen refuses it
-            guard let loaded = CFBundleCreate(nil, bundle as CFURL), CFBundleLoadExecutableAndReturnError(loaded, nil),
-                let entry = CFBundleGetFunctionPointerForName(loaded, "artemisAddon" as CFString),
-                let type = unsafeBitCast(entry, to: (@convention(c) () -> AnyClass).self)() as? ArtemisAddon.Type
+            guard let type = unsafeBitCast(code.entry, to: (@convention(c) () -> AnyClass).self)() as? ArtemisAddon.Type
             else { return false }
             classes[id] = (cdhash, type)
             #if ARTEMIS_LAB
-                if let write = CFBundleGetFunctionPointerForName(loaded, "artemisCoverageWrite" as CFString) {
+                if let write = code.coverage {
                     coverageWriters.append(unsafeBitCast(write, to: (@convention(c) (UnsafePointer<CChar>) -> Void).self))
                 }
             #endif

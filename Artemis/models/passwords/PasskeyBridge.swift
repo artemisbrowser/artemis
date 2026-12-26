@@ -64,7 +64,7 @@ final class PasskeyBridge: NSObject, WKScriptMessageHandlerWithReply {
         let frame = message.frameInfo
         guard frame.isMainFrame, let webView = message.webView,
             let tab = webView.navigationDelegate as? BrowserTab, tab.webView === webView,
-            let body = message.body as? [String: Any], let type = body["type"] as? String
+            let body = message.body as? [String: Any], let type = body["type"] as? String, !tab.refusesHeld()
         else { return .refused(prompted: false) }
         if type == "cancel" {
             answer(nil, for: tab.id)

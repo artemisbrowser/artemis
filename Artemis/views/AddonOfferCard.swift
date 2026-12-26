@@ -46,7 +46,7 @@ struct AddonOfferCard: View {
             }
             Text(gone ? "Not available right now." : addons.failure(id) ?? footnote)
                 .font(.subheadline)
-                .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.error) : AnyShapeStyle(.tertiary))
+                .foregroundStyle(addons.failed[id] != nil ? AnyShapeStyle(.error) : AnyShapeStyle(.tertiary))
         }
         .windowCard(manager)
         .onDisappear { addons.forgive(id) }

@@ -261,6 +261,7 @@ nonisolated enum ChromiumSession {
             let indices = draft.navigations.keys.sorted()
             guard window.normal, !window.app, let last = indices.last else { continue }
             let nav = draft.navigations[indices.first { $0 >= draft.selected } ?? last]!
+            guard nav.url != "about:blank" else { continue }
             let tab = Tab(
                 url: nav.url, title: nav.title.isEmpty ? nil : nav.title, pinned: draft.pinned,
                 group: draft.group, split: draft.split, extras: draft.extras,

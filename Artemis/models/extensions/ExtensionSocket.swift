@@ -17,7 +17,8 @@ final class ExtensionSocket: NSObject, URLSessionWebSocketDelegate {
     /// nil for a url that is no WebSocket's; cookies ride only to a site the extension can reach
     init?(_ message: [String: Any], on port: WKWebExtension.MessagePort, for context: WKWebExtensionContext) {
         guard let raw = message["url"] as? String, let url = URL(string: raw),
-            let scheme = url.scheme?.lowercased(), ["ws", "wss"].contains(scheme)
+            let scheme = url.scheme?.lowercased(), ["ws", "wss"].contains(scheme),
+            let profile = ExtensionAPIBridge.profile(of: context)
         else { return nil }
         self.port = port
         super.init()
@@ -29,7 +30,6 @@ final class ExtensionSocket: NSObject, URLSessionWebSocketDelegate {
         let base = context.baseURL
         request.setValue("\(base.scheme ?? "")://\(base.host() ?? "")", forHTTPHeaderField: "Origin")
         request.httpShouldHandleCookies = false
-        let profile = ExtensionAPIBridge.profile(of: context)
         var page = URLComponents(url: url, resolvingAgainstBaseURL: false)
         page?.scheme = scheme == "wss" ? "https" : "http"
         let reachable = page?.url.flatMap { context.hasAccess(to: $0) ? $0 : nil }
@@ -55,7 +55,7 @@ final class ExtensionSocket: NSObject, URLSessionWebSocketDelegate {
             if let reachable, let cookies = await ExtensionProxyBridge.cookieHeader(for: reachable, in: profile) {
                 request.setValue(cookies, forHTTPHeaderField: "Cookie")
             }
-            guard !port.isDisconnected else { return }
+            guard !port.isDisconnected, !ProfileStore.isDeleted(profile) else { return }
             let session = URLSession(
                 configuration: ExtensionProxyBridge.sessionConfiguration(in: profile), delegate: self,
                 delegateQueue: .main)

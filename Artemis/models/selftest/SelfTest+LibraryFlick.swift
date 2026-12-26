@@ -34,15 +34,18 @@ extension SelfTest {
             let host = sidebarHost(in: content), let card = host.superview?.subviews.first(where: { $0 !== host })
         else { return record("library flick: the window and its sidebar are up", false) }
         let pickedMode = UserDefaults.standard.string(forKey: LibraryMode.storageKey)
+        let pickedKind = UserDefaults.standard.string(forKey: ArchiveKind.storageKey)
         manager.isSidebarCollapsed = false
         manager.isLibraryOpen = false
-        UserDefaults.standard.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
+        UserDefaults.standard.set(LibraryMode.archive.rawValue, forKey: LibraryMode.storageKey)
+        UserDefaults.standard.set(ArchiveKind.history.rawValue, forKey: ArchiveKind.storageKey)
         let seedURL = URL(string: "https://selftest-flick.example/row")!
         manager.history.record(url: seedURL, title: "selftest-flick")
         defer {
             manager.isLibraryOpen = false
             manager.history.forget { $0.url == seedURL }
             UserDefaults.standard.set(pickedMode, forKey: LibraryMode.storageKey)
+            UserDefaults.standard.set(pickedKind, forKey: ArchiveKind.storageKey)
         }
         // window x of the card and of every list, rounded: the Library's list exists only while mounted
         func reading() -> [Int] {
@@ -120,7 +123,7 @@ extension SelfTest {
         func layers(_ layer: CALayer) -> Int {
             layer.delegate is TrafficLightMount.MountView ? 0 : 1 + (layer.sublayers ?? []).reduce(0) { $0 + layers($1) }
         }
-        let atRest = Duration.seconds(Motion.panelSpring.settlingDuration + 0.5)
+        let atRest = Duration.seconds(Motion.librarySpring.settlingDuration + 0.5)
         try? await Task.sleep(for: atRest)
         let shut = (lists: scrollViews(host).count, layers: host.layer.map(layers) ?? 0)
         var slid = false
@@ -144,7 +147,7 @@ extension SelfTest {
         // within twice the panel spring's fastest over its interval, so nothing snaps to the model
         let onRight = UserDefaults.standard.bool(forKey: WindowChrome.sidebarOnRightKey)
         let peak = stride(from: 0.0, through: 1.0, by: 0.002)
-            .map { abs(Motion.panelSpring.velocity(target: 1.0, time: $0)) }.max() ?? 0
+            .map { abs(Motion.librarySpring.velocity(target: 1.0, time: $0)) }.max() ?? 0
         for gaps in [[150, 120, 250], [90, 300, 60, 200]] {
             guard let list = scrollViews(host).first else { return record("library reversal: the sidebar has a list", false) }
             // the list's window x as drawn and as modelled, and the masked edge's, in the host; flushed

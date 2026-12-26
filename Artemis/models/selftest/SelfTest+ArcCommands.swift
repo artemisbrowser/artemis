@@ -41,6 +41,12 @@ extension SelfTest {
         let plain = URL(string: "https://example.com/watch?v=abc123")!
         record("copy: a link that isn't tracking is left exactly alone",
             URLInput.withoutTrackingParameters(plain) == plain)
+        let left = ["https://www.googleadservices.com/pagead/aclk?gclid=1&sig=2", "http://localhost:3000/?utm_source=a"].compactMap(URL.init)
+        record("copy: a signed ad link and a local address are left exactly alone",
+            left.count == 2 && left.allSatisfy { URLInput.withoutTrackingParameters($0) == $0 })
+        let shared = URL(string: "https://example.com/?" + (URLInput.clickIDs + ["mkt_tok", "utm_id"]).map { "\($0)=1" }.joined(separator: "&"))!
+        record("copy: every id taken out as you browse goes from a copy too, and so does mkt_tok",
+            URLInput.withoutTrackingParameters(shared).absoluteString == "https://example.com/")
         let place = URL(string: "https://maps.example.com/?cid=123&si=4&pp=5&share_id=6")!
         record("copy: those names elsewhere are the page, and stay",
             URLInput.withoutTrackingParameters(place) == place)

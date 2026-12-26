@@ -14,7 +14,7 @@ struct PasswordsSettings: View {
     @AppStorage(PasswordStore.offerToSaveKey) private var offerToSave = true
     @AppStorage(PasswordStore.fillFromSuggestionsKey) private var fillFromSuggestions = true
     @AppStorage(PwnedPasswords.enabledKey) private var checksLeaks = false
-    @State private var query = ""
+    @State private var query: String
     @State private var openSite: String?
     @State private var status: String?
     @State private var editingRecipe: PasswordRecipe?
@@ -25,8 +25,12 @@ struct PasswordsSettings: View {
     private var logins: [SavedLogin] { store.logins(in: profileID) }
     private var passkeys: [SavedPasskey] { store.passkeys(in: profileID) }
 
-    private var sites: [PasswordSite] {
-        let all = PasswordSite.group(logins: logins, passkeys: passkeys)
+    init(profileID: Profile.ID, query: String = "") {
+        self.profileID = profileID
+        _query = State(initialValue: query)
+    }
+
+    private func matching(_ all: [PasswordSite]) -> [PasswordSite] {
         let q = query.trimmingCharacters(in: .whitespaces)
         guard !q.isEmpty else { return all }
         return all.filter { site in
@@ -44,6 +48,8 @@ struct PasswordsSettings: View {
         {
             PasswordSiteDetail(site: site, back: { withAnimation(Motion.panel) { openSite = nil } })
                 .transition(Motion.slide(.trailing))
+                // every value on the page, an open Edit form's too, leaves the screen when the Mac locks or sleeps
+                .onReceive(NotificationCenter.default.publisher(for: OwnerUnlock.away)) { _ in openSite = nil }
         } else {
             // a site that empties drops its unlock, so new logins there ask again
             list.transition(Motion.slide(.leading)).onAppear { openSite = nil }
@@ -51,12 +57,14 @@ struct PasswordsSettings: View {
     }
 
     private var list: some View {
-        VStack(spacing: 0) {
+        let all = PasswordSite.group(logins: logins, passkeys: passkeys)
+        let sites = matching(all)
+        return VStack(spacing: 0) {
             SettingsSearchField(prompt: "Search websites and usernames", text: $query, count: sites.count)
                 .padding(.horizontal, 20)
                 .padding(.top, 16)
                 .settingsAnchor(.savedPasswords)
-            page
+            page(sites, of: all.count)
         }
         .sheet(item: $editingRecipe) { PasswordRecipeEditor(recipe: $0) }
         .sheet(isPresented: $importsFromApple) {
@@ -67,7 +75,7 @@ struct PasswordsSettings: View {
         }
     }
 
-    private var page: some View {
+    private func page(_ sites: [PasswordSite], of total: Int) -> some View {
         SettingsPage {
             if store.isUnreadable {
                 Label(
@@ -79,7 +87,7 @@ struct PasswordsSettings: View {
             }
 
             SettingsCard(
-                title: sitesTitle,
+                title: total == 0 ? "Passwords" : total == 1 ? "1 Website" : "\(total) Websites",
                 info: "Only this profile's. Passkeys made in Artemis stay on this Mac and don't sync to other devices or browsers."
             ) {
                 if sites.isEmpty {
@@ -96,14 +104,21 @@ struct PasswordsSettings: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 18)
-                }
-                ForEach(sites) { site in
-                    PasswordSiteRow(site: site) {
-                        Task {
-                            guard await OwnerUnlock.authenticate(.passwords, "view your saved logins for \(site.domain)") else { return }
-                            withAnimation(Motion.panel) { openSite = site.domain }
+                } else {
+                    // one lazy row of the card, so only the sites in view lay out; it draws the card's hairlines itself
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(sites.enumerated()), id: \.element.id) { index, site in
+                            if index > 0 { Divider().padding(.horizontal, 10) }
+                            PasswordSiteRow(site: site) {
+                                Task {
+                                    guard await OwnerUnlock.authenticate(.passwords, "view your saved logins for \(site.domain)") else { return }
+                                    withAnimation(Motion.panel) { openSite = site.domain }
+                                }
+                            }
+                            .padding(10)
                         }
                     }
+                    .containerValue(\.cardRowInset, 0)
                 }
             }
 
@@ -214,12 +229,6 @@ struct PasswordsSettings: View {
         }
     }
 
-    /// "Passwords", or how many websites there are once there are any
-    private var sitesTitle: String {
-        let all = PasswordSite.group(logins: logins, passkeys: passkeys).count
-        return all == 0 ? "Passwords" : all == 1 ? "1 Website" : "\(all) Websites"
-    }
-
     private func importCSV() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.commaSeparatedText, .plainText]
@@ -277,7 +286,11 @@ private struct PasswordSite: Identifiable {
     /// the host whose favicon stands for the site
     var iconHost: String { accounts.first?.logins.first?.host ?? domain }
 
+    /// group() reads nothing but its arguments and the locale
+    private static var last: (logins: [SavedLogin], passkeys: [SavedPasskey], sites: [PasswordSite])?
+
     static func group(logins: [SavedLogin], passkeys: [SavedPasskey]) -> [PasswordSite] {
+        if let last = Self.last, last.logins == logins, last.passkeys == passkeys { return last.sites }
         var sites: [String: [String: Account]] = [:]
         for login in logins {
             let domain = PasswordStore.registrableDomain(login.host) ?? login.host
@@ -287,10 +300,12 @@ private struct PasswordSite: Identifiable {
             let domain = PasswordStore.registrableDomain(passkey.rpID) ?? passkey.rpID
             sites[domain, default: [:]][passkey.userName, default: Account(name: passkey.userName)].passkeys.append(passkey)
         }
-        return sites.map { domain, accounts in
+        let grouped = sites.map { domain, accounts in
             PasswordSite(domain: domain, accounts: accounts.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
         }
         .sorted { $0.domain.localizedStandardCompare($1.domain) == .orderedAscending }
+        last = (logins, passkeys, grouped)
+        return grouped
     }
 }
 
@@ -498,7 +513,7 @@ private struct CopyValue: View {
             hovering?.wrappedValue = over
         }
         .animation(Motion.hover, value: isHovering)
-        .tooltip(copied ? "Copied" : "Click to copy")
+        .tooltip(copied ? "Copied" : "Click to copy", spoken: masked == true ? "Hidden" : shown ?? value)
     }
 }
 
@@ -662,10 +677,13 @@ private struct AccountCard: View {
         Group {
             if isEditing { editor } else { viewer }
         }
-        .onAppear {
-            password = account.primary.flatMap(store.password(for:))
-            oneTimeCode = account.logins.lazy.compactMap(store.oneTimeCode(for:)).first
-        }
+        .onAppear { show(account.logins) }
+    }
+
+    /// the password of the latest of `logins`, and the first verification code among them
+    private func show(_ logins: [SavedLogin]) {
+        password = logins.max { $0.updated < $1.updated }.flatMap(store.password(for:))
+        oneTimeCode = logins.lazy.compactMap(store.oneTimeCode(for:)).first
     }
 
     private var title: String { account.name.isEmpty ? "No username" : account.name }
@@ -739,17 +757,21 @@ private struct AccountCard: View {
 
     // MARK: Editing
 
+    /// the form shows the password and the setup key in clear, so it opens on the check a hovered password needs
     private func beginEditing() {
-        draftNames = (names.isEmpty ? [""] : names).map { DraftName(text: $0) }
-        newName = ""
-        draftPassword = password ?? ""
-        draftCode = oneTimeCode?.setup ?? ""
-        scanNote = nil
-        draftNotes = account.primary?.notes ?? ""
-        draftTitle = account.primary?.title ?? ""
-        draftSites = account.logins.map(\.host)
-        newSite = ""
-        withAnimation(Motion.panel) { isEditing = true }
+        Task {
+            if OwnerUnlock.unlockedAt == nil, !(await OwnerUnlock.authenticate(.passwords, "edit your saved login")) { return }
+            draftNames = (names.isEmpty ? [""] : names).map { DraftName(text: $0) }
+            newName = ""
+            draftPassword = password ?? ""
+            draftCode = oneTimeCode?.setup ?? ""
+            scanNote = nil
+            draftNotes = account.primary?.notes ?? ""
+            draftTitle = account.primary?.title ?? ""
+            draftSites = account.logins.map(\.host)
+            newSite = ""
+            withAnimation(Motion.panel) { isEditing = true }
+        }
     }
 
     @ViewBuilder
@@ -914,16 +936,27 @@ private struct AccountCard: View {
         let cleaned = draftNames.map { $0.text.trimmingCharacters(in: .whitespaces) }
         let draftUser = cleaned.first ?? ""
         let others = Array(cleaned.dropFirst().filter { !$0.isEmpty })
-        var saved: [SavedLogin] = []
-        for login in account.logins {
-            if draftSites.contains(login.host) {
-                store.edit(
-                    login, username: draftUser, password: changedPassword, notes: draftNotes, otherNames: others,
-                    title: draftTitle)
-                saved.append(login)
-            } else {
+        let code = OneTimeCode(draftCode)
+        let shown = account.primary
+        var saved: Set<UUID> = []
+        // a value goes only to the logins that held what the form showed for it; the shown login is written last
+        for login in account.logins.filter({ $0.id != shown?.id }) + [shown].compactMap({ $0 }) {
+            guard draftSites.contains(login.host) else {
                 store.delete(login)
+                continue
             }
+            let sharesPassword = login.id == shown?.id || (password != nil && store.password(for: login) == password)
+            store.edit(
+                login, username: draftUser, password: sharesPassword ? changedPassword : nil,
+                notes: login.notes == shown?.notes ? draftNotes : nil,
+                otherNames: login.otherNames == shown?.otherNames ? others : nil,
+                title: login.title == shown?.title ? draftTitle : nil)
+            // a login with no code takes the form's when it signs in with the shown password
+            let held = store.oneTimeCode(for: login)?.setup
+            if held != code?.setup, held == oneTimeCode?.setup || (held == nil && sharesPassword) {
+                store.setOneTimeCode(code, for: login)
+            }
+            saved.insert(login.id)
         }
         let kept = Set(account.logins.map(\.host))
         for host in draftSites where !kept.contains(host) {
@@ -931,15 +964,10 @@ private struct AccountCard: View {
                 origin: "https://\(host)", username: draftUser, password: draftPassword,
                 in: account.logins.first?.profile ?? Profile.defaultID)
             store.edit(added, username: draftUser, password: nil, notes: draftNotes, otherNames: others, title: draftTitle)
-            saved.append(added)
+            if store.oneTimeCode(for: added)?.setup != code?.setup { store.setOneTimeCode(code, for: added) }
+            saved.insert(added.id)
         }
-        // every website the account signs in on offers its code
-        let code = OneTimeCode(draftCode)
-        for login in saved where store.oneTimeCode(for: login)?.setup != code?.setup {
-            store.setOneTimeCode(code, for: login)
-        }
-        password = draftPassword
-        oneTimeCode = code
+        show(store.logins.filter { saved.contains($0.id) })
         withAnimation(Motion.panel) { isEditing = false }
     }
 }
@@ -949,6 +977,8 @@ private struct PasswordRecipeEditor: View {
     @State private var deleting = false
     @State var recipe: PasswordRecipe
     @State private var showsRoot = false
+    /// the Mac locked or slept over unsaved typing: the root shows again only behind a new check
+    @State private var asksToShow = false
     @State private var sample = "example.com"
     @State private var leakNote: (text: String, color: Color)?
     @AppStorage(PwnedPasswords.enabledKey) private var checksLeaks = false
@@ -970,7 +1000,13 @@ private struct PasswordRecipeEditor: View {
                                 SecureField("Root", text: $recipe.root)
                             }
                             Button {
-                                showsRoot.toggle()
+                                Task {
+                                    if !showsRoot, asksToShow {
+                                        guard await OwnerUnlock.authenticate(.passwords, "edit your suggested password") else { return }
+                                        asksToShow = false
+                                    }
+                                    showsRoot.toggle()
+                                }
                             } label: {
                                 Image(systemName: showsRoot ? "eye.slash" : "eye")
                             }
@@ -1054,6 +1090,10 @@ private struct PasswordRecipeEditor: View {
             .padding()
         }
         .frame(width: 440, height: 560)
+        // an untouched recipe leaves the screen when the Mac locks or sleeps; one with typing in it stays, its root hidden
+        .onReceive(NotificationCenter.default.publisher(for: OwnerUnlock.away)) { _ in
+            if store.recipes.contains(recipe) { dismiss() } else { (showsRoot, asksToShow) = (false, true) }
+        }
         .onChange(of: recipe.sitePart) {
             guard recipe.sitePart == .scrambled else { return }
             if recipe.key == nil { recipe.key = PasswordRecipe.newKey() }

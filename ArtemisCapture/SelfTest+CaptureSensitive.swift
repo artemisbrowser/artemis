@@ -123,6 +123,10 @@ extension SelfTest {
             page.window.close()
         }
         if let image = sheet?.makeImage() {
+            let crowd = (0..<24).map { _ in Task { await CaptureSensitive.scan(image) } }
+            var finished = 0
+            for scan in crowd { finished += await scan.value.lines.isEmpty ? 0 : 1 }
+            record("capture sensitive: twenty-four captures read at once are all read", finished == crowd.count, "\(finished) read")
             let seen = await CaptureSensitive.scan(image)
             // left of the QR code
             let covers = seen.lines.map { CaptureSensitive.inked($0.rect, of: image).insetBy(dx: -1, dy: -1) }, page = NSBitmapImageRep(cgImage: image)
@@ -187,7 +191,7 @@ extension SelfTest {
                 && read.hits(adding: [false, false, false], asked: 3) == [known] && read.hits(adding: [true, true], asked: 2).count == 3)
 
         let defaults = UserDefaults.standard
-        let keys = [CapturePreset.key, CapturePreset.standingKey, CaptureEditor.exportKey, CaptureEditor.warnsKey, CaptureEditor.pixelatesKey]
+        let keys = [CapturePreset.key, CapturePreset.standingKey, CaptureEditor.exportKey, CaptureEditor.warnsKey, CaptureEditor.pixelatesKey, CaptureEditor.blurKey, CaptureEditor.pixelKey]
         let saved = keys.map { defaults.object(forKey: $0) }
         let clipboard = CaptureLibrary.pasteboard
         CaptureLibrary.pasteboard = NSPasteboard(name: NSPasteboard.Name("artemis-selftest-capturesensitive-\(UUID().uuidString)"))
@@ -226,6 +230,8 @@ extension SelfTest {
         record("capture sensitive: all of them are readable until covered", editor.exposed == editor.hits.filter(\.kind.isSecret) && !editor.exposed.isEmpty)
         let secrets = editor.exposed.count
         guard let email = editor.hits.first(where: { $0.kind == .email }) else { return }
+        await startingStrengths(of: editor.document.source)
+        [CaptureEditor.blurKey, CaptureEditor.pixelKey].forEach { defaults.removeObject(forKey: $0) }
 
         _ = editor.press("d")
         await settle { editor.exposed.isEmpty }
@@ -334,6 +340,8 @@ extension SelfTest {
                     && editor.window.attachedSheet == nil, "\(titles)")
         }
 
+        await dragOutAsks(of: editor.document.source)
+
         guard let redacted = CapturePreset.all.first(where: \.redacts) else { return record("capture sensitive: a redacting preset", false) }
         await editor.apply(redacted)
         record("capture sensitive: a redacting preset covers what is readable", editor.exposed.isEmpty)
@@ -392,6 +400,147 @@ extension SelfTest {
             CaptureLibrary.pasteboard.changeCount == copiesBefore + 1 && standing.exposed.isEmpty && written,
             "\(CaptureLibrary.pasteboard.changeCount - copiesBefore) copies, written \(written)")
         standing.window.close()
+    }
+
+    /// a pull on Drag Out asks what Copy asks, and its answer holds for the next pull. No free pull is moved here: a real drag
+    /// session would follow the Mac's own pointer
+    private static func dragOutAsks(of image: CGImage) async {
+        let editor = CaptureEditor(
+            image: image, scale: 1, file: URL.temporaryDirectory.appending(path: "dragout-\(UUID().uuidString).png"), source: nil, isTemporary: true,
+            copied: false)
+        let window = editor.window, folder = CaptureEditor.exports()
+        defer { window.close() }
+        await editor.read()
+        func find<View: NSView>(_ type: View.Type, in view: NSView?) -> View? {
+            view.flatMap { ($0 as? View) ?? $0.subviews.lazy.compactMap { find(type, in: $0) }.first }
+        }
+        await settle(.seconds(10)) { find(CaptureDragSource.self, in: window.contentView) != nil }
+        guard let source = find(CaptureDragSource.self, in: window.contentView), let email = editor.hits.first(where: { $0.kind == .email }) else {
+            return record("capture drag: the bar has Drag Out", false)
+        }
+        func mouse(_ type: NSEvent.EventType, _ away: CGFloat = 0) -> NSEvent {
+            NSEvent.mouseEvent(
+                with: type, location: CGPoint(x: 100 + away, y: 100), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        }
+        func folders() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []) }
+        /// presses and moves, answering the question with `answer`; whether it asked, and the folders written meanwhile
+        func pull(_ answer: NSApplication.ModalResponse, muting: Bool = false) async -> (asked: Bool, wrote: Int) {
+            let before = folders()
+            guard editor.asksBeforeDrag else { return (false, 0) }
+            source.mouseDown(with: mouse(.leftMouseDown))
+            source.mouseDragged(with: mouse(.leftMouseDragged, 12))
+            await settle { editor.warning?.window.isVisible == true }
+            try? await Task.sleep(for: .milliseconds(500))
+            let asked = editor.warning != nil, wrote = folders().subtracting(before).count
+            source.mouseUp(with: mouse(.leftMouseUp))
+            if muting { editor.warning?.suppressionButton?.state = .on }
+            if let sheet = editor.warning?.window { window.endSheet(sheet, returnCode: answer) }
+            await settle { editor.warning == nil }
+            return (asked, wrote)
+        }
+        /// the secrets still readable in the file a free press writes, nil if none is written, and whether letting go removes it
+        func press() async -> (readable: [String]?, removed: Bool) {
+            let before = folders()
+            source.mouseDown(with: mouse(.leftMouseDown))
+            var file: URL?
+            await settle(.seconds(5)) {
+                file = folders().subtracting(before).first.map { folder.appending(path: $0) }
+                    .flatMap { try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil).first }
+                return file.flatMap(NSImage.init(contentsOf:)) != nil
+            }
+            let written = file.flatMap(NSImage.init(contentsOf:))?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            source.mouseUp(with: mouse(.leftMouseUp))
+            await settle { folders().subtracting(before).isEmpty }
+            let removed = folders().subtracting(before).isEmpty
+            guard let written else { return (nil, removed) }
+            let reader = CaptureEditor(
+                image: written, scale: 1, file: URL.temporaryDirectory.appending(path: "dragged-\(UUID().uuidString).png"), source: nil,
+                isTemporary: true, copied: false)
+            defer { reader.window.close() }
+            await reader.read()
+            return (reader.scan?.failure == nil ? reader.exposed.map(\.text) : nil, removed)
+        }
+
+        let secrets = editor.exposed.count
+        let cancelled = await pull(.alertThirdButtonReturn)
+        record("capture drag: a pull with readable secrets asks, and nothing is written while the question is up", cancelled == (true, 0), "\(cancelled)")
+        record("capture drag: after Cancel the next pull asks again", editor.asksBeforeDrag && editor.exposed.count == secrets)
+
+        let blurred = await pull(.alertFirstButtonReturn), covered = await press()
+        record(
+            "capture drag: Blur Them covers them, and the next pull carries the covered picture",
+            blurred.asked && editor.exposed.isEmpty && !editor.asksBeforeDrag && covered.readable == [], "readable in the file \(covered.readable ?? ["no file"])")
+        editor.document.remove(Set(editor.document.marks.map(\.id)))
+
+        editor.setCovered([email], true)
+        let anyway = await pull(.alertSecondButtonReturn), plain = await press()
+        record(
+            "capture drag: Drag Anyway leaves the next pull free to carry the picture as it is",
+            anyway.asked && !editor.asksBeforeDrag && plain.readable?.count == secrets - 1, "\(plain.readable ?? ["no file"])")
+        record("capture drag: a file written by a press that never became a drag is removed on release", covered.removed && plain.removed)
+        editor.setCovered([email], false)
+        record("capture drag: a secret readable since Drag Anyway makes the next pull ask again", editor.asksBeforeDrag, "\(editor.exposed.map(\.text))")
+
+        let muted = await pull(.alertThirdButtonReturn, muting: true)
+        editor.panel = .scan
+        func switches(in view: NSView?) -> [NSSwitch] { (view as? NSSwitch).map { [$0] } ?? view?.subviews.flatMap { switches(in: $0) } ?? [] }
+        /// the panel's last switch, under one for each thing found
+        func toggle() -> NSSwitch? {
+            NSApp.windows.filter(\.isVisible).flatMap { switches(in: $0.contentView) }.min { $0.convert($0.bounds, to: nil).minY < $1.convert($1.bounds, to: nil).minY }
+        }
+        await settle(.seconds(5)) { toggle()?.state == .off }
+        let off = toggle()?.state == .off, quiet = !editor.asksBeforeDrag
+        toggle()?.performClick(nil)
+        await settle { CaptureEditor.warns }
+        record(
+            "capture drag: Don't warn me again turns the Scan panel's switch off, and the switch turns the question back on",
+            muted.asked && off && quiet && CaptureEditor.warns && editor.asksBeforeDrag,
+            "switch \(toggle() == nil ? "missing" : off ? "off" : "on"), asked while off \(!quiet), warns after \(CaptureEditor.warns)")
+        editor.panel = nil
+        UserDefaults.standard.removeObject(forKey: CaptureEditor.warnsKey)
+    }
+
+    /// covers over sensitive text start at the top of the range until a strength is set, which then wins; needs neither strength stored
+    private static func startingStrengths(of image: CGImage) async {
+        let editor = CaptureEditor(
+            image: image, scale: 1, file: URL.temporaryDirectory.appending(path: "strengths-\(UUID().uuidString).png"), source: nil, isTemporary: true,
+            copied: false)
+        defer { editor.window.close() }
+        await editor.read()
+        guard let email = editor.hits.first(where: { $0.kind == .email }) else { return record("capture sensitive: a starting strength", false, "no hit") }
+        let most = CaptureStyle.strengths.upperBound, plain = CGRect(x: CGFloat(image.width) - 60, y: 2, width: 50, height: 16)
+        func dragged(_ action: CaptureAction, over area: CGRect) -> CaptureMark? {
+            editor.selection = area
+            editor.apply(action)
+            return editor.document.marks.last
+        }
+        func weights() -> [Double] { editor.document.marks.filter { $0.hit != nil }.map(\.style.weight) }
+
+        let over = [CaptureAction.blur, .pixelate].map { dragged($0, over: email.rect.insetBy(dx: -4, dy: -4))?.style.weight }
+        record("capture sensitive: a cover dragged over sensitive text starts at the strongest", over == [most, most], "\(over)")
+        editor.document.remove(Set(editor.document.marks.map(\.id)))
+        let beside = [CaptureAction.pixelate, .blur].map { dragged($0, over: plain)?.style.weight }
+        record("capture sensitive: a cover dragged over anything else starts as it did", beside == [1, 1], "\(beside)")
+        await editor.redact()
+        let scanned = weights()
+        record("capture sensitive: Scan's covers start at the strongest", !scanned.isEmpty && scanned.allSatisfy { $0 == most }, "\(scanned)")
+
+        guard let mark = editor.document.marks.last(where: { $0.hit == nil }) else { return }
+        editor.picked = mark.id
+        editor.blur = 0.5
+        record(
+            "capture sensitive: a strength set on one cover leaves the others as they were",
+            editor.pickedMark?.style.weight == 0.5 && weights() == scanned, "\(editor.pickedMark?.style.weight ?? 0) \(weights())")
+        editor.picked = nil
+        editor.setCovered([email], false)
+        editor.setCovered([email], true)
+        let own = editor.document.marks.first { $0.hit == email.id }?.style.weight
+        record("capture sensitive: a strength once set is where the next cover starts, sensitive or not", own == 0.5, "\(own ?? 0)")
+        editor.panel = .scan
+        editor.blur = 2
+        record("capture sensitive: Scan's slider still moves every cover it made", weights().allSatisfy { $0 == 2 }, "\(weights())")
+        editor.panel = nil
     }
 }
 #endif

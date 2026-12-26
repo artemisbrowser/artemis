@@ -31,9 +31,9 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
         return BrowserWindows.shared.browserScope ?? tabManager
     }
 
-    /// what a profile's extensions see of this window: the space you're in when it
-    /// is theirs, else the first of their own. never another profile's tabs, and
-    /// incognito ones only in an incognito window. a locked space shows only its favourites
+    /// what a profile's extensions see of this window: the space you're in when it is theirs, or the page
+    /// in front is and no lock hides it, else the first of their own. never a tab browsing in another profile,
+    /// and incognito ones only in an incognito window. a locked space shows only its favourites
     @MainActor
     private func space(for context: WKWebExtensionContext) -> (tabs: [BrowserTab], selected: BrowserTab?) {
         guard let scope else { return ([], nil) }
@@ -44,12 +44,15 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
         }
         let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
             ?? Profile.defaultID
-        let space = scope.currentSpace.profileID == profile
+        let own = { (tab: BrowserTab) in tab.profileID == profile }
+        let front = lock.unlocked(scope.selectedTab, in: scope.currentSpace)
+        let space = scope.currentSpace.profileID == profile || front.map(own) == true
             ? scope.currentSpace : scope.spaces.first { $0.profileID == profile }
-        let essentials = scope.core.profile(profile)?.essentials ?? []
-        let selected = space?.selectedTab ?? essentials.first
+        // one made a favourite in another profile's space keeps its own profile
+        let essentials = scope.core.profiles.flatMap(\.essentials).filter(own)
+        let selected = space.flatMap { scope.essential(in: $0) ?? scope.selectedTab(in: $0) } ?? essentials.first
         let open = space.map(lock.isLocked) == true ? [] : space?.tabs ?? []
-        return ((open + essentials).filter { !$0.isPrivate }, lock.unlocked(selected, in: space))
+        return (open.filter(own) + essentials, lock.unlocked(selected.flatMap { own($0) ? $0 : nil }, in: space))
     }
 
     /// favourites are open tabs too, and WebKit throws the whole list away when
@@ -114,6 +117,8 @@ final class CreatedExtensionWindow: NSObject, WKWebExtensionWindow {
 
     func windowType(for context: WKWebExtensionContext) -> WKWebExtension.WindowType { type }
 
+    func isPrivate(for context: WKWebExtensionContext) -> Bool { pages.contains(where: \.isPrivate) }
+
     func focus(for context: WKWebExtensionContext) async throws {
         try await MainActor.run {
             guard let page = shown.first else { throw ExtensionManager.tabLocked }
@@ -124,7 +129,7 @@ final class CreatedExtensionWindow: NSObject, WKWebExtensionWindow {
     func close(for context: WKWebExtensionContext) async throws {
         try await MainActor.run {
             if shown.isEmpty { throw ExtensionManager.tabLocked }
-            for page in shown { page.manager?.close(page) }
+            for page in shown { page.manager?.close(page, files: false) }
         }
     }
 }

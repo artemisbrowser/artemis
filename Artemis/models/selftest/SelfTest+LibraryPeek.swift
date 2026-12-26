@@ -191,11 +191,11 @@ extension SelfTest {
         _ = library.perform(Selector(("accessibilityPerformPress")))
         let opened = manager.isLibraryOpen
         try? await Task.sleep(for: .milliseconds(1200))
-        let railButton = element({ $0 == "History" }, in: content).flatMap { (ax($0, "accessibilityFrame") as? NSValue)?.rectValue }
+        let railButton = element({ $0 == "Archive" }, in: content).flatMap { (ax($0, "accessibilityFrame") as? NSValue)?.rectValue }
         record(
             "library peek: the Library rail's buttons are at least 60pt tall and 64pt wide",
             (railButton?.height ?? 0) >= 60 && (railButton?.width ?? 0) >= 64,
-            "History button \(railButton.map { "\($0.size)" } ?? "missing")")
+            "Archive button \(railButton.map { "\($0.size)" } ?? "missing")")
         manager.isLibraryOpen = false
         try? await Task.sleep(for: .milliseconds(300))
         record("library peek: a click during the wait opens Library at once and drops the peek", opened && !peekShown(), "opened \(opened)")

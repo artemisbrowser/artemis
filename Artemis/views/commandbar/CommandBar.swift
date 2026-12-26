@@ -4,6 +4,32 @@
 import AppKit
 import SwiftUI
 
+/// where ⌘ held alone spreads the bar's scopes: on a ring round the magnifier, or hugging the bar's leading end
+enum ScopeLayout: String, CaseIterable {
+    case ring, hug
+    static let key = "commandBarScopeLayout"
+
+    var label: String { self == .ring ? "Ring" : "Snug" }
+}
+
+/// how long ⌘ is held alone before the bar's scopes come out
+enum ScopeHold: String {
+    case off, now, short, long
+    /// ⌘ still down from the ⌘T that opened the bar
+    static let openedKey = "commandBarHoldAfterOpening"
+    /// ⌘ pressed with the bar already open
+    static let pressedKey = "commandBarHoldWhileOpen"
+
+    var delay: Double? {
+        switch self {
+        case .off: nil
+        case .now: 0
+        case .short: 0.3
+        case .long: 1
+        }
+    }
+}
+
 /// the command bar (⌘T): one input for switching tabs, opening urls, searching
 /// the web, jumping between spaces and running commands
 struct CommandBar: View {
@@ -12,10 +38,19 @@ struct CommandBar: View {
     var address = false
     /// inside the AddressBar growing out of the pill, which draws the glass
     var grown = false
+    /// ⌥⌘N's bar, in `QuickLaunch`'s panel over any app; see `CommandBarEngine.launcher`
+    var launcher = false
     /// false while it closes: it takes no seed and no focus
     var live: () -> Bool = { true }
     /// counts worked out again since launch; none come once the bar closes
     private(set) static var ticks = 0
+    #if ARTEMIS_LAB
+        /// ranks since launch, and those whose rows came out exactly as they were
+        private(set) static var ranks = 0
+        private(set) static var idleRanks = 0
+        /// the titles and addresses last listed
+        private(set) static var listed: [String] = []
+    #endif
     @Environment(TabManager.self) private var tabManager
     @Environment(\.colorScheme) private var colorScheme
     /// the field's text: what was typed, then any host completion, selected
@@ -55,19 +90,72 @@ struct CommandBar: View {
     @State private var lastPointer: CGPoint?
     @State private var heldModifiers: EventModifiers = []
     @State private var flagsMonitor: Any?
+    /// the scopes fanned out of the magnifier while ⌘ is held alone
+    @State private var scopesOut = false
+    @State private var flight: Flight?
+    /// when the ⌘ now held went down alone; nil once a key, another modifier or its release cancels it
+    @State private var holdStart: CFTimeInterval?
+    /// the bar's top leading corner in the host, for the room the scopes have around it
+    @State private var barOrigin = CGPoint.zero
+    @AppStorage(ScopeLayout.key) private var layout = ScopeLayout.ring
+    @AppStorage(ScopeHold.openedKey) private var holdAfterOpening = ScopeHold.short
+    @AppStorage(ScopeHold.pressedKey) private var holdWhileOpen = ScopeHold.now
+    /// the modifiers down at this moment; a self-test stands in for the keyboard
+    static var liveFlags: () -> NSEvent.ModifierFlags = { NSEvent.modifierFlags }
     @FocusState private var isFocused: Bool
+    /// where the scopes are drawn, in the host's space, so their clicks reach the bar
+    var reach: (CGRect) -> Void = { _ in }
+    #if ARTEMIS_LAB
+        private(set) static var popOuts = 0
+        private(set) static var poppedOut = false
+        private(set) static var scopeFrames = [CGRect](repeating: .zero, count: CommandScope.allCases.count)
+        private(set) static var magnifierFrame = CGRect.zero
+        private(set) static var fieldFrame = CGRect.zero
+        private(set) static var symbolFrames = [CGRect](repeating: .zero, count: CommandScope.allCases.count)
+        private(set) static var iconSymbol = ""
+        /// when the last flight handed its symbol to the field's icon
+        private(set) static var landed: CFTimeInterval = 0
+        /// each scope's glass as drawn this frame; `scopeFrames` has only where it is going
+        private(set) static var drawnFrames = [CGRect](repeating: .zero, count: CommandScope.allCases.count)
+
+        /// notes a scope's glass, `side` across at `offset` from the magnifier, as its animation has it each frame
+        private struct Drawn: ViewModifier, Animatable {
+            let index: Int
+            var offset: CGSize
+            var side: CGFloat
+
+            var animatableData: AnimatablePair<CGSize.AnimatableData, CGFloat> {
+                get { AnimatablePair(offset.animatableData, side) }
+                set { (offset.animatableData, side) = (newValue.first, newValue.second) }
+            }
+
+            func body(content: Content) -> some View {
+                drawnFrames[index] = CGRect(
+                    x: magnifierFrame.midX + offset.width - side / 2, y: magnifierFrame.midY + offset.height - side / 2,
+                    width: side, height: side)
+                // a body that is only `content` is never called
+                return content.opacity(1)
+            }
+        }
+    #endif
+
+    /// a pick with the fan out: the scope flying into the field, the one flying back out of it, and what the
+    /// field's icon shows meanwhile
+    private struct Flight {
+        var landing: CommandScope?
+        var leaving: CommandScope?
+        var icon: CommandScope?
+        var iconHidden = true
+        let start: CFTimeInterval
+    }
 
     /// held by the window so the menu's ⌘1–4 can switch it mid-query
     private var scope: CommandScope? {
-        get { tabManager.commandBarScope }
-        nonmutating set { tabManager.commandBarScope = newValue }
+        get { launcher ? nil : tabManager.commandBarScope }
+        nonmutating set { if !launcher { tabManager.commandBarScope = newValue } }
     }
 
-    /// once you pick a scope or type, the buttons fold into the field
-    private var isFolded: Bool { grown || scope != nil || !query.isEmpty }
-
     private enum Metrics {
-        /// the whole bar: the field and its buttons, or the field folded over them
         static let width: CGFloat = 780
         static let fieldHeight: CGFloat = 56
         static let padding: CGFloat = 18
@@ -80,8 +168,88 @@ struct CommandBar: View {
         /// a scoped list scrolls past this many rows
         static let scopedRows = 9
         static let button: CGFloat = 50
-        static let gap: CGFloat = 10
-        static let buttons = 4 * button + 3 * gap
+        /// the magnifier's centre from the field's leading edge
+        static let magnifier = padding + icon / 2
+        /// the ring round the magnifier the scopes sit on
+        static let fanRadius: CGFloat = 73.75
+        /// `count` scope centres on the ring, trailing-wards and up from the magnifier's, from the top-trailing end; from
+        /// where the ring crosses the field's top to where it crosses the bar's leading edge, every gap along it is the
+        /// same, bar to scope and scope to scope
+        static func fanSpots(_ count: Int) -> [CGSize] {
+            let top = asin(fieldHeight / 2 / fanRadius)
+            let leading = .pi + acos(magnifier / fanRadius)
+            // half a scope along the ring, to where its edge crosses it
+            let half = 2 * asin(button / 4 / fanRadius)
+            let gap = (leading - top - 2 * half * CGFloat(count)) / CGFloat(count + 1)
+            return (0..<count).map { index in
+                let angle = top + gap + half + CGFloat(index) * (2 * half + gap)
+                return CGSize(width: fanRadius * cos(angle), height: fanRadius * sin(angle))
+            }
+        }
+        /// hugging the bar: each scope's size, and its gap off the bar's outline and off its neighbours
+        static let hugButton: CGFloat = 40
+        static let hugGap: CGFloat = 8
+        static func pill(_ layout: ScopeLayout) -> CGFloat { layout == .ring ? button : hugButton }
+        static func spots(_ layout: ScopeLayout, _ count: Int, rows: Bool) -> [CGSize] {
+            layout == .ring ? fanSpots(count) : hugged[rows ? 1 : 0][count - 1]
+        }
+        /// the open fan's size, centred on the magnifier
+        static func fan(_ layout: ScopeLayout) -> CGSize { layout == .ring ? ringFan : hugFan }
+        private static let ringFan = extent(fanSpots(4), button)
+        private static let hugFan = extent(hugged.joined().joined(), hugButton)
+        private static func extent(_ spots: some Collection<CGSize>, _ side: CGFloat) -> CGSize {
+            CGSize(width: 2 * spots.map { abs($0.width) }.max()! + side, height: 2 * spots.map { abs($0.height) }.max()! + side)
+        }
+        /// by rows shown, then by count
+        private static let hugged = [false, true].map(hugSpots)
+        /// for each count up to every scope, centres as `fanSpots` has them, `hugGap` off the bar's outline and off each
+        /// other, the run centred by length on the top-leading corner's diagonal; with rows the outline runs far down
+        private static func hugSpots(rows: Bool) -> [[CGSize]] {
+            let height = rows ? width : fieldHeight
+            var outline: [CGPoint] = []
+            RoundedRectangle(cornerRadius: rows ? radius : fieldHeight / 2, style: .continuous)
+                .path(in: CGRect(x: -magnifier, y: fieldHeight / 2 - height, width: width, height: height))
+                .cgPath.flattened(threshold: 0.05)
+                .applyWithBlock { if $0.pointee.type != .closeSubpath { outline.append($0.pointee.points[0]) } }
+            // the outline pushed out along each normal, every quarter degree from 45° round the leading end to 315°
+            let reach = hugGap + hugButton / 2
+            let curve = stride(from: 45.0, through: 315, by: 0.25).map { degrees in
+                let normal = CGPoint(x: cos(degrees * .pi / 180), y: sin(degrees * .pi / 180))
+                let far = outline.max { $0.x * normal.x + $0.y * normal.y < $1.x * normal.x + $1.y * normal.y }!
+                return CGPoint(x: far.x + reach * normal.x, y: far.y + reach * normal.y)
+            }
+            let lengths = zip(curve, curve.dropFirst()).reduce(into: [CGFloat.zero]) { $0.append($0.last! + hypot($1.1.x - $1.0.x, $1.1.y - $1.0.y)) }
+            /// places on `curve` are fractional indices
+            func point(_ at: CGFloat) -> (CGPoint, length: CGFloat) {
+                let i = min(Int(at), curve.count - 2), t = at - CGFloat(i)
+                let (a, b) = (curve[i], curve[i + 1])
+                return (CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), lengths[i] + (lengths[i + 1] - lengths[i]) * t)
+            }
+            /// where the curve first leaves the circle a scope and a gap round `at`
+            func next(_ at: CGFloat) -> CGFloat {
+                let (from, _) = point(at), chord = hugButton + hugGap
+                var j = Int(at) + 1
+                while j < curve.count - 1, hypot(curve[j].x - from.x, curve[j].y - from.y) < chord { j += 1 }
+                let (a, b) = (curve[j - 1], curve[j])
+                let (dx, dy, fx, fy) = (b.x - a.x, b.y - a.y, a.x - from.x, a.y - from.y)
+                let (p, q) = ((fx * dx + fy * dy) / (dx * dx + dy * dy), (fx * fx + fy * fy - chord * chord) / (dx * dx + dy * dy))
+                return CGFloat(j - 1) - p + (p * p - q).squareRoot()
+            }
+            let diagonal = point((135 - 45) * 4).length
+            return (1...CommandScope.allCases.count).map { count in
+                func run(_ at: CGFloat) -> [CGFloat] { (1..<count).reduce(into: [at]) { run, _ in run.append(next(run.last!)) } }
+                var (low, high) = (CGFloat.zero, CGFloat((135 - 45) * 4))
+                for _ in 0..<30 {
+                    let middle = (low + high) / 2, ends = run(middle)
+                    if point(ends.first!).length + point(ends.last!).length < 2 * diagonal { low = middle } else { high = middle }
+                }
+                return run(low).map { CGSize(width: point($0).0.x, height: point($0).0.y) }
+            }
+        }
+        static let scopeSymbol: CGFloat = 18
+        static let iconSymbol: CGFloat = 17
+        /// a picked scope's flight into the field, settled before its symbol hands over to the field's icon
+        static let flight = 0.45
     }
 
     static let addressFieldHeight: CGFloat = 44
@@ -91,8 +259,14 @@ struct CommandBar: View {
 
     private var fieldHeight: CGFloat { grown ? Self.addressFieldHeight : Metrics.fieldHeight }
 
+    /// the spaces no row may come from, an incognito window's own included
+    private var locked: Set<UUID> {
+        let space = tabManager.currentSpace
+        return SpaceLock.shared.lockedIDs.union(SpaceLock.shared.isLocked(space) ? [space.id] : [])
+    }
+
     private var engine: CommandBarEngine {
-        CommandBarEngine(manager: tabManager, pageFeeds: pageFeeds, searchEngine: searchEngine)
+        CommandBarEngine(manager: tabManager, pageFeeds: pageFeeds, searchEngine: searchEngine, launcher: launcher)
     }
 
     private var restingIndex: Int { typed.isEmpty && scope == nil ? -1 : 0 }
@@ -102,27 +276,52 @@ struct CommandBar: View {
         let shape = RoundedRectangle(
             cornerRadius: items.isEmpty ? fieldHeight / 2 : Metrics.radius,
             style: .continuous)
-        // the buttons are drawn first and never move off their row, so the field
-        // widens over them as they slide behind it
-        ZStack(alignment: .topTrailing) {
-            if !grown { scopeButtons }
-            field(shape)
-                .padding(.trailing, isFolded ? 0 : Metrics.gap + Metrics.buttons)
+        Group {
+            if grown || launcher {
+                field(shape)
+            } else {
+                // one glass with the field's, so a scope buds off its edge; spacing under the end scopes' 7.4 pt off
+                // the bar parts them at rest
+                GlassEffectContainer(spacing: 6) {
+                    field(shape)
+                        #if ARTEMIS_LAB
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { Self.fieldFrame = $0 }
+                        #endif
+                        .background(alignment: .topLeading) { scopeFan(shape) }
+                        // a narrow or short window makes room for the open fan by moving the field
+                        .padding(.leading, scopesOut ? max(0, Metrics.fan(layout).width / 2 - Metrics.magnifier - barOrigin.x - 16) : 0)
+                        .padding(.top, scopesOut ? max(0, (Metrics.fan(layout).height - Metrics.fieldHeight) / 2 + 8 - barOrigin.y) : 0)
+                }
+            }
         }
         .frame(maxWidth: Metrics.width)
         .padding(.horizontal, grown ? 0 : 24)
-        .animation(Motion.pop, value: isFolded)
+        .onGeometryChange(for: CGPoint.self) { $0.frame(in: .named("commandBarHost")).origin } action: { barOrigin = $0 }
         .animation(Motion.pop, value: items.isEmpty)
         .onAppear {
             ChanceAnswer.forget()
             if address { startOnAddress() }
             syncModifiers()
+            if !address, Self.isCommandAlone(Self.liveFlags()) { armScopes(holdAfterOpening) }
+            flagsMonitor.map(NSEvent.removeMonitor)
             // a pointer move carries the keys held now, so it unsticks a missed release
             flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .mouseMoved, .keyDown]) { event in
                 guard event.type == .keyDown else {
+                    holdScopes(event)
                     syncModifiers(event.modifierFlags)
                     return event
                 }
+                // ⌘1–4 with the fan out picks there and keeps it out
+                if scopesOut, event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+                    let digit = Int(event.charactersIgnoringModifiers ?? ""), CommandScope.allCases.indices.contains(digit - 1)
+                {
+                    let mode = CommandScope.allCases[digit - 1]
+                    if !event.isARepeat { pick(scope == mode ? nil : mode) }
+                    return nil
+                }
+                // still the key that opened the bar: another key folds or disarms the scopes before it repeats
+                if event.isARepeat, scopesOut || holdStart != nil { return nil }
+                foldScopes()
                 // text selected in the field is what ⌘C copies; with none, a selected answer's value
                 guard live(), event.charactersIgnoringModifiers == "c",
                     event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
@@ -136,13 +335,13 @@ struct CommandBar: View {
             DispatchQueue.main.async { isFocused = true }
         }
         .onChange(of: tabManager.commandBarSeed, initial: true) {
-            guard live(), !address, let seed = tabManager.commandBarSeed else { return }
+            guard live(), !address, !launcher, let seed = tabManager.commandBarSeed else { return }
             tabManager.commandBarSeed = nil
             scope = nil
             query = seed
         }
         .onChange(of: tabManager.commandBarFocusRequest) {
-            guard live() else { return }
+            guard live(), !launcher else { return }
             if address && !grown { startOnAddress() }
             syncModifiers()
             // focus AppKit moved away can leave isFocused reading true, where writing true does nothing
@@ -153,13 +352,31 @@ struct CommandBar: View {
                 DispatchQueue.main.async { if live() { isFocused = true } }
             }
         }
+        .onChange(of: tabManager.isCommandBarVisible) { _, shown in
+            if !shown, !launcher { tabManager.dropTopHit() }
+        }
         .onDisappear {
+            if !launcher { tabManager.dropTopHit() }
             scope = nil
             flagsMonitor.map(NSEvent.removeMonitor)
             flagsMonitor = nil
+            #if ARTEMIS_LAB
+                Self.poppedOut = false
+            #endif
         }
+        // the release of a ⌘ that took the app away never reaches the monitor
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            foldScopes()
+            syncModifiers([])
+        }
+        #if ARTEMIS_LAB
+            .onChange(of: scopesOut) { _, out in
+                Self.poppedOut = out
+                if out { Self.popOuts += 1 }
+            }
+        #endif
         .task {
-            guard tabManager.kind == .main, let tab = tabManager.selectedTab,
+            guard !launcher, tabManager.kind == .main, let tab = tabManager.selectedTab,
                 !SpaceLock.shared.isLocked(tabManager.currentSpace)
             else { return }
             let feeds = await tab.declaredFeeds()
@@ -167,14 +384,24 @@ struct CommandBar: View {
             pageFeeds = feeds
             refresh()
         }
-        // folding re-hosts the field, which drops its focus
-        .onChange(of: isFolded) { isFocused = true }
+        // the owner's own words stay as a space locks; what it listed or completed goes
+        .onChange(of: locked) {
+            if let fill, engine.autofill(for: typed)?.completion != fill.completion {
+                self.fill = nil
+                written = typed
+                query = typed
+                selection = TextSelection(insertionPoint: query.endIndex)
+            }
+            recall = []
+            refresh()
+        }
         .onChange(of: typed) { part = 0 }
         .onChange(of: query) { _, new in
             guard new != written else { return written = nil }
             written = nil
             enterScopeIfTyped()
             autofill(new)
+            holdTopHit()
             // a suggestion for what you typed a moment ago is still right while
             // you're extending it, and wrong the moment you aren't
             let trimmed = typed.trimmingCharacters(in: .whitespaces)
@@ -184,7 +411,7 @@ struct CommandBar: View {
                 scope == nil
                 ? LateAnswer(
                     trimmed, web: WebAnswers.isEnabled && WebAnswers.mayAsk(trimmed, incognito: tabManager.kind == .incognito),
-                    unasked: SearchSuggest.isEnabled && fill == nil) : nil
+                    unasked: tabManager.currentProfile.suggestsSearches && fill == nil) : nil
             if request != late?.request { late = request.map { ($0, $0.held(in: tabManager.currentProfile.id)) } }
             selectedIndex = restingIndex
             pointerMoved = false
@@ -193,6 +420,7 @@ struct CommandBar: View {
         }
         .onChange(of: scope) {
             fill = nil
+            holdTopHit()
             late = nil
             selectedIndex = restingIndex
             refresh()
@@ -215,7 +443,7 @@ struct CommandBar: View {
                 return
             }
             let found = await request.answer(profile: tabManager.currentProfile.id)
-            guard !Task.isCancelled, late?.request == request else { return }
+            guard !Task.isCancelled, late?.request == request, found != nil || late?.answer != nil else { return }
             late = (request, found)
             refresh()
         }
@@ -238,7 +466,7 @@ struct CommandBar: View {
             refresh()
         }
         // a question about the past: what's local lands at once, the model's order and reasons after
-        .task(id: typed) {
+        .task(id: [typed, locked] as [AnyHashable]) {
             let found = scope == nil ? await HistoryRecall.find(typed, for: tabManager) : nil
             guard !Task.isCancelled else { return }
             guard let found else {
@@ -256,7 +484,7 @@ struct CommandBar: View {
         // so a fast typist doesn't fire a request per character
         .task(id: typed) {
             let trimmed = typed.trimmingCharacters(in: .whitespaces)
-            guard scope == nil, SearchSuggest.isEnabled, WebAnswers.mayAsk(trimmed, incognito: tabManager.kind == .incognito) else {
+            guard scope == nil, tabManager.currentProfile.suggestsSearches, WebAnswers.mayAsk(trimmed, incognito: tabManager.kind == .incognito) else {
                 if !suggestions.isEmpty {
                     suggestions = []
                     refresh()
@@ -265,8 +493,9 @@ struct CommandBar: View {
             }
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled else { return }
-            let fetched = await SearchSuggest.suggestions(for: trimmed, profile: tabManager.currentProfile.id)
-            guard !Task.isCancelled else { return }
+            let profile = tabManager.currentProfile
+            let fetched = await SearchSuggest.suggestions(for: trimmed, profile: profile.id, engine: profile.searchEngine)
+            guard !Task.isCancelled, fetched != suggestions else { return }
             suggestions = fetched
             refresh()
         }
@@ -346,9 +575,18 @@ struct CommandBar: View {
     private func refresh() {
         let held = selectedIndex == 0 ? nil : selected?.id
         tabBang = scope == nil ? Bangs.tabTarget(typed) : nil
+        #if ARTEMIS_LAB
+            let rows = { items.map { $0.id + "|" + $0.title + "|" + $0.hint } }
+            let before = rows()
+        #endif
         items = engine.items(
             input: typed, scope: scope, textHits: textHits, suggestions: suggestions, autofill: fill,
             answer: late?.answer, recall: recall)
+        #if ARTEMIS_LAB
+            Self.ranks += 1
+            if rows() == before { Self.idleRanks += 1 }
+            Self.listed = items.map { $0.title + " " + ($0.url?.absoluteString ?? "") }
+        #endif
         selectedIndex =
             held.flatMap { id in items.firstIndex { $0.id == id } }
             ?? min(selectedIndex, items.count - 1)
@@ -404,7 +642,8 @@ struct CommandBar: View {
         typed = text
         fill = nil
         // the field runs ahead of `text` when keys come faster than SwiftUI updates
-        guard let editor = BrowserWindows.shared.window(of: tabManager)?.firstResponder as? NSTextView,
+        let window: NSWindow? = launcher ? QuickLaunch.panel : BrowserWindows.shared.window(of: tabManager)
+        guard let editor = window?.firstResponder as? NSTextView,
             editor.string == text, !editor.hasMarkedText(), scope == nil,
             text.count == before.count + 1, text.hasPrefix(before), let found = engine.autofill(for: text)
         else { return }
@@ -421,6 +660,14 @@ struct CommandBar: View {
         // in the editor this turn: SwiftUI's own write lands later, over any key typed meanwhile
         editor.string = query
         editor.setSelectedRange(NSRange(completion, in: query))
+    }
+
+    /// the top hit loads unseen while it stands, and still while the whole host is typed out
+    private func holdTopHit() {
+        guard !launcher else { return }
+        guard !address, scope == nil else { return tabManager.holdTopHit(nil) }
+        let typedHost = typed.lowercased()
+        tabManager.holdTopHit(fill?.host ?? (tabManager.heldTopHit?.host == typedHost ? typedHost : nil))
     }
 
     /// the completion becomes typed text
@@ -452,7 +699,7 @@ struct CommandBar: View {
 
     /// typing a whole mode token drops you into that mode, chip and all
     private func enterScopeIfTyped() {
-        guard scope == nil, query.hasPrefix("@"), query.hasSuffix(" ") else { return }
+        guard !launcher, scope == nil, query.hasPrefix("@"), query.hasSuffix(" ") else { return }
         let token = query.dropFirst().trimmingCharacters(in: .whitespaces).lowercased()
         guard let mode = CommandScope(rawValue: token) else { return }
         enter(mode)
@@ -496,13 +743,12 @@ struct CommandBar: View {
             CommandBarEngine.copy(chosen(answer))
             close()
         default:
-            engine.run(item, input: typed, launch: launch)
-            close()
+            BrowserTab.afterAsk(of: { engine.run(item, input: typed, launch: launch) }, then: { close() })
         }
     }
 
     private func close() {
-        tabManager.isCommandBarVisible = false
+        if launcher { QuickLaunch.close() } else { tabManager.isCommandBarVisible = false }
         // the address bar shrinks back into the pill still showing what it held, and
         // a closing ⌘T bar fades as it was: its next open is a fresh mount
         guard !grown, !PerfFlags.leavesClosingBarAlone else { return }
@@ -538,12 +784,22 @@ struct CommandBar: View {
             fieldIcon
                 .frame(width: Metrics.icon, height: Metrics.icon)
                 .accessibilityHidden(true)
+                #if ARTEMIS_LAB
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { Self.magnifierFrame = $0 }
+                #endif
 
             TextField("URL", text: $query, selection: $selection, prompt: Text(prompt).foregroundStyle(.tertiary))
                 .textFieldStyle(.plain)
                 .font(grown ? .system(size: Self.addressFontSize) : .title)
                 .focused($isFocused)
                 .onSubmit { submit([]) }
+                .accessibilityActions {
+                    if !grown, !launcher {
+                        ForEach(CommandScope.allCases) { mode in
+                            Button("Search \(mode.label)") { scope = mode }
+                        }
+                    }
+                }
 
             if let tabBang {
                 HStack(spacing: 6) {
@@ -564,26 +820,35 @@ struct CommandBar: View {
     /// says it before you press it
     @ViewBuilder
     private var fieldIcon: some View {
-        if let scope {
-            Image(systemName: scope.symbol)
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(scopeTint)
-        } else if query.isEmpty || selected?.isSearch != false {
+        if scope != nil || query.isEmpty || selected?.isSearch != false {
+            // one image, so picking a scope swaps the magnifier's symbol rather than the view
+            let shown = flight.map(\.icon) ?? scope
+            let hidden = flight?.iconHidden ?? false
             Button {
+                guard scope == nil else { return pick(nil) }
                 NativeMenu.popUp(
                     SearchEngine.allCases.map { engine in
-                        (engine.label, { searchEngine = engine == .current ? nil : engine })
+                        (engine.label, { searchEngine = engine == tabManager.currentProfile.searchEngine ? nil : engine })
                     })
             } label: {
-                Image(systemName: "magnifyingglass")
-                    .font(.title3)
-                    .foregroundStyle(searchEngine == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(scopeTint))
+                // a scope drawn as its button draws it, so the symbol passes between them unchanged
+                Image(systemName: shown?.symbol ?? "magnifyingglass")
+                    .font(shown == nil ? .title3 : .system(size: Metrics.scopeSymbol, weight: .medium))
+                    .scaleEffect(shown == nil ? 1 : Metrics.iconSymbol / Metrics.scopeSymbol)
+                    .foregroundStyle(shown == nil && searchEngine == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(scopeTint))
+                    .contentTransition(flight == nil ? .symbolEffect(.replace) : .identity)
+                    // a scope's symbol passes to or from its flying button within a frame; only the magnifier fades
+                    .animation(shown == nil ? .easeOut(duration: hidden ? 0.3 : 0.2) : nil) { $0.opacity(hidden ? 0 : 1) }
                     .frame(width: Metrics.icon, height: Metrics.icon)
                     .contentShape(Rectangle())
+                    #if ARTEMIS_LAB
+                        .onChange(of: shown, initial: true) { Self.iconSymbol = shown?.symbol ?? "magnifyingglass" }
+                    #endif
             }
             .buttonStyle(.plain)
-            .tooltip("Search with…")
+            .tooltip(scope?.label ?? "Search with…")
             .accessibilityLabel("Search with")
+            .animation(Motion.pop, value: scope)
         } else if let selected {
             rowIcon(selected, size: 20)
         }
@@ -599,32 +864,133 @@ struct CommandBar: View {
         }
     }
 
-    /// Spotlight's browse buttons, each its own glass. they fold behind the
-    /// field one after another, tabs first, and come back out in the same order
-    private var scopeButtons: some View {
-        HStack(spacing: Metrics.gap) {
+    /// the scopes, each its own glass button under the magnifier until ⌘ sends it to its place on the arc, the bottom
+    /// one first; folding, the top one goes back first. The scope in use is the field's icon, the rest spread over the
+    /// whole arc. VoiceOver has them as the field's actions
+    private func scopeFan(_ shape: RoundedRectangle) -> some View {
+        let arc = CommandScope.allCases.filter { $0 != scope }
+        let spots = Dictionary(uniqueKeysWithValues: zip(arc, Metrics.spots(layout, arc.count, rows: !items.isEmpty)))
+        let pill = Metrics.pill(layout), fan = Metrics.fan(layout)
+        // the magnifier at the origin; past the trailing end and, under rows, the bottom, no scope ever reaches
+        let outline = shape.path(
+            in: CGRect(
+                x: -Metrics.magnifier, y: -Metrics.fieldHeight / 2, width: Metrics.width,
+                height: items.isEmpty ? Metrics.fieldHeight : Metrics.width))
+        return ZStack {
             ForEach(Array(CommandScope.allCases.enumerated()), id: \.element) { index, mode in
+                let home = scope == mode
+                let flying = flight?.landing == mode || flight?.leaving == mode
+                let spot = scopesOut ? spots[mode] ?? .zero : .zero
+                let offset = CGSize(width: spot.width, height: -spot.height)
+                let glass: CGFloat = scopesOut && !home ? 1 : 0.4
+                let symbol = scopesOut && !home ? 1 : home ? Metrics.iconSymbol / Metrics.scopeSymbol : 0.4
+                let stagger = flight != nil ? 0 : Double(scopesOut ? CommandScope.allCases.count - 1 - index : index) * 0.03
+                let motion = flying ? Motion.sprite : Motion.pop.delay(stagger)
                 Button {
-                    scope = mode
+                    pick(home ? nil : mode)
                     isFocused = true
                 } label: {
                     Image(systemName: mode.symbol)
-                        .font(.system(size: 18, weight: .medium))
-                        .frame(width: Metrics.button, height: Metrics.button)
+                        .font(.system(size: Metrics.scopeSymbol, weight: .medium))
+                        // turning over the flight, done before the handover; outside a flight the ink is plain or hidden,
+                        // so it takes no tint
+                        .animation(.easeInOut(duration: 0.4)) { $0.modifier(Ink(tinted: home ? 1 : 0, tint: flight == nil ? .primary : scopeTint)) }
+                        .frame(width: pill, height: pill)
+                        #if ARTEMIS_LAB
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { Self.symbolFrames[index] = $0 }
+                        #endif
+                        .scaleEffect(symbol)
+                        // inside the glass: the container draws a glass view's content past an outer scale, mask or opacity
+                        .mask { FieldCut(offset: offset, field: flying ? Path() : outline) }
+                        .animation(nil) { $0.opacity(home && !flying ? 0 : 1) }
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .offset(x: isFolded ? -Metrics.button : 0)
-                .opacity(isFolded ? 0 : 1)
-                .allowsHitTesting(!isFolded)
-                .accessibilityHidden(isFolded)
-                .animation(Motion.pop.delay(Double(index) * 0.035), value: isFolded)
+                .glassEffect(.regular.interactive(), in: Circle().scale(glass))
                 .tooltip(mode.label, keys: ["⌘", "\(index + 1)"])
-                .accessibilityLabel("Search \(mode.label)")
+                #if ARTEMIS_LAB
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { Self.scopeFrames[index] = $0 }
+                    .modifier(Drawn(index: index, offset: offset, side: pill * glass))
+                #endif
+                .offset(offset)
+                .allowsHitTesting(!home)
+                .animation(motion, value: scopesOut)
+                .animation(motion, value: scope)
             }
         }
-        .frame(height: Metrics.fieldHeight)
+        // centred on the magnifier; folded, it is one button there, so the page keeps its clicks
+        .frame(width: scopesOut ? fan.width : pill, height: scopesOut ? fan.height : pill)
+        .allowsHitTesting(scopesOut)
+        .accessibilityHidden(true)
+        .alignmentGuide(.leading) { $0.width / 2 - Metrics.magnifier }
+        .alignmentGuide(.top) { $0.height / 2 - Metrics.fieldHeight / 2 }
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { reach($0) }
+    }
+
+    /// a fresh ⌘ alone arms the fan; anything else held, or its release, folds it
+    private func holdScopes(_ event: NSEvent) {
+        guard Self.isCommandAlone(event.modifierFlags) else { return foldScopes() }
+        guard event.type == .flagsChanged, !heldModifiers.contains(.command) else { return }
+        armScopes(holdWhileOpen)
+    }
+
+    private static func isCommandAlone(_ flags: NSEvent.ModifierFlags) -> Bool {
+        flags.intersection([.command, .shift, .option, .control]) == .command
+    }
+
+    private func armScopes(_ hold: ScopeHold) {
+        guard let delay = hold.delay, live(), !grown, !launcher else { return }
+        guard delay > 0 else { return withAnimation(Motion.pop) { scopesOut = true } }
+        let start = CACurrentMediaTime()
+        holdStart = start
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            guard holdStart == start, live() else { return }
+            holdStart = nil
+            // on a busy main thread this runs ahead of a release already waiting to be heard
+            guard Self.isCommandAlone(Self.liveFlags()) else { return }
+            withAnimation(Motion.pop) { scopesOut = true }
+        }
+    }
+
+    /// a key pressed with ⌘ is a chord, never a hold
+    private func foldScopes() {
+        if holdStart != nil { holdStart = nil }
+        guard scopesOut else { return }
+        withAnimation(Motion.pop) {
+            scopesOut = false
+            // still flying out, it goes back cut by the field like the rest
+            flight?.leaving = nil
+        }
+    }
+
+    /// with the fan out, the picked scope flies into the field as its icon and the one there flies back to the arc;
+    /// folded, the icon swaps in place
+    private func pick(_ new: CommandScope?) {
+        guard scopesOut, new != scope else { return withAnimation(Motion.pop) { scope = new } }
+        let start = CACurrentMediaTime()
+        withAnimation(Motion.pop) {
+            flight = Flight(landing: new, leaving: scope, icon: scope, start: start)
+            scope = new
+        }
+        // back to all: the magnifier fades in once the scope's symbol has left with its button
+        if new == nil {
+            DispatchQueue.main.async {
+                guard flight?.start == start else { return }
+                flight?.icon = nil
+                flight?.iconHidden = false
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Metrics.flight) {
+            guard flight?.start == start else { return }
+            // the field's icon takes the symbol in the frame its button drops it, before the flight ends
+            flight?.landing = nil
+            flight?.icon = new
+            flight?.iconHidden = false
+            #if ARTEMIS_LAB
+                Self.landed = CACurrentMediaTime()
+            #endif
+            DispatchQueue.main.async { if flight?.start == start { flight = nil } }
+        }
     }
 
     /// a glass space has no colour of its own, so it borrows the system's
@@ -689,6 +1055,38 @@ struct CommandBar: View {
     }
 
     private func row(_ item: CommandItem, isSelected: Bool) -> some View {
+        Group {
+            if case .answer(let answer) = item.kind, answer.plane != nil {
+                ViewThatFits(in: .horizontal) {
+                    // measured with its hints whether or not they show, so the photo stays as the selection moves
+                    ZStack {
+                        rowContent(item, isSelected: true).hidden()
+                        rowContent(item, isSelected: isSelected)
+                    }
+                    rowContent(item, isSelected: isSelected, showsPicture: false)
+                }
+            } else {
+                rowContent(item, isSelected: isSelected)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, item.rows > 1 ? 11 : 0)
+        .frame(height: Metrics.rowHeight * CGFloat(item.rows), alignment: item.rows > 1 ? .top : .center)
+        .background(
+            RoundedRectangle(cornerRadius: Metrics.radius - Metrics.inset, style: .continuous)
+                .fill(isSelected ? selectionFill : .clear)
+        )
+        .contentShape(Rectangle())
+        // a result is one thing you can pick, named by what it is and what it
+        // would do — not an icon, a title and a hint read out separately
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(item.title)
+        .accessibilityValue(
+            [kindName(item), item.hint, answerBody(item), spokenKeys(item)].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+    }
+
+    private func rowContent(_ item: CommandItem, isSelected: Bool, showsPicture: Bool = true) -> some View {
         HStack(alignment: item.rows > 1 ? .top : .center, spacing: 12) {
             rowIcon(item, size: 18)
                 .frame(width: 20, height: 20)
@@ -713,12 +1111,13 @@ struct CommandBar: View {
 
             Spacer(minLength: 12)
 
-            if case .answer(let answer) = item.kind, let thumbnail = answer.thumbnail {
-                Image(decorative: thumbnail, scale: 2)
+            if showsPicture, case .answer(let answer) = item.kind, let thumbnail = answer.thumbnail {
+                let picture = Image(decorative: thumbnail, scale: 2)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .frame(width: 58, height: 58)
+                    .frame(width: answer.plane == nil ? 58 : 103, height: 58)
                     .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
+                if let credit = answer.credit { picture.tooltip(credit) } else { picture }
             }
 
             if case .tab(let tab) = item.kind, let space = elsewhere(tab) {
@@ -758,21 +1157,6 @@ struct CommandBar: View {
                 .fixedSize()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, item.rows > 1 ? 11 : 0)
-        .frame(height: Metrics.rowHeight * CGFloat(item.rows), alignment: item.rows > 1 ? .top : .center)
-        .background(
-            RoundedRectangle(cornerRadius: Metrics.radius - Metrics.inset, style: .continuous)
-                .fill(isSelected ? selectionFill : .clear)
-        )
-        .contentShape(Rectangle())
-        // a result is one thing you can pick, named by what it is and what it
-        // would do — not an icon, a title and a hint read out separately
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(item.title)
-        .accessibilityValue(
-            [kindName(item), item.hint, answerBody(item), spokenKeys(item)].filter { !$0.isEmpty }.joined(separator: ", "))
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
     /// the result large, what it's of beside it, and a card's text beneath
@@ -816,7 +1200,8 @@ struct CommandBar: View {
                     place(leg.from)
                     ProgressView(value: leg.done)
                         .controlSize(.small)
-                        .frame(minWidth: 40)
+                        .frame(minWidth: 40, idealWidth: 60)
+                        .layoutPriority(-1)
                     place(leg.to)
                 }
                 .accessibilityHidden(true)
@@ -861,7 +1246,7 @@ struct CommandBar: View {
     private func answerBody(_ item: CommandItem) -> String {
         guard case .answer(let answer) = item.kind, !answer.isPending else { return "" }
         let leg = answer.leg.map { "\($0.from.name) to \($0.to.name), " } ?? ""
-        return leg + (answer.body ?? "")
+        return (answer.plane.map { "\($0), " } ?? "") + leg + (answer.body ?? "")
     }
 
     /// the space's own colour marks the row ↵ will take; a glass space has none
@@ -940,10 +1325,16 @@ struct CommandBar: View {
         }
     }
 
-    private func symbol(_ name: String, size: CGFloat) -> some View {
-        Image(systemName: name)
-            .font(.system(size: size))
-            .foregroundStyle(.secondary)
+    @ViewBuilder private func symbol(_ name: String, size: CGFloat) -> some View {
+        if name == Broom.name {
+            // its 14 pt box sits beside 12 pt text as a symbol's does
+            Image(nsImage: Broom.image).resizable().frame(width: size * 7 / 6, height: size * 7 / 6)
+                .foregroundStyle(.secondary)
+        } else {
+            Image(systemName: name)
+                .font(.system(size: size))
+                .foregroundStyle(.secondary)
+        }
     }
 
     /// the space a listed tab lives in, when that isn't the one you're looking at
@@ -969,7 +1360,7 @@ struct CommandBar: View {
     // MARK: - What ↵ does
 
     /// ⌘T's own ⌘ can lift before the bar hears it, so the flags are read live, not only on flagsChanged
-    private func syncModifiers(_ flags: NSEvent.ModifierFlags = NSEvent.modifierFlags) {
+    private func syncModifiers(_ flags: NSEvent.ModifierFlags = liveFlags()) {
         var now: EventModifiers = []
         if flags.contains(.shift) { now.insert(.shift) }
         if flags.contains(.command) { now.insert(.command) }
@@ -1052,8 +1443,86 @@ struct CommandBar: View {
         case .closed: return heldLaunch(for: item) == .normal ? "Reopen" : "Open"
         case .scope: return "Narrow"
         case .bang, .suggestion: return "Search"
-        case .search, .recent: return "Search \((searchEngine ?? .current).label)"
+        case .search, .recent: return "Search \((searchEngine ?? tabManager.currentProfile.searchEngine).label)"
         case .history, .pageText, .recall, .openURL: return "Open"
         }
+    }
+}
+
+extension CommandBar {
+    /// a still of the empty bar's leading end with its scopes out, for Settings
+    struct ScopePicture: View {
+        static let size = CGSize(width: 132, height: 82)
+        private static let scale: CGFloat = 0.45
+        /// where the magnifier sits: the ring's farthest scopes clear the picture's edges
+        private static let magnifier = CGPoint(x: 49, y: 46)
+        let layout: ScopeLayout
+        @Environment(\.colorScheme) private var colorScheme
+
+        var body: some View {
+            let scale = Self.scale, pill = Metrics.pill(layout) * scale
+            SettingsStage(height: Self.size.height) { _ in
+                ZStack(alignment: .topLeading) {
+                    HStack(spacing: Metrics.iconGap * scale) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15 * scale))
+                            .foregroundStyle(.secondary)
+                            .frame(width: Metrics.icon * scale)
+                        Text("Search or enter URL").font(.system(size: 22 * scale)).foregroundStyle(.tertiary).fixedSize()
+                    }
+                    .padding(.horizontal, Metrics.padding * scale)
+                    .frame(width: Metrics.width * scale, height: Metrics.fieldHeight * scale, alignment: .leading)
+                    .glassEffect(.regular, in: .capsule)
+                    .background(Capsule().fill(colorScheme == .dark ? .black.opacity(0.62) : .white.opacity(0.7)))
+                    .offset(x: Self.magnifier.x - Metrics.magnifier * scale, y: Self.magnifier.y - Metrics.fieldHeight / 2 * scale)
+                    ForEach(Array(zip(CommandScope.allCases, Metrics.spots(layout, CommandScope.allCases.count, rows: false))), id: \.0) { mode, spot in
+                        Image(systemName: mode.symbol)
+                            .font(.system(size: Metrics.scopeSymbol * scale, weight: .medium))
+                            .frame(width: pill, height: pill)
+                            .glassEffect(.regular, in: .circle)
+                            .offset(
+                                x: Self.magnifier.x + spot.width * scale - pill / 2,
+                                y: Self.magnifier.y - spot.height * scale - pill / 2)
+                    }
+                }
+                // the tile's own ink is the accent colour when chosen
+                .foregroundStyle(Color.primary)
+                .frame(width: Self.size.width, height: Self.size.height, alignment: .topLeading)
+            }
+            .frame(width: Self.size.width)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+/// a scope's symbol `tinted` of the way from the primary ink to `tint`, exactly either at the ends
+private struct Ink: ViewModifier, Animatable {
+    var tinted: Double
+    let tint: Color
+
+    var animatableData: Double {
+        get { tinted }
+        set { tinted = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content.foregroundStyle(tinted <= 0 ? .primary : tinted >= 1 ? tint : Color.primary.mix(with: tint, by: tinted))
+    }
+}
+
+/// all but the field, in a scope's own space while it sits `offset` from the magnifier
+private struct FieldCut: Shape {
+    var offset: CGSize
+    /// the field's outline, the magnifier at the origin
+    let field: Path
+
+    var animatableData: CGSize.AnimatableData {
+        get { offset.animatableData }
+        set { offset.animatableData = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let own = CGAffineTransform(translationX: rect.midX - offset.width, y: rect.midY - offset.height)
+        return Path(rect.insetBy(dx: -2 * rect.width, dy: -2 * rect.height)).subtracting(field.applying(own))
     }
 }

@@ -67,7 +67,7 @@ enum Scripting {
             IncognitoWindow.open()
         } else {
             if IncognitoWindow.openWindow == nil { IncognitoWindow.chooseNewWindowItem(.newWindow) }
-            // set after the menu item, which sets its own; the window reads it on its first body
+            // the window reads it on its first body
             windows.pendingSpaceID = space ?? windows.browserScope?.selectedSpaceID
             IncognitoWindow.openWindow?(id: ArtemisApp.browserWindowID)
         }
@@ -203,14 +203,18 @@ final class ArtemisScriptSpace: NSObject {
 
 extension BrowserTab {
     @objc var uniqueID: String { id.uuidString }
-    @objc var scriptTitle: String { displayTitle }
+    /// a tab Artemis filled for an agent shows scripts what it shows agents
+    @objc var scriptTitle: String { isBare ? "(hidden: Artemis filled a saved value here)" : displayTitle }
     @objc var scriptLoading: Bool { isLoading }
     @objc var scriptLocation: NSNumber {
         Scripting.code(isEssential ? "ArFv" : isPinned ? "ArPn" : "ArUp")
     }
 
     @objc var scriptURL: String {
-        get { (url ?? pendingURL ?? lastAttemptedURL)?.absoluteString ?? "" }
+        get {
+            let shown = url ?? pendingURL ?? lastAttemptedURL
+            return (isBare ? shown.flatMap { URL(string: "/", relativeTo: $0)?.absoluteURL } : shown)?.absoluteString ?? ""
+        }
         set {
             // JavaScript reaches a page only through `execute`, which the setting guards
             let text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -275,9 +279,9 @@ extension BrowserTab {
             if let space = Scripting.space(of: self), SpaceLock.shared.isLocked(space) {
                 return command.resumeExecution(withResult: Scripting.fail(command, "That space is locked."))
             }
-            guard !holdsAgentFill else {
+            guard !isBare, AgentBridge.letsScript(at: url ?? lastAttemptedURL ?? pendingURL) else {
                 return command.resumeExecution(withResult: Scripting.fail(
-                    command, "Artemis filled a saved password, code or card in this tab for an agent, so AppleScript runs no JavaScript here."))
+                    command, "Artemis filled a saved password, code or card on this site for an agent, so AppleScript runs no JavaScript here."))
             }
             webView.evaluateJavaScript(source) { result, error in
                 if let error = error as NSError? {

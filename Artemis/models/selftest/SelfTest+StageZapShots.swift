@@ -61,7 +61,7 @@ extension SelfTest {
             <aside class="promo" style="width:220px;height:260px;background:#f6e7c1;border-radius:8px"></aside></main></body></html>
             """, baseURL: URL(string: "https://\(host)/"))
         await settle(.seconds(10)) { tab.url?.host() == host && !tab.webView.isLoading }
-        BoostStore.shared.put(Boost(host: host, isEnabled: true))
+        BoostStore.shared.put(Boost(host: host, isEnabled: true), unsaved: false)
         /// picks the element `selector` finds, as a click there would
         final class Picks { var all: [ZapPick] = [] }
         let picks = Picks()
@@ -84,7 +84,7 @@ extension SelfTest {
             await picking.value
             guard let got = picks.all.last, picks.all.count > before else { return "\(selector): armed \(armed ?? "nil"), no pick" }
             if keep {
-                BoostStore.shared.edit(BoostStore.shared.covering(host) ?? Boost(host: host)) {
+                BoostStore.shared.edit(BoostStore.shared.covering(host) ?? Boost(host: host), unsaved: false) {
                     $0.zaps = ($0.zaps ?? []) + [got.selector]
                     $0.zapNames = ($0.zapNames ?? [:]).merging([got.selector: got.name]) { $1 }
                 }

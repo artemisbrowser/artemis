@@ -12,6 +12,60 @@ enum AgentInput {
 
     private static var eventNumber = 0
 
+    /// whether input at `point`, in the page's own coordinates in CSS pixels, or with none the keys, would reach a web
+    /// frame with only web frames around it; false where that can't be told
+    static func staysOnWeb(at point: CGPoint? = nil, in webView: WKWebView) async -> Bool {
+        guard let paths = await PageTranslation.framePaths(in: webView) else { return false }
+        guard let point else {
+            guard paths.allSatisfy({ $0.last?.responds(to: NSSelectorFromString("_isFocused")) == true }) else { return false }
+            // with no frame focused, the keys go to the page's own
+            return isWeb(paths.first { $0.last?.value(forKey: "_isFocused") as? Bool == true } ?? paths[0])
+        }
+        guard webView.responds(to: NSSelectorFromString("_hitTestAtPoint:inFrameCoordinateSpace:completionHandler:")) else { return false }
+        let spot = CGPoint(x: point.x * webView.pageZoom, y: point.y * webView.pageZoom)
+        let hit: WKFrameInfo? = await withCheckedContinuation { done in
+            unsafeBitCast(webView, to: WKWebViewHitTestSPI.self)._hitTest(at: spot, in: nil) { node, _ in
+                done.resume(returning: node?.value(forKey: "frame") as? WKFrameInfo)
+            }
+        }
+        guard let hit, let path = paths.first(where: { $0.last.map { isSame($0, hit) } == true }) else { return false }
+        return isWeb(path + [hit])
+    }
+
+    /// whether a script may act in `frame`, by where `webView` shows it now; false where that can't be told
+    static func isPagePart(_ frame: WKFrameInfo, of webView: WKWebView) async -> Bool {
+        guard let path = await PageTranslation.framePaths(in: webView)?.first(where: { $0.last.map { isSame($0, frame) } == true }) else { return false }
+        return isPagePart(path + [frame])
+    }
+
+    enum FrameOwner {
+        /// `inherited` is a sandboxed srcdoc or data frame, whose owner is the frame around it
+        case web, inherited, other
+
+        init(origin: String, scheme: String?) {
+            if [origin, scheme ?? ""].contains(where: { ["http", "https"].contains($0.lowercased()) }) {
+                self = .web
+            } else {
+                self = origin.isEmpty && ["about", "data"].contains(scheme?.lowercased()) ? .inherited : .other
+            }
+        }
+    }
+
+    /// `path` is a frame's owner after those of the frames it sits in, outermost first
+    static func isPagePart(_ path: [FrameOwner]) -> Bool { path.first == .web && !path.contains(.other) }
+
+    static func isPagePart(_ path: [WKFrameInfo]) -> Bool { isPagePart(path.map(owner(of:))) }
+
+    private static func isWeb(_ path: [WKFrameInfo]) -> Bool { path.allSatisfy { owner(of: $0) == .web } }
+
+    private static func owner(of frame: WKFrameInfo) -> FrameOwner {
+        .init(origin: frame.securityOrigin.protocol, scheme: frame.request.url?.scheme)
+    }
+
+    private static func isSame(_ one: WKFrameInfo, _ other: WKFrameInfo) -> Bool {
+        one.responds(to: NSSelectorFromString("_isSameFrame:")) && unsafeBitCast(one, to: WKFrameInfoSPI.self)._isSameFrame(other)
+    }
+
     /// `point` is in the page's viewport, CSS pixels
     static func move(to point: CGPoint, in webView: WKWebView) throws {
         let window = try window(of: webView)
@@ -99,4 +153,15 @@ enum AgentInput {
         else { throw Unavailable() }
         return event
     }
+}
+
+/// `point` is in the page's coordinates times its zoom, wherever it is scrolled; the node's `frame` is the one it is in,
+/// at any depth and through closed shadow roots
+@objc private protocol WKWebViewHitTestSPI {
+    @objc(_hitTestAtPoint:inFrameCoordinateSpace:completionHandler:)
+    func _hitTest(at point: CGPoint, in frame: WKFrameInfo?, _ completionHandler: @escaping (AnyObject?, NSError?) -> Void)
+}
+
+@objc private protocol WKFrameInfoSPI {
+    func _isSameFrame(_ frame: WKFrameInfo) -> Bool
 }

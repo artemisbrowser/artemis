@@ -12,7 +12,7 @@ final class InputHistory {
     private var lastDecay = Date()
     /// what was last searched for, newest first; the empty bar lists them
     private(set) var searches: [String] = []
-    private let fileURL: URL
+    let fileURL: URL
     private var saveTask: Task<Void, Never>?
 
     private static let maxQueries = 2000
@@ -70,7 +70,14 @@ final class InputHistory {
 
     func forgetSearch(_ query: String) {
         searches.removeAll { $0 == query }
+        isErasing = true
         scheduleSave()
+    }
+
+    func forgetSearches() {
+        guard !searches.isEmpty else { return }
+        searches = []
+        saveNow(keepsBackup: false)
     }
 
     /// drop every target whose key matches, and any query left with none
@@ -79,6 +86,7 @@ final class InputHistory {
             let kept = targets.filter { !matches($0.key) }
             return kept.isEmpty ? nil : kept
         }
+        isErasing = true
         scheduleSave()
     }
 
@@ -123,6 +131,9 @@ final class InputHistory {
         var searches: [String]?
     }
 
+    /// something was forgotten since the last save, which then keeps no backup of it
+    private var isErasing = false
+
     private func scheduleSave() {
         saveTask?.cancel()
         let url = fileURL
@@ -130,11 +141,13 @@ final class InputHistory {
             try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled, let self else { return }
             let snapshot = Snapshot(counts: self.counts, lastDecay: self.lastDecay, searches: self.searches)
-            let takenAt = AppStorageLocation.snapshotTime()
+            let takenAt = AppStorageLocation.snapshotTime(), keepsBackup = !self.isErasing
             await Task.detached(priority: .utility) {
                 guard let data = try? JSONEncoder().encode(snapshot) else { return }
-                AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)
+                AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt, keepsBackup: keepsBackup)
             }.value
+            // only once queued: a save in between drops this write, and must keep no backup either
+            if !Task.isCancelled { self.isErasing = false }
         }
     }
 
@@ -142,6 +155,7 @@ final class InputHistory {
         saveTask?.cancel()
         let snapshot = Snapshot(counts: counts, lastDecay: lastDecay, searches: searches)
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
+        AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup && !isErasing)
+        isErasing = false
     }
 }

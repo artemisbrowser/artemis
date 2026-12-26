@@ -495,6 +495,11 @@ extension SelfTest {
             fleet.map { FlightAnswer.flight(in: $0)?.callsign } == ["TRA5123", "VOE1234", "ABN401", nil, "ABN401", nil, "ABN401", nil, nil]
                 && FlightAnswer.flight(in: "hv5123")?.airline == "Transavia",
             fleet.map { FlightAnswer.flight(in: $0)?.callsign ?? "nil" }.joined(separator: " | "))
+        let flightNumbers = ["ba117", "ba5", "flight ba 5", "lh400", "v7 1234", "ryr61fx", "cr2032", "hv5123", "ba9876", "ryr1234", "flight ryr1"]
+        record(
+            "answers: a number its airline flies is shown as it is typed; one it doesn't, such as a battery's, waits to be found",
+            flightNumbers.map { answer($0)?.id == "flight" } == [true, false, true, true, true, true, false, false, false, true, false],
+            flightNumbers.filter { answer($0)?.id == "flight" }.joined(separator: " | "))
         let parcels = ["1Z999AA10123456784", "rb123456785gb", "RB123456786GB", "9400111899223197428497", "9400111899223197428490", "123456789012345678"]
         record(
             "answers: a UPS, Royal Mail or USPS number opens its carrier's tracker, and a wrong check digit doesn't",
@@ -635,6 +640,31 @@ extension SelfTest {
             "answers: a typed date is named in full, its day and month read in the order the region writes them",
             typed == ["2023-11-01", "2023-01-11", "2023-11-01", "2023-11-01", "2023-01-11"] && fullDate == "Wednesday, 1 November 2023",
             typed.joined(separator: " | ") + " | " + fullDate)
+        let dated = AnswerCorpus.counted.enumerated().filter { $0.offset % 9 == 0 }.map(\.element) + [
+            "1/11/23", "4 july 2030 to unix", "timestamp 1893456000", "age born 1987", "weekday of 4 july 2030", "when did ww2 end", "when was ww2",
+            "how long ago was the moon landing", "day of the year", "next friday", "3 weeks from today", "2 days after 4 july 2030", "days until 4 july 2030",
+        ]
+        func written(_ region: String) -> [String] {
+            Answer.$locale.withValue(Locale(identifier: region)) {
+                pasts.map(past) + dated.map { query in
+                    guard let found = answer(query), found.id != "chance" else { return "nil" }
+                    return ([found.title, found.caption ?? ""] + found.parts.map { $0.label + $0.value }).joined(separator: " · ")
+                }
+            }
+        }
+        let calendars = ["th_TH": "buddhist", "fa_IR": "persian", "ar_SA": "islamic-umalqura", "ja_JP": "japanese", "zh_TW": "roc", "zh_CN": "chinese"]
+        let misread = calendars.flatMap { region, calendar in
+            let (own, gregorian) = (written("\(region)@calendar=\(calendar)"), written("\(region)@calendar=gregorian"))
+            return zip(own, gregorian).filter { $0 != $1 }.map { "\(calendar): \($0) for \($1)" }
+        }
+        record(
+            "answers: dates are counted and written in the Gregorian calendar on a Mac that uses another",
+            misread.isEmpty, "\(misread.count) of \(dated.count * calendars.count): \(misread.prefix(4).joined(separator: " | "))")
+        let iran = Answer.$locale.withValue(Locale(identifier: "fa_IR@calendar=persian")) { Answer.calendar(in: utc) }
+        record(
+            "answers: and the week still starts, and the weekend still falls, where the person's region has them",
+            iran.identifier == .gregorian && iran.firstWeekday == 7 && iran.isDateInWeekend(now) && !iran.isDateInWeekend(now + 2 * 86400),
+            "\(iran.identifier), first day \(iran.firstWeekday)")
         let homes = regions.map { region in
             Answer.$locale.withValue(Locale(identifier: region)) {
                 ["$20", "20 eur"].map { CurrencyAnswer.query(in: $0)?.to ?? "nil" }.joined(separator: " ")
@@ -832,6 +862,13 @@ extension SelfTest {
                 && airborne?.isLive == true && airborne?.leg == nil
                 && parked?.title == "LH400" && parked?.body == "Not heard as DLH400" && parked?.isLive == false && sent("/v2/callsign/DLH400") == 1,
             "\(airborne?.body ?? "nil") | \(parked?.body ?? "nil")")
+        var unlisted: [Answer?] = []
+        for typed in ["ba9876", "ba9875", "ba9874", "cr2032"] { unlisted.append(await LateAnswer(typed, web: true, unasked: false)?.answer(profile: profile)) }
+        record(
+            "answers: a flight number nobody lists shows nothing while it is looked up, then comes under the other rows if it is heard or has a route, and never otherwise",
+            LateAnswer("ba9876", web: true, unasked: false)?.held(in: UUID()) == nil && unlisted[0]?.isLive == true && unlisted[0]?.trails == true
+                && unlisted[1]?.body == "Not heard as BAW9875" && unlisted[1]?.trails == true && unlisted[2] == nil && unlisted[3] == nil && airborne?.trails == false,
+            unlisted.map { $0?.body ?? "nil" }.joined(separator: " | "))
         let routed = await LateAnswer("ryr61fx", web: true, unasked: false)?.answer(profile: profile)
         var tracker: URL?
         if case .open(let url) = routed?.action { tracker = url }
@@ -841,6 +878,13 @@ extension SelfTest {
                 && routed?.body?.contains(" to go · about ") == true && routed?.body?.hasSuffix(" · 36,000 ft · 440 kt · adsb.lol") == true
                 && tracker?.absoluteString == "https://www.flightradar24.com/RYR61FX" && sent("/routes/RY/RYR61FX.json") == 1,
             "\(routed?.caption ?? "nil") | \(routed?.leg.map { "\($0.from.code)→\($0.to.code) \($0.done)" } ?? "no leg") | \(routed?.body ?? "nil")")
+        let photos = PlanePhoto.all, pictured = Set(photos.flatMap(\.types.keys))
+        record(
+            "answers: a live flight of a known type shows its picture, named and credited; an unknown type and a flight that isn't live show none",
+            routed?.thumbnail != nil && routed?.plane == "Boeing 737 MAX 8" && routed?.credit?.hasPrefix("Boeing 737 MAX 8. Photo: ") == true && unlisted[0]?.thumbnail == nil && unlisted[0]?.credit == nil
+                && unlisted[1]?.thumbnail == nil && photos.count >= 50 && pictured.count == photos.flatMap(\.types.keys).count
+                && photos.allSatisfy { $0.image != nil && !$0.author.isEmpty && $0.link.absoluteString.hasPrefix("https://commons.wikimedia.org/wiki/File:") },
+            "\(routed?.credit ?? "nil"), \(photos.count) photos of \(pictured.count) types, no picture: \(photos.filter { $0.image == nil }.map(\.id))")
         var degrees: [String] = []
         for (region, place) in zip(regions, ["leeds", "boston", "bonn", "lille", "osaka"]) {
             let before = stub.heads.count
@@ -1029,6 +1073,22 @@ extension SelfTest {
                 && trailing.reduce(0) { $0 + $1.rows } <= CommandBarEngine.rowLimit
                 && crowded.reduce(0) { $0 + $1.rows } <= CommandBarEngine.rowLimit,
             "\(trailing.map(\.title)) crowded \(crowded.reduce(0) { $0 + $1.rows })")
+
+        // a slice out of range or a number too large traps, so the run ends here instead of recording a failure
+        let trapping = [
+            "days between tomorrow and 5 may", "factors of 999999999999", "99999999999999999999h30 + 15 min", "99999999999999999999:30:00 in seconds",
+        ]
+        let partials = Set(
+            (dates + spans + durations + moved + worked + phrased + pairs + units + askers + trapping).flatMap { text in
+                let words = text.split(separator: " ")
+                return text.indices.map { String(text[...$0]) }
+                    + words.indices.map { gap in words.indices.filter { $0 != gap }.map { words[$0] }.joined(separator: " ") }
+            })
+        let read = partials.filter(fires).count
+        record(
+            "answers: every question half typed, or with a word missing, is read without a crash",
+            partials.contains("days between and 5 may") && answer("days between and 5 may") == nil && read > 0
+                && answer("factors of 99999999999")?.title.hasSuffix(", 99999999999") == true, "\(partials.count) texts, \(read) answered")
 
         let misses = ["zep", "github pull requests", "how to cook rice", "weather in paris today", "the time machine"]
         _ = misses.map { answer($0) }

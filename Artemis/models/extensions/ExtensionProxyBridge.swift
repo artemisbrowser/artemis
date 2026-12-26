@@ -25,14 +25,22 @@ final class ExtensionProxyBridge {
         var active: BuiltProxy?
         /// a clear held briefly so a server switch doesn't fall through to direct
         var pendingClear: Task<Void, Never>?
+        /// the proxies this one displaced, the latest last
+        var earlier: [Claim] = []
 
         /// credentials reach only the proxy of the extension that supplied them
         var ownersCredentials: (username: String, password: String)? {
             credentials.flatMap { $0.supplier == owner ? ($0.username, $0.password) : nil }
         }
     }
+    /// what an extension that lost control had set
+    private struct Claim {
+        let owner: String
+        var value: [String: Any]
+        var credentials: (username: String, password: String)?
+    }
     private var slots: [UUID: Slot] = [:]
-    private static let ownerKey = "artemisOwner"
+    private static let ownerKey = "artemisOwner", earlierKey = "artemisEarlier", earlierSuffix = ".earlier"
     /// non-proxy ChromeSettings (webRTCIPHandlingPolicy etc.), echoed back but not enforced
     private var settingValues: [String: Any] = [:]
 
@@ -62,6 +70,9 @@ final class ExtensionProxyBridge {
     }
 
     private func apply(_ configs: [ProxyConfiguration], in profile: UUID) {
+        #if ARTEMIS_LAB
+            if configs.isEmpty { wentDirect.insert(profile) }
+        #endif
         ProfileStore.setProxyConfigurations(configs, incognito: reachesIncognito(in: profile), for: profile)
     }
 
@@ -101,6 +112,8 @@ final class ExtensionProxyBridge {
     #if ARTEMIS_LAB
         /// reports posted by the self-test's probe extension ("probe.report")
         private(set) var probeReports: [[String: Any]] = []
+        /// profiles whose pages were set to load with no proxy
+        var wentDirect: Set<UUID> = []
         /// recent extension-side console errors, newest last (see the "log" case)
         private(set) var consoleLog: [String] = []
     #endif
@@ -131,12 +144,11 @@ final class ExtensionProxyBridge {
             if name == "proxy" {
                 let value = message["value"] as? [String: Any]
                 // another extension may take the proxy over, but only its owner takes it off
-                guard value?["mode"] as? String == "fixed_servers" || isOwner(sender, in: profile)
-                else { return ["ok": true] }
-                if value != nil {
-                    slots[profile, default: Slot()].owner = sender
-                    if slots[profile]?.credentials?.supplier != sender { slots[profile]?.credentials = nil }
+                guard value?["mode"] as? String == "fixed_servers" || isOwner(sender, in: profile) else {
+                    changeEarlier(of: sender, to: value, in: profile)
+                    return ["ok": true]
                 }
+                if value != nil { takeOver(by: sender, in: profile) }
                 setProxy(value, in: profile)
             } else {
                 if let value = message["value"] { settingValues[name] = value }
@@ -150,6 +162,8 @@ final class ExtensionProxyBridge {
                 settingValues[name] = nil
             } else if isOwner(sender, in: profile) {
                 setProxy(nil, in: profile)
+            } else {
+                changeEarlier(of: sender, to: nil, in: profile)
             }
             return ["ok": true]
 
@@ -228,9 +242,16 @@ final class ExtensionProxyBridge {
         case "proxy.credentials":
             // WebKit ignores onAuthRequired's return value, so the shim forwards what it returned
             guard let username = message["username"] as? String else { return [:] }
-            slots[profile, default: Slot()].credentials = (sender, username, message["password"] as? String ?? "")
-            // rebuild so applyCredential lands on the active config
-            if let value = slots[profile]?.value { applyProxy(value, in: profile) }
+            let password = message["password"] as? String ?? ""
+            if slots[profile]?.owner == sender {
+                slots[profile]?.credentials = (sender, username, password)
+                // rebuild so applyCredential lands on the active config
+                if let value = slots[profile]?.value { applyProxy(value, in: profile) }
+            } else if let at = slots[profile]?.earlier.firstIndex(where: { $0.owner == sender }) {
+                slots[profile]?.earlier[at].credentials = (username, password)
+            } else {
+                return [:]
+            }
             persist(profile)
             debugLog("compat: proxy credentials received for \(username)")
             return ["ok": true]
@@ -243,6 +264,46 @@ final class ExtensionProxyBridge {
     /// Chrome reverts only the caller's own setting; a proxy no one has claimed is anyone's
     private func isOwner(_ sender: String, in profile: UUID) -> Bool {
         (slots[profile]?.owner ?? sender) == sender
+    }
+
+    private func takeOver(by sender: String, in profile: UUID) {
+        var slot = slots[profile] ?? Slot()
+        guard slot.owner != sender else { return }
+        slot.earlier.removeAll { $0.owner == sender }
+        // a proxy held only for its clear is not one to come back to
+        if let owner = slot.owner, let value = slot.value, slot.pendingClear == nil {
+            slot.earlier.append(Claim(owner: owner, value: value, credentials: slot.ownersCredentials))
+        }
+        (slot.owner, slot.credentials) = (sender, nil)
+        slots[profile] = slot
+    }
+
+    /// an extension without control changed the proxy it would come back with, or cleared it
+    private func changeEarlier(of id: String, to value: [String: Any]?, in profile: UUID) {
+        guard let at = slots[profile]?.earlier.firstIndex(where: { $0.owner == id }) else { return }
+        if let value { slots[profile]?.earlier[at].value = value } else { slots[profile]?.earlier.remove(at: at) }
+        persist(profile)
+    }
+
+    /// whether an extension, by id, is on in a profile and may set its proxy
+    private func maySetProxy(_ id: String, in profile: UUID) -> Bool {
+        ExtensionManager.shared.isMasterEnabled && ExtensionManager.shared.installed.contains {
+            $0.id == id && $0.profiles.contains(profile) && $0.canSetProxy
+        }
+    }
+
+    /// control goes straight to the extension displaced last, of those that may still hold it; false with none
+    private func handBack(in profile: UUID) -> Bool {
+        var earlier = (slots[profile]?.earlier ?? []).filter { maySetProxy($0.owner, in: profile) }
+        guard let next = earlier.popLast() else { return false }
+        let wasOn = slots[profile]?.active != nil
+        slots[profile] = Slot(
+            value: next.value, owner: next.owner,
+            credentials: next.credentials.map { (next.owner, $0.username, $0.password) }, earlier: earlier)
+        applyProxy(next.value, in: profile, reloadTabs: false)
+        if wasOn || slots[profile]?.active != nil { Self.reloadLiveTabs(reason: "earlier proxy back", in: profile) }
+        persist(profile)
+        return true
     }
 
     // MARK: - Persistence
@@ -262,20 +323,39 @@ final class ExtensionProxyBridge {
         let folder = AppStorageLocation.file(Self.stateFile(Profile.defaultID)).deletingLastPathComponent()
         let saved = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [])
             .compactMap { name -> UUID? in
-                if name == Self.stateFile(Profile.defaultID) { return Profile.defaultID }
-                guard name.hasPrefix("proxy-state-"), name.hasSuffix(".json") else { return nil }
-                return UUID(uuidString: String(name.dropFirst(12).dropLast(5)))
+                // the file, or the backup and marker left once it was set aside
+                guard let end = name.range(of: ".json") else { return nil }
+                let file = name[..<end.upperBound]
+                if file == Self.stateFile(Profile.defaultID) { return Profile.defaultID }
+                guard file.hasPrefix("proxy-state-") else { return nil }
+                return UUID(uuidString: String(file.dropFirst(12).dropLast(5)))
             }
-        for profile in saved {
-            guard let data = try? Data(contentsOf: AppStorageLocation.file(Self.stateFile(profile))),
-                let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
+        for profile in Set(saved) {
+            let url = AppStorageLocation.file(Self.stateFile(profile))
+            // a lone backup is a cleared proxy: older builds left it behind
+            guard FileManager.default.fileExists(atPath: url.path) || AppStorageLocation.isLost(at: url) else { continue }
+            guard let value = AppStorageLocation.loadDurable(
+                    from: url,
+                    decode: { data -> [String: Any] in
+                        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                        else { throw CocoaError(.coderReadCorrupt) }
+                        return value
+                    })
+            else {
+                ProxyNotice.shared.reasons[profile] = .unread
+                continue
+            }
             var slot = Slot()
+            let logins = Self.loadEarlierCredentials(profile)
+            slot.earlier = (value[Self.earlierKey] as? [[String: Any]] ?? []).compactMap {
+                guard let owner = $0["owner"] as? String, let value = $0["value"] as? [String: Any] else { return nil }
+                return Claim(owner: owner, value: value, credentials: logins[owner].map { ($0[0], $0[1]) })
+            }
             slot.owner = value[Self.ownerKey] as? String
             if let owner = slot.owner, let saved = Self.loadCredentials(profile) {
                 slot.credentials = (owner, saved.username, saved.password)
             }
-            slot.value = value.filter { $0.key != Self.ownerKey }
+            slot.value = value.filter { $0.key != Self.ownerKey && $0.key != Self.earlierKey }
             slots[profile] = slot
             applyProxy(slot.value ?? [:], in: profile, reloadTabs: false)  // nothing is loaded yet
             debugLog("compat: restored proxy for profile \(profile) from last session")
@@ -284,23 +364,33 @@ final class ExtensionProxyBridge {
 
     private func persist(_ profile: UUID) {
         let url = AppStorageLocation.file(Self.stateFile(profile))
-        let slot = slots[profile]
-        guard let value = slot?.value,
-            let data = try? JSONSerialization.data(
-                withJSONObject: value.merging([Self.ownerKey: slot?.owner as Any].compactMapValues { $0 }) { $1 })
-        else {
+        let slot = slots[profile], earlier = slot?.earlier ?? []
+        var state = slot?.value
+        state?[Self.ownerKey] = slot?.owner
+        state?[Self.earlierKey] = earlier.isEmpty ? nil : earlier.map { ["owner": $0.owner, "value": $0.value] }
+        guard let state, let data = try? JSONSerialization.data(withJSONObject: state) else {
             AppStorageLocation.enqueueDurableNow {
                 AppStorageLocation.forgetUnsaved([url])
-                try? FileManager.default.removeItem(at: url)
+                for file in [url, url.appendingPathExtension("bak")] { try? FileManager.default.removeItem(at: file) }
+                AppStorageLocation.discardUnreadable(of: url)
             }
             Self.saveCredentials(nil, profile)
             return
         }
         AppStorageLocation.writeDurableNow(data, to: url)
-        Self.saveCredentials(slot?.ownersCredentials, profile)
+        let logins = earlier.compactMap { claim in claim.credentials.map { (claim.owner, [$0.username, $0.password]) } }
+        Self.saveCredentials(slot?.ownersCredentials, earlier: Dictionary(logins) { $1 }, profile)
     }
 
-    static func saveCredentials(_ credentials: (username: String, password: String)?, _ profile: UUID) {
+    static func saveCredentials(
+        _ credentials: (username: String, password: String)?, earlier: [String: [String]] = [:], _ profile: UUID
+    ) {
+        let service = keychainService(profile) + earlierSuffix
+        if !earlier.isEmpty, let logins = try? JSONEncoder().encode(earlier) {
+            Keychain.put(service, earlierSuffix, logins)
+        } else {
+            Keychain.delete(service, earlierSuffix)
+        }
         guard !AppStorageLocation.isTestRun else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -332,15 +422,21 @@ final class ExtensionProxyBridge {
         return (String(parts[0]), String(parts[1]))
     }
 
+    /// username and password by extension id
+    private static func loadEarlierCredentials(_ profile: UUID) -> [String: [String]] {
+        Keychain.secret(keychainService(profile) + earlierSuffix, earlierSuffix)
+            .flatMap { try? JSONDecoder().decode([String: [String]].self, from: $0) }?.filter { $0.value.count == 2 } ?? [:]
+    }
+
     #if ARTEMIS_LAB
+        func hasBridgeSession(of id: String, in profile: UUID) -> Bool { bridgeSessions[profile]?[id] != nil }
+
         /// run a held clear now instead of after `clearGrace`, for the self-test
         func finishPendingClearForTesting(in profile: UUID) {
             guard slots[profile]?.pendingClear != nil else { return }
             slots[profile]?.pendingClear?.cancel()
             slots[profile]?.pendingClear = nil
-            slots[profile]?.value = nil
-            persist(profile)
-            clearProxy(in: profile)
+            endOwnersProxy(in: profile)
         }
 
         /// drop in-memory proxy state without touching what's on disk, for the self-test's restore
@@ -350,14 +446,32 @@ final class ExtensionProxyBridge {
         }
     #endif
 
-    /// the extension that set a profile's proxy is gone from it (removed, disabled,
-    /// or not back after a relaunch): clear it and its credentials at once, since no switch can follow
+    /// an extension isn't running in a profile: its bridged fetches' session goes. its proxy stays while the extension
+    /// may still set one there, as an update or a restart loads it again
+    func stopped(_ id: String, in profile: UUID) {
+        guard maySetProxy(id, in: profile) else { return release(owner: id, in: profile) }
+        endBridgeSession(of: id, in: profile)
+    }
+
+    private func endBridgeSession(of id: String, in profile: UUID) {
+        bridgeSessions[profile]?.removeValue(forKey: id).map { Self.retire($0.session) }
+    }
+
+    /// an extension is gone from a profile, or can't set a proxy there any more: its bridged fetches' session goes, and
+    /// at once its proxy with the credentials, for the one it displaced if any
     func release(owner id: String, in profile: UUID) {
-        guard slots[profile]?.owner == id else { return }
+        endBridgeSession(of: id, in: profile)
+        guard slots[profile]?.owner == id else { return changeEarlier(of: id, to: nil, in: profile) }
         slots[profile]?.pendingClear?.cancel()
+        guard !handBack(in: profile) else { return }
         slots[profile] = Slot()
         persist(profile)
         clearProxy(in: profile)
+    }
+
+    /// in every profile, one not opened since launch too
+    func release(owner id: String) {
+        for profile in slots.keys { release(owner: id, in: profile) }
     }
 
     func releaseUnless(in profile: UUID, loaded: (_ owner: String) -> Bool) {
@@ -368,7 +482,21 @@ final class ExtensionProxyBridge {
     func forget(_ profile: UUID) {
         slots[profile]?.pendingClear?.cancel()
         slots[profile] = nil
+        ProxyNotice.shared.reasons[profile] = nil
         persist(profile)
+        restrictedDomains[profile] = nil
+        for (_, session) in (bridgeSessions.removeValue(forKey: profile) ?? [:]).values {
+            Task { for task in await session.allTasks { task.cancel() } }
+            Self.retire(session)
+        }
+    }
+
+    /// settings no one could read are no one's once no extension is left to own them
+    func forgetUnread() {
+        for profile in ProxyNotice.shared.reasons.filter({ $0.value == .unread }).keys {
+            ProxyNotice.shared.reasons[profile] = nil
+            persist(profile)
+        }
     }
 
     /// every profile direct again, owned or not: a lab run starts from no proxy at all
@@ -393,20 +521,12 @@ final class ExtensionProxyBridge {
 
         guard let value else {
             // hold the current proxy rather than going direct immediately
-            guard slots[profile]?.active != nil else {
-                slots[profile]?.value = nil
-                persist(profile)
-                return clearProxy(in: profile)
-            }
+            guard slots[profile]?.active != nil else { return endOwnersProxy(in: profile) }
             debugLog("compat: proxy cleared — holding the current one in case this is a switch")
             slots[profile]?.pendingClear = Task { [weak self] in
                 try? await Task.sleep(for: Self.clearGrace)
                 guard !Task.isCancelled, let self else { return }
-                self.slots[profile]?.value = nil
-                // credentials survive a disconnect: they are account-level, and a proxy applied
-                // without them makes the system prompt for a password
-                self.persist(profile)
-                self.clearProxy(in: profile)
+                self.endOwnersProxy(in: profile)
                 debugLog("compat: no new proxy arrived — really disconnected now")
             }
             return
@@ -417,14 +537,25 @@ final class ExtensionProxyBridge {
         persist(profile)
     }
 
+    /// the owner cleared its setting: the extension it displaced gets control back, and with none pages load direct
+    private func endOwnersProxy(in profile: UUID) {
+        guard !handBack(in: profile) else { return }
+        slots[profile]?.value = nil
+        // credentials survive a disconnect: they are account-level, and a proxy applied
+        // without them makes the system prompt for a password
+        persist(profile)
+        clearProxy(in: profile)
+    }
+
     private func applyProxy(_ value: [String: Any], in profile: UUID, reloadTabs: Bool = true) {
         switch value["mode"] as? String {
         case "fixed_servers":
             guard let built = Self.build(from: value, credentials: slots[profile]?.ownersCredentials) else {
                 debugLog("compat: proxy rules unusable, clearing")
-                return clearProxy(in: profile)
+                return loadWithout(in: profile)
             }
             slots[profile, default: Slot()].active = built
+            ProxyNotice.shared.reasons[profile] = nil
             apply([built.config], in: profile)
             // a reload without credentials 407s every request and macOS prompts for a password;
             // their arrival re-applies and reloads
@@ -437,13 +568,20 @@ final class ExtensionProxyBridge {
         case "pac_script":
             // no PAC evaluation on this stack
             debugLog("compat: pac_script unsupported, treating as direct")
-            clearProxy(in: profile)
+            loadWithout(in: profile)
         default:  // direct / system / auto_detect / unknown
             clearProxy(in: profile)
         }
     }
 
+    /// the owner asked for a proxy that can't be built here: pages load direct, and the sidebar says so
+    private func loadWithout(in profile: UUID) {
+        clearProxy(in: profile)
+        if let owner = slots[profile]?.owner { ProxyNotice.shared.reasons[profile] = .unusable(owner) }
+    }
+
     private func clearProxy(in profile: UUID) {
+        ProxyNotice.shared.reasons[profile] = nil
         let wasActive = slots[profile]?.active != nil
         slots[profile]?.active = nil
         apply([], in: profile)
@@ -510,31 +648,43 @@ final class ExtensionProxyBridge {
 
     // MARK: - SameSite fetch bridge
 
-    /// does the jar hold cookies for this URL that WebKit withholds from an extension-origin
-    /// request? those are SameSite Lax/Strict, which Chrome exempts extensions from
-    private static func hasSameSiteRestrictedCookies(for url: URL, in profile: UUID) async -> Bool {
-        guard let host = url.host() else { return false }
-        let cookies = await ProfileStore.dataStore(for: profile).httpCookieStore.allCookies()
-        return cookies.contains { cookie in
-            // WebKit reports unattributed cookies as "none", not nil — only
-            // lax/strict are withheld cross-site, so only they need the bridge
-            let policy = cookie.sameSitePolicy?.rawValue.lowercased()
-            guard policy == "lax" || policy == "strict" else { return false }
-            let domain = cookie.domain.hasPrefix(".")
-                ? String(cookie.domain.dropFirst()) : cookie.domain
-            return host == domain || host.hasSuffix("." + domain)
+    private var restrictedDomains: [UUID: RestrictedCookieDomains] = [:]
+    /// profile → extension → one per proxy build, so an extension's bridged fetches share connections
+    /// and never another extension's
+    private var bridgeSessions: [UUID: [String: (proxy: UUID?, session: URLSession)]] = [:]
+
+    /// after any fetch that picked it has made its task: making one on an invalidated session throws
+    private static func retire(_ session: URLSession) {
+        Task {
+            try? await Task.sleep(for: .seconds(5))
+            session.finishTasksAndInvalidate()
         }
     }
 
+    /// does the jar hold cookies for this URL's host that WebKit withholds from an extension-origin
+    /// request? those are SameSite Lax/Strict, which Chrome exempts extensions from
+    private static func hasSameSiteRestrictedCookies(for url: URL, in profile: UUID) async -> Bool {
+        guard let host = url.host()?.lowercased(), !ProfileStore.isDeleted(profile) else { return false }
+        let store = ProfileStore.dataStore(for: profile).httpCookieStore
+        let domains = if let kept = shared.restrictedDomains[profile], kept.store === store { kept } else {
+            RestrictedCookieDomains(store)
+        }
+        shared.restrictedDomains[profile] = domains
+        return await domains.cover(host)
+    }
+
     /// the profile's cookies a request to `url` carries, as a Cookie header: RFC 6265 domain, path,
-    /// secure, port-list and expiry matching, where a domain without a leading dot is that host alone
+    /// secure, port-list and expiry matching, where a domain without a leading dot is that host alone; none once
+    /// the profile is deleted
     static func cookieHeader(for url: URL, in profile: UUID) async -> String? {
-        guard let host = url.host()?.lowercased() else { return nil }
+        guard let host = url.host()?.lowercased(), !ProfileStore.isDeleted(profile) else { return nil }
         let secure = url.scheme?.lowercased() == "https"
         let port = NSNumber(value: url.port ?? (secure ? 443 : 80))
         let path = url.path(percentEncoded: true).isEmpty ? "/" : url.path(percentEncoded: true)
         let now = Date()
-        let matching = await ProfileStore.dataStore(for: profile).httpCookieStore.allCookies().filter { cookie in
+        let store = ProfileStore.dataStore(for: profile).httpCookieStore
+        let cookies = if #available(macOS 27, *) { await store.cookies(for: url) } else { await store.allCookies() }
+        let matching = cookies.filter { cookie in
             let domain = cookie.domain.lowercased()
             let domainOK = domain.hasPrefix(".") ? host == domain.dropFirst() || host.hasSuffix(domain) : host == domain
             let pathOK =
@@ -572,7 +722,6 @@ final class ExtensionProxyBridge {
             ["https", "http"].contains(url.scheme?.lowercased())
         else { return [:] }
 
-        let cookieStore = ProfileStore.dataStore(for: profile).httpCookieStore
         var request = URLRequest(url: url)
         request.httpMethod = (message["method"] as? String) ?? "GET"
         for (key, value) in (message["headers"] as? [String: String]) ?? [:] {
@@ -585,13 +734,24 @@ final class ExtensionProxyBridge {
         }
         if let body = message["bodyBase64"] as? String { request.httpBody = Data(base64Encoded: body) }
         request.httpShouldHandleCookies = false
+        // its proxy went with it, so a request now would go out direct
+        guard !ProfileStore.isDeleted(profile) else { return [:] }
 
-        let session = URLSession(
-            configuration: sessionConfiguration(in: profile),
-            delegate: BridgedFetchRedirects { context.hasAccess(to: $0) }, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        let proxy = shared.activeProxy(in: profile)?.id
+        let session: URLSession
+        let id = context.uniqueIdentifier
+        if let kept = shared.bridgeSessions[profile]?[id], kept.proxy == proxy {
+            session = kept.session
+        } else {
+            if let old = shared.bridgeSessions[profile]?[id] { retire(old.session) }
+            let configuration = sessionConfiguration(in: profile)
+            configuration.urlCredentialStorage = nil
+            session = URLSession(configuration: configuration)
+            shared.bridgeSessions[profile, default: [:]][id] = (proxy, session)
+        }
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(
+                for: request, delegate: BridgedFetchRedirects { context.hasAccess(to: $0) })
             guard let http = response as? HTTPURLResponse else { return [:] }
             var headers: [String: String] = [:]
             for (key, value) in http.allHeaderFields {
@@ -601,7 +761,8 @@ final class ExtensionProxyBridge {
                 if key.lowercased() == "set-cookie" { continue }
                 headers[key] = value
             }
-            if let fields = http.allHeaderFields as? [String: String] {
+            if !ProfileStore.isDeleted(profile), let fields = http.allHeaderFields as? [String: String] {
+                let cookieStore = ProfileStore.dataStore(for: profile).httpCookieStore
                 for cookie in HTTPCookie.cookies(withResponseHeaderFields: fields, for: http.url ?? url) {
                     await cookieStore.setCookie(cookie)
                 }
@@ -636,6 +797,45 @@ final class ExtensionProxyBridge {
             }
             return entry.isEmpty ? nil : entry
         }
+    }
+}
+
+/// a jar's domains holding SameSite Lax/Strict cookies, each with its last such cookie's expiry, read
+/// again once the jar reports a change or 10 s on; holds the store weakly so a deleted profile's jar can go
+private final class RestrictedCookieDomains: NSObject, WKHTTPCookieStoreObserver {
+    private(set) weak var store: WKHTTPCookieStore?
+    private var read: (domains: Task<[String: Date], Never>, at: ContinuousClock.Instant)?
+
+    init(_ store: WKHTTPCookieStore) {
+        self.store = store
+        super.init()
+        store.add(self)
+    }
+
+    func cookiesDidChange(in cookieStore: WKHTTPCookieStore) { read = nil }
+
+    func cover(_ host: String) async -> Bool {
+        guard let store else { return false }
+        if let read, read.at.duration(to: .now) >= .seconds(10) { self.read = nil }
+        let task = read?.domains ?? Task {
+            var domains: [String: Date] = [:]
+            for cookie in await store.allCookies() {
+                // WebKit reports unattributed cookies as "none", not nil
+                let policy = cookie.sameSitePolicy?.rawValue.lowercased()
+                guard policy == "lax" || policy == "strict" else { continue }
+                let domain = String(cookie.domain.lowercased().trimmingPrefix("."))
+                domains[domain] = max(domains[domain] ?? .distantPast, cookie.expiresDate ?? .distantFuture)
+            }
+            return domains
+        }
+        read = read ?? (task, .now)
+        let domains = await task.value, now = Date()
+        var suffix = Substring(host)
+        while (domains[String(suffix)] ?? .distantPast) <= now {
+            guard let dot = suffix.firstIndex(of: ".") else { return false }
+            suffix = suffix[suffix.index(after: dot)...]
+        }
+        return true
     }
 }
 

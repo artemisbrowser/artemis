@@ -30,8 +30,37 @@ extension SelfTest {
         let supported = (try? await tab.webView.evaluateJavaScript(js)) as? Bool
         record("no webkit pip: a video can't enter WebKit's PiP", supported == false, "\(String(describing: supported))")
 
-        // the panel holds the page's web view, so a page going away must take it down
+        // the page menu's item as WebKit hands it over with its own PiP off
+        func menuItem(on tab: BrowserTab) async -> NSMenuItem? {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let item = menu.addItem(withTitle: "Enter Picture in Picture", action: nil, keyEquivalent: "")
+            item.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierTogglePictureInPicture")
+            item.isEnabled = false
+            guard
+                let event = NSEvent.mouseEvent(
+                    with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: tab.webView.window?.windowNumber ?? 0,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            else { return nil }
+            tab.webView.willOpenMenu(menu, with: event)
+            await settle(.seconds(2)) { item.isEnabled }
+            return item
+        }
         let player = manager.miniPlayer
+        let item = await menuItem(on: tab)
+        let offered = item?.isEnabled == true
+        if offered, let item { NSApp.sendAction(item.action!, to: item.target, from: item) }
+        await settle(.seconds(2)) { player.isActive }
+        record("mini-player: the page menu's Enter Picture in Picture opens it", offered && player.isActive, "enabled=\(offered)")
+        player.dismiss()
+        let framed = manager.newTab(url: nil, select: false)
+        await load(framed, html: "<html><body><iframe srcdoc='<video controls></video>'></iframe></body></html>")
+        record(
+            "mini-player: the page menu doesn't offer it for a video in a frame, which it can't take",
+            await menuItem(on: framed)?.isEnabled == false)
+        manager.close(framed)
+
+        // the panel holds the page's web view, so a page going away must take it down
         player.toggle(tab)
         let opened = player.isActive
         manager.close(tab)

@@ -210,7 +210,7 @@ extension SelfTest {
         defer { defaults.set(wasLocking, forKey: SpaceLock.incognitoRequiresUnlockKey) }
         let incognito = makeIncognito(from: tabs)
         if let tab = incognito.currentSpace.tabs.first {
-            let kept = await follow(tab, allowed, base + "install.html")
+            let before = (at: await follow(tab, allowed, base + "install.html"), says: tab.loadError)
             tab.onOpenLink?(URL(string: base + "install.html?behind")!, .backgroundTab)
             try? await Task.sleep(for: .milliseconds(500))
             let clicked = shown("install.html?behind", in: incognito)
@@ -219,9 +219,9 @@ extension SelfTest {
             for tab in clicked { incognito.close(tab) }
             manager.setAllowsIncognito(ext, true)
             try? await Task.sleep(for: .milliseconds(300))
-            let admitted = await follow(tab, allowed, base + "install.html")
-            record("user script install: in an incognito tab the page opens only once its extension is allowed there",
-                !kept.hasPrefix(base) && admitted == base + "install.html", "\(kept), \(admitted)")
+            let after = (at: await follow(tab, allowed, base + "install.html"), says: tab.loadError)
+            record("user script install: an incognito tab refuses the page and says why, its extension allowed there or not",
+                [before, after].allSatisfy { $0.at == allowed && $0.says == BrowserTab.incognitoExtensionError }, "\(before), \(after)")
         } else {
             record("user script install: an incognito window opens with a tab", false)
         }

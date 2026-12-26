@@ -262,7 +262,7 @@ extension SelfTest {
     }
 
     /// past Bitwarden's first screens to its vault, signed in to the lab vault; true once the saved login shows
-    private static let bitwardenSignIn = """
+    static let bitwardenSignIn = """
         const wait = ms => new Promise(r => setTimeout(r, ms));
         const button = re => [...document.querySelectorAll('button')].find(b => re.test(b.innerText.trim()));
         const type = (el, v) => { el.focus(); el.value = v; el.dispatchEvent(new Event('input', { bubbles: true })); };
@@ -294,7 +294,7 @@ extension SelfTest {
     }
 
     /// the proof pages: a login form, a page loading a plain and a listed script, and a light article
-    nonisolated private static func parityPage(_ path: String) -> String {
+    nonisolated static func parityPage(_ path: String) -> String {
         let style = """
             <meta charset="utf-8"><meta name="viewport" content="width=device-width">
             <style>body{font:17px/1.5 -apple-system,sans-serif;background:#fff;color:#1d1d1f;margin:0;padding:56px 72px}

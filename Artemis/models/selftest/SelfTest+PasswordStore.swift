@@ -23,7 +23,7 @@ import UserNotifications
 import WebKit
 
 extension SelfTest {
-    static func testPasswordStore() async {
+    static func testPasswordStore(manager: TabManager) async {
         let link = "otpauth://totp/Lab:ada?secret=JBSWY3DPEHPK3PXP"
         let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(link.utf8)])?.outputImage?
             .transformed(by: CGAffineTransform(scaleX: 8, y: 8))
@@ -200,23 +200,24 @@ extension SelfTest {
                     try? JSONDecoder().decode([SavedLogin].self, from: $0)
                 }?.contains { $0.id == twin.id } == true)
         record("passwords: another scheme isn't offered", !store.matches(for: "http://store.selftest.example", in: Profile.defaultID).contains { $0.id == saved.id })
-        // an index write cut off between its delete and its add leaves only the copy
-        let service = "\(Keychain.owner) SelfTest"
-        Keychain.put(service, Keychain.nextIndex, (try? JSONEncoder().encode([saved])) ?? Data())
+        // an index write cut off between its delete and its add leaves only the staged copy
+        let service = "\(Keychain.owner) SelfTest", staged = Keychain.index + ".next"
+        Keychain.put(service, staged, (try? JSONEncoder().encode([saved])) ?? Data())
         let reopened = PasswordStore.index(service, SavedLogin.self)
+        Keychain.put(service, Keychain.index, Data("[]".utf8))
         record(
-            "passwords: an index cut off mid-write reopens from its copy, which takes its place",
-            reopened?.map(\.id) == [saved.id] && Keychain.secret(service, Keychain.index) != nil
-                && Keychain.secret(service, Keychain.nextIndex) == nil,
+            "passwords: an index cut off mid-write reopens from its staged copy, which the next save removes",
+            reopened?.map(\.id) == [saved.id] && PasswordStore.index(service, SavedLogin.self)?.isEmpty == true
+                && Keychain.secret(service, staged) == nil,
             "\(reopened?.count ?? -1) logins")
-        Keychain.put(service, Keychain.nextIndex, Data("torn".utf8))
         Keychain.delete(service, Keychain.index)
+        Keychain.put(service, staged, Data("torn".utf8))
         let torn = PasswordStore.index(service, SavedLogin.self)
         Keychain.delete(service, Keychain.index)
         record(
             "passwords: an unreadable copy keeps the store unreadable; with neither, it is a first run",
             torn == nil && PasswordStore.index(service, SavedLogin.self)?.isEmpty == true)
-        record("passwords: a save leaves no copy behind", Keychain.secret(Keychain.passwords, Keychain.nextIndex) == nil)
+        record("passwords: a save leaves no copy behind", Keychain.secret(Keychain.passwords, staged) == nil)
         store.edit(saved, username: name, password: nil, notes: "fresh")
         store.markUsed(saved)
         store.delete(sibling)
@@ -236,6 +237,16 @@ extension SelfTest {
             first?.added == 1 && first?.skipped == 1 && again?.added == 0 && again?.skipped == 2,
             "first \(String(describing: first)), again \(String(describing: again))")
         record("passwords: an unrecognised CSV is refused", await store.importCSV("a,b\n1,2\n", into: Profile.defaultID) == nil)
+
+        let twice = await store.importCSV(
+            "name,url,username,password\nA,https://twice.selftest.example/,\(name),old\nA,https://twice.selftest.example/,\(name),new\n",
+            into: Profile.defaultID)
+        let stays = store.logins.first { $0.origin == "https://twice.selftest.example" && $0.username == name }
+        record(
+            "passwords: a second row for a login the same file added is skipped, not kept as one of yours",
+            twice?.added == 1 && twice?.kept.isEmpty == true && twice?.skipped == 1 && stays.flatMap { store.password(for: $0) } == "old",
+            String(describing: twice))
+        if let stays { store.delete(stays) }
 
         // the person saves, then deletes, a login while an import is writing
         let midOrigin = "https://midway.selftest.example"
@@ -363,11 +374,25 @@ extension SelfTest {
                 && !store.matches(for: origin, in: Profile.defaultID).contains { $0.id == work.id }
                 && keptWorkKey && store.passkeys(in: elsewhere).map(\.id) == [workKey.id]
                 && !store.passkeys(in: Profile.defaultID).contains { $0.id == workKey.id })
+        let warnsOfBoth = ProfileDeletion.detail(scratch, in: manager)
         store.deleteAll(in: elsewhere)
         record(
             "passwords: deleting a profile deletes its logins and passkeys",
             store.logins(in: elsewhere).isEmpty && store.password(for: work) == nil
                 && store.passkeys(in: elsewhere).isEmpty && store.passkeyKey(tagged) == nil)
+        _ = store.add(tagged, key: Data([3]))
+        let warnsOfKey = ProfileDeletion.detail(scratch, in: manager)
+        store.delete(tagged)
+        record(
+            "passwords: the delete-profile warning counts saved passwords and passkeys apart",
+            warnsOfBoth.contains(" So are 1 saved password and 1 passkey.") && warnsOfKey.contains(" So is 1 passkey."),
+            "\(warnsOfBoth) | \(warnsOfKey)")
+
+        let spare = PasswordRecipe(name: "Selftest Spare", root: "spare-")
+        let partly = [[], [elsewhere]].map { unread in
+            PasswordStore(loaded: ([], [], ([spare], Set(unread))), profileExists: { _ in true }).hasUnreadableRecipes
+        }
+        record("passwords: one profile's unreadable recipes keep every recipe from being exported", partly == [false, true], "\(partly)")
 
         let gated = PasswordRecipe(name: "Selftest Gate", root: "gate-")
         store.save(gated)
@@ -510,6 +535,9 @@ extension SelfTest {
         let bound = withUnsafeMutablePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) == 0 && getsockname(fd, $0, &length) == 0 }
         }
+        // on the listener, so each accepted socket has it from birth: a cancelled load must not end the app with SIGPIPE
+        var on: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         guard bound, listen(fd, 8) == 0 else {
             close(fd)
             return nil

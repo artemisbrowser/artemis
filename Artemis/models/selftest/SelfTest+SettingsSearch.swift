@@ -25,6 +25,7 @@ extension SelfTest {
     /// the Settings index ranks by meaning, and every entry it can show lands on a
     /// real row: revealing it scrolls that row into the page and lights it
     static func testSettingsSearch() async {
+        await testSearchFieldFirstLetter()
         let search = SettingsSearch.shared
         let adblock = await search.search("adblock")
         record("settings search: adblock finds content blocking", adblock.first == .blockAds, "\(adblock.prefix(3))")

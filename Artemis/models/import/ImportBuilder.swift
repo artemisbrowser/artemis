@@ -51,7 +51,8 @@ nonisolated enum ImportBuilder {
                 (stored > 0 ? profile.extensions.map(ImportedItem.tab) : [], "extensions",
                  "Extensions from \(browser.name)" + (stored > 1 ? named : "")),
             ] {
-                guard let folder = folder(items, Importers.stableID("\(browser.bundleID)/\(profile.key)/\(kind)"), name, into: into)
+                let key = kind == "bookmarks" ? profile.bookmarksKey ?? profile.key : profile.key
+                guard let folder = folder(items, Importers.stableID("\(browser.bundleID)/\(key)/\(kind)"), name, into: into)
                 else { continue }
                 out.bookmarks.append(folder.data)
                 if kind == "extensions" { out.extensionFolders.insert(folder.data.pinnedEntries[0].id) }
@@ -63,7 +64,7 @@ nonisolated enum ImportBuilder {
                 var walk = Walk()
                 let pinned = walk.entries(space.pinned, pinned: true)
                 let today = walk.entries(space.today, pinned: false)
-                guard browser.family == .arc || !(pinned.isEmpty && today.isEmpty) else { continue }
+                guard !browser.spaceOrder.isEmpty || !(pinned.isEmpty && today.isEmpty) else { continue }
                 out.spaces.append(
                     SpaceData(
                         id: space.id, name: space.name, icon: space.icon ?? "square.stack",

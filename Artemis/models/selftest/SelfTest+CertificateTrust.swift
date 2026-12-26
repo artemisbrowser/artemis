@@ -39,7 +39,7 @@ extension SelfTest {
                 domain: NSURLErrorDomain, code: NSURLErrorServerCertificateUntrusted,
                 userInfo: [NSURLErrorFailingURLErrorKey: URL(string: "https://\(host)/")!]))
         let offered = failed.certificateFailure == .overridable
-        failed.acceptCertificateAndRetry()
+        failed.accept(failed.refusedCertificate)
         record(
             "certs: no certificate seen means no exception",
             offered && failed.certificateFailure == .overridable && failed.loadError != nil)
@@ -147,7 +147,7 @@ extension SelfTest {
             return (tab, answer)
         }
         let (strictTab, _) = certificateFailed(on: strict)
-        strictTab.acceptCertificateAndRetry()
+        strictTab.accept(strictTab.refusedCertificate)
         record(
             "certs: an HSTS site's certificate failure is final, certificate in hand",
             strictTab.certificateFailure == .final && strictTab.serverTrusts[strict] != nil
@@ -155,14 +155,14 @@ extension SelfTest {
             "\(String(describing: strictTab.certificateFailure))")
         certs.noteStrictTransport("max-age=600", host: learned, ephemeral: false)
         let (learnedTab, _) = certificateFailed(on: learned)
-        learnedTab.acceptCertificateAndRetry()
+        learnedTab.accept(learnedTab.refusedCertificate)
         record(
             "certs: a site that sent HSTS gets no Continue Anyway",
             learnedTab.certificateFailure == .final && !certs.hasException(for: learned),
             "\(String(describing: learnedTab.certificateFailure))")
         certs.noteStrictTransport("max-age=0", host: learned, ephemeral: false)
         let (ordinaryTab, _) = certificateFailed(on: host)
-        ordinaryTab.acceptCertificateAndRetry()
+        ordinaryTab.accept(ordinaryTab.refusedCertificate)
         ordinaryTab.webView.stopLoading()
         record(
             "certs: an ordinary site's certificate can still be accepted",
@@ -200,6 +200,11 @@ extension SelfTest {
                 && !ordinaryPage.offersCredentials(to: "https://\(strict)")
                 && strictPage.offersCredentials(to: "http://\(host)")
                 && !strictPage.offersCredentials(to: "http://\(host)", under: "https://\(host)"))
+        ordinaryPage.webView.load(URLRequest(url: URL(string: "http://localhost:1/")!))
+        record(
+            "certs: nor while the page with the exception is loading another address",
+            !ordinaryPage.offersCredentials(to: "https://\(strict)"), ordinaryPage.webView.url?.absoluteString ?? "nil")
+        ordinaryPage.webView.stopLoading()
         let listed = certs.hasException(for: strict)
         certs.forget(strict)
         record(
@@ -232,6 +237,27 @@ extension SelfTest {
         record(
             "certs: an exception saved in a regular window never applies to an incognito page",
             refused().map { fresh.applyException(to: $0, host: host, ephemeral: true) } == false && fresh.hasException(for: host))
+
+        struct Strict: Codable { var expires: Date; var includesSubdomains: Bool }
+        let seed = folder.appendingPathComponent("seed-strict.json"), learntFile = folder.appendingPathComponent("many-strict.json")
+        let many = CertificateTrust(fileURL: folder.appendingPathComponent("many.json"), strictURL: learntFile)
+        let hosts = Dictionary(uniqueKeysWithValues: (0..<3000).map {
+            ("h\($0).sub\($0 % 97).selftest.example", Strict(expires: .now.addingTimeInterval(86_400), includesSubdomains: $0 % 3 == 0))
+        })
+        if let data = try? JSONEncoder().encode(hosts) { AppStorageLocation.writeDurableNow(data, to: seed, keepsBackup: false) }
+        many.learnStrictHosts(from: seed)
+        var learnt = 0
+        let cost = measure(iterations: 20) {
+            learnt += 1
+            many.noteStrictTransport("max-age=600", host: "new\(learnt).selftest.example", ephemeral: false)
+        }
+        AppStorageLocation.enqueueDurableNow {}
+        let reread = CertificateTrust(fileURL: folder.appendingPathComponent("many.json"), strictURL: learntFile)
+        record(
+            "certs: a page's new HSTS host among 3000 learnt costs the main thread under 1 ms, and is on disk after a flush",
+            cost < 0.001 && reread.requiresSecureConnection("new\(learnt).selftest.example")
+                && reread.requiresSecureConnection("h7.sub7.selftest.example"),
+            ms(cost))
     }
 }
 #endif

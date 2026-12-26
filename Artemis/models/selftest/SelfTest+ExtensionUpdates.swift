@@ -38,7 +38,7 @@ extension SelfTest {
             ExtensionProxyBridge.shared.probeReports.last { $0["where"] as? String == "updates" && $0["version"] as? String == version }
         }
         try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        guard let first = probeCRX("v1", version: "1.0", key: publisher, in: folder), let ext = try? await manager.installFromDisk(first) else {
+        guard let first = probeCRX("v1", version: "1.0", versionName: "Version 9", key: publisher, in: folder), let ext = try? await manager.installFromDisk(first) else {
             return record("updates: the first version installs", false)
         }
         manager.setEnabled(ext, true, in: Profile.defaultID)
@@ -68,12 +68,12 @@ extension SelfTest {
         for _ in 0..<50 where ownPage() == nil { try? await Task.sleep(for: .milliseconds(100)) }
         let waiting = await manager.update(ext, feed: served.url)
         record("updates: an update waits while the extension's page is open",
-            ownPage() != nil && waiting == .deferred && ExtensionInstaller.hasStaged(for: ext.id) && ext.version == "1.0",
+            ownPage() != nil && waiting == .deferred && ExtensionInstaller.hasStaged(for: ext.id) && ext.webExtension.version == "1.0",
             "\(waiting)")
         if let page = ownPage() { tabs.close(page) }
         let outcome = await manager.update(ext)
         let next = manager.installed.first { $0.id == ext.id }
-        record("updates: once the page closes the newer package replaces it under the same id",
+        record("updates: once the page closes the newer package replaces it under the same id, whatever version name it shows",
             outcome == .updated && next?.version == "2.0" && next !== ext && !ExtensionInstaller.hasStaged(for: ext.id), "\(outcome)")
         record("updates: the update keeps its profiles, pin and incognito allow",
             next?.profiles == [Profile.defaultID] && next?.isPinned == true && next?.allowsIncognito == true)
@@ -376,11 +376,6 @@ extension SelfTest {
         for _ in 0..<100 where reports().isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
         let unfinished = quitExt.contexts[Profile.defaultID].map(ExtensionAPIBridge.shared.writesRules) ?? false
         await manager.relaunchForTesting(quitExt.id)
-        // a relaunch loads nothing by itself
-        if let back = manager.installed.first(where: { $0.id == quitExt.id }) {
-            manager.setEnabled(back, false, in: Profile.defaultID)
-            manager.setEnabled(back, true, in: Profile.defaultID)
-        }
         for _ in 0..<100 where reports().count < 2 { try? await Task.sleep(for: .milliseconds(100)) }
         if let back = manager.installed.first(where: { $0.id == quitExt.id }) { manager.remove(back) }
         guard unfinished else { return record("not loaded: the quit probe's rule write is unfinished when the relaunch starts", false, "\(reports())") }
@@ -463,7 +458,7 @@ extension SelfTest {
 
     /// a CRX3 of the update probe at `version`, its one ECDSA proof by `key`, whose hash is the id
     private static func probeCRX(
-        _ name: String, version: String, more: [String] = [], title: String = "Artemis Update Probe", gecko: String? = nil,
+        _ name: String, version: String, versionName: String? = nil, more: [String] = [], title: String = "Artemis Update Probe", gecko: String? = nil,
         key: P256.Signing.PrivateKey, in folder: URL
     ) -> URL? {
         let fm = FileManager.default
@@ -474,6 +469,7 @@ extension SelfTest {
             "permissions": ["declarativeNetRequest", "storage"] + more,
             "background": ["service_worker": "background.js"], "options_page": "options.html",
         ]
+        if let versionName { manifest["version_name"] = versionName }
         if let gecko { manifest["browser_specific_settings"] = ["gecko": ["id": gecko]] }
         try? JSONSerialization.data(withJSONObject: manifest).write(to: source.appendingPathComponent("manifest.json"))
         try? probeBackground.write(to: source.appendingPathComponent("background.js"), atomically: true, encoding: .utf8)

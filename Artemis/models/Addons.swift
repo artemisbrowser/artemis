@@ -41,11 +41,20 @@ nonisolated enum AddonDownload {
         return url?.scheme == "https"
     }
 
-    enum Failure: Error {
+    enum Failure: Error, Equatable {
         /// nothing usable came: offline, timed out, or not served
         case unreachable
         /// something came that isn't what was pinned
         case refused
+        /// it came but couldn't be written, with the reason as a sentence
+        case unsaved(String)
+        /// every file is right, but its code didn't load
+        case unopened
+
+        static func unsaved(_ error: any Error) -> Failure {
+            let isFull = (error as? CocoaError)?.code == .fileWriteOutOfSpace || (error as? POSIXError)?.code == .ENOSPC
+            return .unsaved(isFull ? "There isn't enough space to save it." : error.localizedDescription)
+        }
     }
 
     /// at most `cap` bytes within `limit`, from the web or from a file inside the sealed app
@@ -62,22 +71,16 @@ nonisolated enum AddonDownload {
         }
         guard allowed(url) else { return .failure(.unreachable) }
         let download = Task { () -> Result<Data, Failure> in
-            guard let (bytes, response) = try? await session.bytes(from: url),
-                (response as? HTTPURLResponse)?.statusCode == 200, allowed(response.url)
-            else { return .failure(.unreachable) }
-            guard response.expectedContentLength <= cap else { return .failure(.refused) }
-            var data = [UInt8]()
-            data.reserveCapacity(min(cap, 1 << 20))
             do {
-                for try await byte in bytes {
-                    guard data.count < cap else {
-                        bytes.task.cancel()
-                        return .failure(.refused)
-                    }
-                    data.append(byte)
+                let served = try await session.data(for: URLRequest(url: url), cap: cap) {
+                    ($0 as? HTTPURLResponse)?.statusCode == 200 && allowed($0.url)
                 }
-            } catch { return .failure(.unreachable) }
-            return .success(Data(data))
+                return .success(served.0)
+            } catch is URLSession.OverCap {
+                return .failure(.refused)
+            } catch {
+                return .failure(.unreachable)
+            }
         }
         let timer = Task {
             try await Task.sleep(for: limit)
@@ -99,14 +102,19 @@ nonisolated enum AddonDownload {
         case .failure(let failure): return failure
         }
         guard entry.matches(data) else { return .refused }
-        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        return (try? data.write(to: file, options: .atomic)) != nil ? nil : .unreachable
+        do {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file, options: .atomic)
+        } catch {
+            return .unsaved(error)
+        }
+        return nil
     }
 
-    /// `zip` unpacked beside itself, then deleted: plain files and folders only, all under `root`, at most `cap` bytes
-    @concurrent static func unzip(_ zip: URL, root: String, cap: Int = 64 << 20) async -> Bool {
+    /// nil once `zip` is unpacked beside itself, then deleted: plain files and folders only, all under `root`, at most `cap` bytes
+    @concurrent static func unzip(_ zip: URL, root: String, cap: Int = 64 << 20) async -> Failure? {
         defer { try? FileManager.default.removeItem(at: zip) }
-        guard let archive = try? Data(contentsOf: zip) else { return false }
+        guard let archive = try? Data(contentsOf: zip) else { return .refused }
         let bytes = [UInt8](archive)
         func number(_ at: Int, _ width: Int) -> Int? {
             guard at >= 0, at + width <= bytes.count else { return nil }
@@ -115,7 +123,7 @@ nonisolated enum AddonDownload {
         let ends = stride(from: bytes.count - 22, through: max(0, bytes.count - 22 - 0xFFFF), by: -1)
         guard let end = ends.first(where: { number($0, 4) == 0x0605_4b50 }), let count = number(end + 10, 2),
             var at = number(end + 16, 4)
-        else { return false }
+        else { return .refused }
         /// raw DEFLATE that comes to exactly `size` bytes; never inflates past one byte more
         func inflate(_ packed: Data, _ size: Int) -> Data? {
             guard !packed.isEmpty else { return nil }
@@ -136,7 +144,7 @@ nonisolated enum AddonDownload {
                 let comment = number(at + 32, 2), let mode = number(at + 38, 4).map({ $0 >> 16 }), let local = number(at + 42, 4),
                 at + 46 + nameLength <= bytes.count, let name = String(bytes: bytes[at + 46..<at + 46 + nameLength], encoding: .utf8),
                 number(local, 4) == 0x0403_4b50, let localName = number(local + 26, 2), let localExtra = number(local + 28, 2)
-            else { return false }
+            else { return .refused }
             at += 46 + nameLength + extra + comment
             let isFolder = name.hasSuffix("/")
             let parts = name.split(separator: "/", omittingEmptySubsequences: false).dropLast(isFolder ? 1 : 0)
@@ -144,26 +152,28 @@ nonisolated enum AddonDownload {
             total += size
             guard parts.first.map(String.init) == root, !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }),
                 kind == (isFolder ? 0x4000 : 0x8000) || kind == 0, total <= cap
-            else { return false }
+            else { return .refused }
             // ditto's AppleDouble companions carry extended attributes only
             if parts.last?.hasPrefix("._") == true { continue }
             let target = zip.deletingLastPathComponent().appending(path: parts.joined(separator: "/"))
             if isFolder {
-                guard (try? FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)) != nil else { return false }
+                do { try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true) } catch { return .unsaved(error) }
                 continue
             }
             let start = local + 30 + localName + localExtra
-            guard start + packed <= bytes.count else { return false }
+            guard start + packed <= bytes.count else { return .refused }
             let stored = Data(bytes[start..<start + packed])
             let data = method == 0 ? stored : method == 8 ? inflate(stored, size) : nil
-            guard let data, data.count == size,
-                (try? FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)) != nil,
-                (try? data.write(to: target)) != nil,
-                (try? FileManager.default.setAttributes([.posixPermissions: mode & 0o111 == 0 ? 0o644 : 0o755], ofItemAtPath: target.path))
-                    != nil
-            else { return false }
+            guard let data, data.count == size else { return .refused }
+            do {
+                try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try data.write(to: target)
+                try FileManager.default.setAttributes([.posixPermissions: mode & 0o111 == 0 ? 0o644 : 0o755], ofItemAtPath: target.path)
+            } catch {
+                return .unsaved(error)
+            }
         }
-        return true
+        return nil
     }
 }
 
@@ -193,7 +203,7 @@ nonisolated struct AddonCatalogue: Decodable, Sendable {
 final class Addons {
     static let shared = Addons()
 
-    nonisolated enum ID: String, CaseIterable {
+    nonisolated enum ID: String, CaseIterable, Codable {
         case boosts
         case devTools = "devtools"
         case webApps = "webapps"
@@ -206,7 +216,7 @@ final class Addons {
         var isBuiltIn: Bool { self == .agent }
 
         /// those this build lists
-        @MainActor static var offered: [ID] { allCases.filter { ($0 != .boosts || BoostInjection.offered) && ($0 != .easels || Updates.buildChannel == nil) && !Addons.withdrawn($0) } }
+        @MainActor static var offered: [ID] { allCases.filter { !Addons.withdrawn($0) } }
     }
 
     /// a starting set offered at setup
@@ -220,6 +230,11 @@ final class Addons {
             case .assisted: [.intelligence, .agent]
             case .minimalist: []
             }
+        }
+
+        /// `wanted` once it is tapped; `adding` keeps what was wanted already
+        func start(from wanted: Set<ID>, adding: Bool) -> Set<ID> {
+            adding ? wanted.union(picks) : picks
         }
     }
 
@@ -267,19 +282,19 @@ final class Addons {
     static let migratedKey = "addonsMigrated"
     static let builtInMigratedKey = "addonsMigratedBuiltIn"
 
-    /// added, with every file on disk and matching
-    private(set) var installed: Set<ID>
+    /// added, with every file on disk and matching; until launch has checked one, it is `installing`
+    private(set) var installed: Set<ID> = []
     /// Arc easel import is offered only in Fin's own build until a real Arc export has been tried against it
     var arcEaselImport = offersArcEaselImport(Updates.buildChannel)
     static func offersArcEaselImport(_ channel: String?) -> Bool { channel == nil }
     private(set) var installing: Set<ID> = []
     /// those whose last install or update couldn't finish
-    private(set) var failed: Set<ID> = []
-    /// of `failed`, those whose download came but didn't pass its check
-    private(set) var refused: Set<ID> = []
+    private(set) var failed: [ID: AddonDownload.Failure] = [:]
     /// removed while installing: the install's result is thrown away when it ends
     @ObservationIgnored private var dropped: Set<ID> = []
     @ObservationIgnored private var checking: Task<Void, Never>?
+    /// launch's check of the added add-ons; main-frame navigations wait for it, so their scripts and pages reach the first one
+    @ObservationIgnored private(set) var settling: Task<Void, Never>?
     @ObservationIgnored private var hooks: [ID: [() -> Void]] = [:]
     /// fetched catalogue pictures that matched their pins, shown in place of the app's own
     private(set) var screenshots: [ID: NSImage] = [:]
@@ -293,9 +308,20 @@ final class Addons {
             Self.apply(own, staged: false)
         }
         Self.applyStored()
-        if !AppStorageLocation.isTestRun { Self.migrate(existing: !Onboarding.isDue) }
-        installed = Self.settled()
-        check()
+        // tools/upgrade-lab.sh's launches migrate too
+        if !AppStorageLocation.isTestRun || ProcessInfo.processInfo.environment["ARTEMIS_SELFTEST"]?.hasPrefix("upgrade") == true {
+            Self.migrate(existing: !Onboarding.isDue)
+        }
+        let added = Self.added
+        installing = added
+        settling = Task.immediate {
+            let settled = await Self.settled()
+            installing.subtract(added)
+            for id in added {
+                if dropped.remove(id) != nil { uninstall(id) } else if settled.contains(id) { installed.insert(id); changed(id) }
+            }
+            check()
+        }
         Task(priority: .utility) { await loadScreenshots() }
     }
 
@@ -365,11 +391,11 @@ final class Addons {
     }
 
     /// the added add-ons whose files check out and whose plug-ins load; what an interrupted install or an old pin left goes
-    static func settled() -> Set<ID> {
+    static func settled() async -> Set<ID> {
         for id in ID.allCases {
             if added.contains(id) { sweep(id) } else { try? FileManager.default.removeItem(at: folder(id)) }
         }
-        return added.filter { verifiedAndLoaded($0) }
+        return await verifiedAndLoaded(added)
     }
 
     static var added: Set<ID> {
@@ -382,15 +408,20 @@ final class Addons {
     static func migrate(existing: Bool) {
         let defaults = UserDefaults.standard
         if !defaults.bool(forKey: migratedKey) {
+            if existing {
+                added.formUnion([.devTools, .capture])
+                if BoostInjection.trustEarlier() { added.insert(.boosts) }
+            }
+            // its init carries 1.1's list switches over while this mark is unset
+            _ = ContentBlocker.shared
             defaults.set(true, forKey: migratedKey)
-            if existing { added.insert(.devTools) }
         }
         guard !defaults.bool(forKey: builtInMigratedKey) else { return }
-        defaults.set(true, forKey: builtInMigratedKey)
         let own = Bundle.main.bundleIdentifier.flatMap(defaults.persistentDomain(forName:)) ?? [:]
         if (IntelligenceKeys.all + ["intelligenceEnabled"]).contains(where: { own[$0] as? Bool == true }) || !IntelligenceEngine.all.isEmpty { added.insert(.intelligence) }
         if defaults.bool(forKey: AgentTask.enabledKey) || defaults.bool(forKey: AgentBridge.enabledKey) { added.insert(.agent) }
         if !WebApps.shared.apps.isEmpty { added.insert(.webApps) }
+        defaults.set(true, forKey: builtInMigratedKey)
     }
 
     /// the last catalogue fetched, when it is signed, newer than the one applied and no older than any seen; before it,
@@ -520,17 +551,17 @@ final class Addons {
         hooks[id, default: []].append(hook)
     }
 
-    static func folder(_ id: ID) -> URL {
+    nonisolated static func folder(_ id: ID) -> URL {
         AppStorageLocation.directory.appending(path: "Addons/\(id.rawValue)", directoryHint: .isDirectory)
     }
 
     /// each pinned file has a folder named after its pin, so two builds sit side by side
-    static func file(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> URL {
+    nonisolated static func file(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> URL {
         folder(id).appending(path: "\((entry.cdhash ?? entry.sha256).prefix(8))/\(name)")
     }
 
     /// "<stem>.zip" unpacks to "<stem>.bundle"
-    static func bundle(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> URL {
+    nonisolated static func bundle(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> URL {
         file(id, name, entry).deletingPathExtension().appendingPathExtension("bundle")
     }
 
@@ -542,23 +573,47 @@ final class Addons {
         return data
     }
 
-    private static func present(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> Bool {
+    nonisolated private static func present(_ id: ID, _ name: String, _ entry: AddonDownload.Entry) -> Bool {
         if let cdhash = entry.cdhash { return AddonPlugins.valid(bundle(id, name, entry), cdhash: cdhash) }
         return (try? Data(contentsOf: file(id, name, entry))).map(entry.matches) == true
     }
 
-    private static func verified(_ id: ID) -> Bool {
-        guard let files = manifest[id] else { return id.isBuiltIn }
+    /// every file of `id`'s pins is on disk and matches, checked off the main thread
+    @concurrent private static func verified(_ id: ID, _ files: [String: AddonDownload.Entry]?) async -> Bool {
+        guard let files else { return id.isBuiltIn }
         return !files.isEmpty && files.allSatisfy { present(id, $0.key, $0.value) }
     }
 
-    /// `verified`, with each plug-in's signature checked once, after every other file and right before any loads
-    private static func verifiedAndLoaded(_ id: ID) -> Bool {
-        guard let files = manifest[id] else { return id.isBuiltIn }
-        let plugins = files.compactMap { name, entry in entry.cdhash.map { (bundle(id, name, entry), $0) } }
-        return !files.isEmpty && files.allSatisfy { $0.value.cdhash != nil || present(id, $0.key, $0.value) }
-            && plugins.allSatisfy { AddonPlugins.valid($0.0, cdhash: $0.1) }
-            && plugins.allSatisfy { AddonPlugins.shared.load(id, $0.0, cdhash: $0.1) }
+    /// those of `ids` that are `verified` and whose plug-ins start, each checked and mapped off the main thread
+    private static func verifiedAndLoaded(_ ids: Set<ID>) async -> Set<ID> {
+        let pins = ids.map { id in
+            (id, manifest[id], (manifest[id] ?? [:]).compactMap { name, entry in entry.cdhash.map { (bundle(id, name, entry), $0) } })
+        }.filter { id, _, plugins in plugins.allSatisfy { AddonPlugins.shared.loadable(id, cdhash: $0.1) } }
+        let mapped = await mapped(pins)
+        return Set(pins.compactMap { id, _, plugins in
+            guard let codes = mapped[id] else { return nil }
+            return zip(plugins, codes).allSatisfy { AddonPlugins.shared.load(id, $1, cdhash: $0.1) } ? id : nil
+        })
+    }
+
+    /// the code of each that is `verified`, with each plug-in's signature checked once, after every other file
+    /// and right before it is mapped
+    @concurrent private static func mapped(
+        _ pins: [(ID, [String: AddonDownload.Entry]?, [(URL, String)])]
+    ) async -> [ID: [AddonPlugins.Code]] {
+        var mapped: [ID: [AddonPlugins.Code]] = [:]
+        for (id, files, plugins) in pins {
+            guard let files else {
+                if id.isBuiltIn { mapped[id] = [] }
+                continue
+            }
+            guard !files.isEmpty, files.allSatisfy({ $0.value.cdhash != nil || present(id, $0.key, $0.value) }),
+                plugins.allSatisfy({ AddonPlugins.valid($0.0, cdhash: $0.1) })
+            else { continue }
+            let codes = plugins.compactMap { AddonPlugins.map($0.0) }
+            if codes.count == plugins.count { mapped[id] = codes }
+        }
+        return mapped
     }
 
     /// drops every folder of `id` that no current or pending pin names
@@ -572,7 +627,9 @@ final class Addons {
 
     /// nil once every file of `files` is on disk. each is fetched, unpacked and checked in a folder of its own
     /// and only then takes its place
-    private static func download(_ id: ID, _ files: [String: AddonDownload.Entry]) async -> AddonDownload.Failure? {
+    @concurrent private static func download(
+        _ id: ID, _ files: [String: AddonDownload.Entry], from base: URL, within patience: Duration
+    ) async -> AddonDownload.Failure? {
         for (name, entry) in files where !present(id, name, entry) {
             let file = URL(fileURLWithPath: name)
             let served = "\(file.deletingPathExtension().lastPathComponent)-\(entry.sha256.prefix(8)).\(file.pathExtension)"
@@ -585,14 +642,17 @@ final class Addons {
             if let cdhash = entry.cdhash {
                 let zip = ready
                 ready = staging.appending(path: bundle(id, name, entry).lastPathComponent)
-                guard await AddonDownload.unzip(zip, root: ready.lastPathComponent), AddonPlugins.valid(ready, cdhash: cdhash, revocation: !source.isFileURL)
-                else { return .refused }
+                if let failure = await AddonDownload.unzip(zip, root: ready.lastPathComponent) { return failure }
+                guard AddonPlugins.valid(ready, cdhash: cdhash, revocation: !source.isFileURL) else { return .refused }
             }
             let home = Self.file(id, name, entry).deletingLastPathComponent()
             try? FileManager.default.removeItem(at: home)
-            guard (try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)) != nil,
-                (try? FileManager.default.moveItem(at: ready, to: home.appending(path: ready.lastPathComponent))) != nil
-            else { return .unreachable }
+            do {
+                try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+                try FileManager.default.moveItem(at: ready, to: home.appending(path: ready.lastPathComponent))
+            } catch {
+                return .unsaved(error)
+            }
         }
         return nil
     }
@@ -609,7 +669,8 @@ final class Addons {
     /// re-checks every added add-on and re-fetches those whose files no longer match, as after an app update
     func update() async {
         if Self.added.contains(where: { !$0.isBuiltIn }) { await refreshCatalogue() }
-        for id in installed where !Self.verified(id) {
+        for id in installed {
+            guard await !Self.verified(id, Self.manifest[id]), installed.contains(id) else { continue }
             installed.remove(id)
             AddonPlugins.shared.stop(id)
             changed(id)
@@ -641,16 +702,18 @@ final class Addons {
 
     /// drops `id`'s failure once it has been seen
     func forgive(_ id: ID) {
-        failed.remove(id)
-        refused.remove(id)
+        failed[id] = nil
     }
 
     /// why `id`'s last install or update failed, for the person
     func failure(_ id: ID) -> String? {
-        guard failed.contains(id) else { return nil }
-        return refused.contains(id)
-            ? "The download didn't pass its check, so it wasn't used. Try again later."
-            : "Couldn't download it. Check your connection and try again."
+        switch failed[id] {
+        case nil: nil
+        case .unreachable: "Couldn't download it. Check your connection and try again."
+        case .refused: "The download didn't pass its check, so it wasn't used. Try again later."
+        case .unsaved(let reason): reason
+        case .unopened: "It was downloaded but couldn't be opened. Reopen Artemis and try again."
+        }
     }
 
     /// pending pins take over once their files are on disk; a pending build that can't be fetched leaves the current one in use
@@ -658,19 +721,23 @@ final class Addons {
         guard !installing.contains(id) else { return false }
         installing.insert(id)
         forgive(id)
-        if let next = Self.pending[id], await Self.download(id, next) == nil, Self.pending[id] == next, Self.usable(id, next) {
+        if let next = Self.pending[id], await Self.download(id, next, from: Self.base, within: Self.patience) == nil,
+            Self.pending[id] == next, Self.usable(id, next)
+        {
             (Self.manifest[id], Self.pending[id]) = (next, nil)
         }
-        let failure = await Self.download(id, Self.manifest[id] ?? [:])
+        let pins = Self.manifest[id] ?? [:]
+        let failure = pins.isEmpty && !id.isBuiltIn ? .unreachable : await Self.download(id, pins, from: Self.base, within: Self.patience)
+        var loaded = false
+        if failure == nil, !dropped.contains(id) { loaded = await Self.verifiedAndLoaded([id]) == [id] }
         installing.remove(id)
         if dropped.remove(id) != nil {
             uninstall(id)
             return false
         }
-        guard failure == nil, Self.verifiedAndLoaded(id) else {
+        guard loaded else {
             if !Self.added.contains(id) { try? FileManager.default.removeItem(at: Self.folder(id)) }
-            failed.insert(id)
-            if failure != .unreachable { refused.insert(id) }
+            failed[id] = failure ?? .unopened
             return false
         }
         Self.sweep(id)

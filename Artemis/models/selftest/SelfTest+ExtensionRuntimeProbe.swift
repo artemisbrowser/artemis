@@ -484,6 +484,7 @@ extension SelfTest {
         }
         await recordStoppedWorkerRelaunch()
         await recordUpdateDuringRelaunch()
+        await recordNotificationWake()
     }
 }
 #endif

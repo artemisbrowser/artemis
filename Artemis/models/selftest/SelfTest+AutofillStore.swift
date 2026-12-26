@@ -127,6 +127,7 @@ extension SelfTest {
         }
         burner.windowWillClose()
         let tab = manager.newTab(url: nil, select: false)
+        await loadAutofill(tab, "<html></html>", at: "https://shop.autofill.example/")
         Autofill.shared.learn(body, origin: "https://shop.autofill.example", in: tab)
         let offer = tab.autofillOffer
         record(
@@ -174,6 +175,53 @@ extension SelfTest {
             "autofill: a card whose number fails to save keeps its security code as it was, and a new one leaves none behind",
             clearedFailed && stillCoded && freshFailed && orphans.isEmpty, "\(clearedFailed) \(stillCoded) \(freshFailed) \(orphans)")
 
+        // the save prompt while the Keychain refuses, then while the file can't be read
+        AutofillStore.shared = refused
+        let asking = manager.newTab(url: nil, select: false)
+        await loadAutofill(asking, "<html></html>", at: "https://shop.autofill.example/")
+        Autofill.shared.learn(body, origin: "https://shop.autofill.example", in: asking)
+        let asked = asking.autofillOffer?.card != nil && asking.autofillOffer?.address != nil
+        await Autofill.shared.accept(in: asking)
+        let stillAsking = asking.autofillOffer?.card != nil && asking.autofillOffer?.number == "5555555555554444"
+        let addressOnce = asking.autofillOffer?.address == nil && refused.addresses.count == 1
+        refusing.refusesNumbers = false
+        await Autofill.shared.accept(in: asking)
+        record(
+            "autofill: Save keeps asking about a card the Keychain refused, and saves it once it is taken",
+            asked && stillAsking && addressOnce && asking.autofillOffer == nil
+                && refused.card(numbered: "5555555555554444", in: asking.loginProfile) != nil && refused.addresses.count == 1,
+            "asked \(asked), still \(stillAsking), addresses \(refused.addresses.count)")
+        let moved = refused.addresses.first.map { old in
+            var new = old
+            new.city = "Alexandria"
+            return new
+        }
+        asking.autofillOffer = AutofillOffer()
+        asking.autofillOffer?.address = moved
+        asking.autofillOffer?.updatesAddress = true
+        AppStorageLocation.enqueueDurableNow {
+            AppStorageLocation.writeFailure = { $0 == refusingFile ? CocoaError(.fileWriteOutOfSpace) : nil }
+        }
+        await Autofill.shared.accept(in: asking)
+        let unsaved = asking.autofillOffer?.address == moved && refused.addresses.map(\.city) == ["Arlington"]
+        AppStorageLocation.enqueueDurableNow { AppStorageLocation.writeFailure = nil }
+        await Autofill.shared.accept(in: asking)
+        let reread = AutofillStore(file: refusingFile, vault: CardVault(put: { _, _ in true }, read: { _ in nil }, delete: { _ in }))
+        record(
+            "autofill: Save keeps asking about an address the disk refused, changes nothing until then, and saves it once it lands",
+            moved != nil && unsaved && asking.autofillOffer == nil && reread.addresses.map(\.city) == ["Alexandria"],
+            "unsaved \(unsaved), on disk \(reread.addresses.map(\.city))")
+        let brokenFile = FileManager.default.temporaryDirectory.appendingPathComponent("autofill-broken-\(UUID().uuidString).json")
+        defer { AppStorageLocation.discardUnreadable(of: brokenFile) }
+        try? Data("not json".utf8).write(to: brokenFile)
+        AutofillStore.shared = AutofillStore(file: brokenFile, vault: CardVault(put: { _, _ in true }, read: { _ in nil }, delete: { _ in }))
+        Autofill.shared.learn(body, origin: "https://shop.autofill.example", in: asking)
+        record(
+            "autofill: nothing offers to save while the saved addresses and cards can't be read",
+            AutofillStore.shared.isUnreadable && asking.autofillOffer == nil)
+        AutofillStore.shared = store
+        manager.close(asking)
+
         let items = Items()
         let codesFile = FileManager.default.temporaryDirectory.appendingPathComponent("autofill-codes-\(UUID().uuidString).json")
         defer { for suffix in ["", ".bak"] { try? FileManager.default.removeItem(atPath: codesFile.path + suffix) } }
@@ -213,6 +261,257 @@ extension SelfTest {
                 "autofill: deleting a card removes its number and security code from the keychain",
                 items.items.isEmpty, "\(items.items.keys.sorted())")
         }
+    }
+
+    /// `sheetfit`: Settings' two editors open as tall as their rows right after the Settings window changes height, which
+    /// is when AppKit offers a sheet 32 pt more, and their rows still scroll in a sheet with less room
+    static func testSheetFit(manager: TabManager) async {
+        let (store, restore) = scratchAutofill()
+        OwnerUnlock.check = { _ in true }
+        var settings: NSWindow? { NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true } }
+        let paneBefore = UserDefaults.standard.string(forKey: SettingsView.paneKey)
+        defer {
+            settings?.attachedSheet.map { settings?.endSheet($0) }
+            UserDefaults.standard.set(paneBefore, forKey: SettingsView.paneKey)
+            settings?.close()
+            restore()
+        }
+        func scroll(in view: NSView?) -> NSScrollView? {
+            (view as? NSScrollView) ?? view?.subviews.lazy.compactMap { scroll(in: $0) }.first
+        }
+        /// the form's height past its rows
+        func gap(_ sheet: NSWindow?) -> CGFloat? {
+            scroll(in: sheet?.contentView).flatMap { form in form.documentView.map { form.contentView.bounds.height - $0.frame.height } }
+        }
+        func check(_ name: String) async {
+            ProfilesNavigator.show(.autofill, for: manager.currentProfile.id)
+            await settle(.seconds(10)) { labelled("Edit", in: settings) != nil }
+            guard let pane = settings else { return record("sheet fit: \(name) opens", false, "no Settings") }
+            let frame = pane.frame
+            var gaps: [CGFloat] = [], squeezed: CGFloat?, resizes = 0
+            // no step is 0: SwiftUI may put the window back to its own height between openings
+            for step in [40.0, 80, 60] {
+                let height = pane.frame.height
+                pane.setFrame(NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: frame.height + step), display: true)
+                if pane.frame.height != height { resizes += 1 }
+                _ = await tapLabelled("Edit", in: pane)
+                await settle(.seconds(5)) { gap(pane.attachedSheet) != nil }
+                // the sheet takes its last size as it finishes sliding in
+                try? await Task.sleep(for: .seconds(1))
+                gap(pane.attachedSheet).map { gaps.append($0) }
+                if gaps.count == 3, let sheet = pane.attachedSheet {
+                    sheet.setContentSize(NSSize(width: sheet.frame.width, height: sheet.frame.height - 120))
+                    try? await Task.sleep(for: .milliseconds(300))
+                    squeezed = gap(sheet)
+                }
+                _ = await tapLabelled("Cancel", in: pane.attachedSheet)
+                await settle(.seconds(5)) { pane.attachedSheet == nil }
+            }
+            record(
+                "sheet fit: \(name) opens as tall as its rows after Settings changes height",
+                resizes == 3 && gaps.count == 3 && gaps.allSatisfy { abs($0) <= 2 }, "resizes \(resizes), pt past the rows \(gaps)")
+            record(
+                "sheet fit: \(name) scrolls its rows in a sheet with less room", squeezed.map { $0 < -60 } == true,
+                "pt past the rows \(squeezed.map { "\($0)" } ?? "none")")
+        }
+        var address = SavedAddress()
+        (address.givenName, address.street, address.city, address.country) = ("Ada", "1 Example Street", "London", "GB")
+        store.save(address)
+        await check("an address")
+        store.delete(address)
+        let card = SavedCard(holder: "Ada Lovelace", expiryMonth: 4, expiryYear: 2029, brand: .visa, last4: "4242")
+        _ = store.save(card, number: "4242424242424242", code: "123")
+        await check("a card")
+    }
+
+    /// a vault in memory whose every access can be slowed, held or refused
+    final class SlowVault: @unchecked Sendable {
+        private struct State {
+            var items: [String: Data] = [:]
+            var delay = 0.0, isHeld = false, refuses = false, started = 0, onMain = 0
+        }
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        var delay: Double { get { state.withLock { $0.delay } } set { state.withLock { $0.delay = newValue } } }
+        /// while true, an access that has begun waits, for 10 s at most; never save or read on the main thread meanwhile
+        var isHeld: Bool { get { state.withLock { $0.isHeld } } set { state.withLock { ($0.isHeld, $0.started) = (newValue, 0) } } }
+        var refuses: Bool { get { state.withLock { $0.refuses } } set { state.withLock { $0.refuses = newValue } } }
+        /// accesses begun since `isHeld` was last set
+        var started: Int { state.withLock { $0.started } }
+        /// accesses that ran on the main thread
+        var onMain: Int { get { state.withLock { $0.onMain } } set { state.withLock { $0.onMain = newValue } } }
+        var items: [String: Data] { state.withLock { $0.items } }
+
+        private func access<T: Sendable>(_ body: @Sendable (inout [String: Data], _ refuses: Bool) -> T) -> T {
+            let isMain = Thread.isMainThread
+            state.withLock {
+                $0.started += 1
+                if isMain { $0.onMain += 1 }
+            }
+            let limit = ContinuousClock.now + .seconds(10)
+            while isHeld, ContinuousClock.now < limit { usleep(2000) }
+            Thread.sleep(forTimeInterval: delay)
+            return state.withLock { body(&$0.items, $0.refuses) }
+        }
+
+        var vault: CardVault {
+            CardVault(
+                put: { key, data in self.access { items, refuses in if !refuses { items[key] = data }; return !refuses } },
+                read: { key in self.access { items, _ in items[key] } },
+                delete: { key in self.access { items, _ in items[key] = nil } },
+                putAll: { new in
+                    self.access { items, refuses in
+                        if !refuses { for (key, data) in new { items[key] = data } }
+                        return !refuses
+                    }
+                })
+        }
+    }
+
+    /// card saves and reads off the main thread: their order, and what changes while one is under way
+    static func testCardSaves(manager: TabManager) async {
+        let (_, restore) = scratchAutofill()
+        let vault = SlowVault()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("card-saves-\(UUID().uuidString).json")
+        let store = AutofillStore(file: file, vault: vault.vault)
+        AutofillStore.shared = store
+        let tab = manager.newTab(url: nil, select: false)
+        defer {
+            vault.isHeld = false
+            manager.close(tab)
+            restore()
+            store.saveNow(keepsBackup: false)
+            for suffix in ["", ".bak"] { try? FileManager.default.removeItem(atPath: file.path + suffix) }
+        }
+        let card = SavedCard(holder: "Ada Lovelace", expiryMonth: 4, expiryYear: 2029, brand: .other, last4: "")
+        func row(_ card: SavedCard) -> SavedCard? { store.cards.first { $0.id == card.id } }
+
+        vault.isHeld = true
+        var renamed = card
+        renamed.holder = "Ada King"
+        let first = Task { await store.saveInBackground(card, number: "4242 4242 4242 4242", code: "737") }
+        let second = Task { await store.saveInBackground(renamed, number: "5555 5555 5555 4444", code: "111") }
+        await settle { vault.started > 0 }
+        let early = row(card) != nil
+        vault.isHeld = false
+        let (firstKept, secondKept) = (await first.value, await second.value)
+        let last = await store.secrets(for: card, withCode: true)
+        record(
+            "card saves: two saves of one card land in order, and no row shows before the Keychain kept it",
+            !early && firstKept && secondKept && store.cards.count == 1 && row(card)?.holder == "Ada King" && row(card)?.last4 == "4444"
+                && last == ("5555555555554444", "111"), "early \(early) \(firstKept) \(secondKept) \(last)")
+
+        vault.refuses = true
+        let refused = await store.saveInBackground(card, number: "4242 4242 4242 4242", code: "")
+        vault.refuses = false
+        let after = await store.secrets(for: card, withCode: true)
+        record(
+            "card saves: a refused save says so and leaves the card, its number and its code as they were",
+            !refused && row(card)?.holder == "Ada King" && row(card)?.last4 == "4444" && after == ("5555555555554444", "111"),
+            "\(refused) \(after)")
+
+        vault.isHeld = true
+        let doomed = SavedCard(holder: "Doomed", expiryMonth: 5, expiryYear: 2030, brand: .other, last4: "")
+        let saving = Task { await store.saveInBackground(doomed, number: "4111 1111 1111 1111", code: "222") }
+        await settle { vault.started > 0 }
+        store.delete(doomed)
+        vault.isHeld = false
+        let revived = await saving.value
+        store.saveNow()
+        record(
+            "card saves: a card deleted while it was being saved stays deleted, its number and code with it",
+            !revived && row(doomed) == nil && !vault.items.keys.contains { $0.hasPrefix(doomed.id.uuidString) }, "\(revived)")
+
+        vault.isHeld = true
+        let late = SavedCard(holder: "Late", expiryMonth: 6, expiryYear: 2031, brand: .other, last4: "")
+        let quitting = Task { await store.saveInBackground(late, number: "4111 1111 1111 1111") }
+        await settle { vault.started > 0 }
+        vault.delay = 0.1
+        vault.isHeld = false
+        store.saveNow()
+        vault.delay = 0
+        let onDisk = AutofillStore(file: file, vault: vault.vault).cards.first { $0.id == late.id }?.last4
+        _ = await quitting.value
+        record("card saves: a save under way at quit is on disk before the quit goes on", onDisk == "1111", onDisk ?? "none")
+
+        func offer(_ number: String) -> AutofillOffer {
+            var offer = AutofillOffer(shown: true)
+            offer.card = SavedCard(holder: "Grace Hopper", expiryMonth: 7, expiryYear: 2030, brand: CardBrand(number: number), last4: String(number.suffix(4)))
+            offer.number = number
+            return offer
+        }
+        /// answers Save on a new prompt and runs `meanwhile` while the Keychain is still busy
+        func accept(refusing: Bool, _ meanwhile: () -> Void) async -> (asked: AutofillOffer, refusal: Autofill.Refusal?) {
+            let asked = offer("5555555555554444")
+            tab.autofillOffer = asked
+            vault.isHeld = true
+            vault.refuses = refusing
+            let answer = Task { await Autofill.shared.accept(in: tab) }
+            await settle { vault.started > 0 }
+            meanwhile()
+            vault.isHeld = false
+            let refusal = await answer.value
+            vault.refuses = false
+            return (asked, refusal)
+        }
+        var wasSaving = false, wasEarly = false
+        let kept = await accept(refusing: false) {
+            wasSaving = tab.autofillOffer?.isSaving == true
+            wasEarly = tab.autofillOffer?.card.flatMap(row) != nil
+        }
+        record(
+            "card saves: the prompt stays open until the Keychain has kept the card, then goes",
+            wasSaving && !wasEarly && kept.refusal == nil && tab.autofillOffer == nil && kept.asked.card.flatMap(row) != nil,
+            "saving \(wasSaving) early \(wasEarly)")
+        let failed = await accept(refusing: true) {}
+        record(
+            "card saves: a refused card leaves the prompt up, saying so, with the number to try again",
+            failed.refusal == .card && tab.autofillOffer?.id == failed.asked.id && tab.autofillOffer?.refused == .card
+                && tab.autofillOffer?.isSaving == false && tab.autofillOffer?.number == "5555555555554444"
+                && failed.asked.card.flatMap(row) == nil)
+        let closed = await accept(refusing: true) { tab.autofillOffer = nil }
+        record(
+            "card saves: a card refused after its prompt was gone brings the prompt back to say so",
+            closed.refusal == .card && tab.autofillOffer?.id == closed.asked.id && tab.autofillOffer?.refused == .card
+                && tab.autofillOffer?.shown == false && closed.asked.card.flatMap(row) == nil)
+        let quiet = await accept(refusing: false) { tab.autofillOffer = nil }
+        record(
+            "card saves: a card kept after its prompt was gone is saved and asks nothing more",
+            quiet.refusal == nil && tab.autofillOffer == nil && quiet.asked.card.flatMap(row) != nil)
+        let newer = offer("4242424242424242")
+        _ = await accept(refusing: false) { tab.autofillOffer = newer }
+        record(
+            "card saves: a newer prompt outlasts the save of the one before it",
+            tab.autofillOffer?.id == newer.id && tab.autofillOffer?.isSaving == false)
+        tab.autofillOffer = nil
+
+        /// the longest the main thread went without running a 1 ms tick while `work` ran
+        func stall(_ work: () async -> Void) async -> Int {
+            var longest = Duration.zero, last = ContinuousClock.now
+            let ticks = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(1))
+                    longest = max(longest, last.duration(to: .now))
+                    last = .now
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+            longest = .zero
+            await work()
+            try? await Task.sleep(for: .milliseconds(5))
+            ticks.cancel()
+            return Int(longest / .milliseconds(1))
+        }
+        vault.delay = 0.05
+        let saveBefore = await stall { _ = store.save(card, number: "4242424242424242", code: "737") }
+        let readBefore = await stall { _ = (store.number(for: card), store.securityCode(for: card)) }
+        vault.onMain = 0
+        let saveAfter = await stall { _ = await store.saveInBackground(card, number: "4242424242424242", code: "737") }
+        let readAfter = await stall { _ = await store.secrets(for: card, withCode: true) }
+        vault.delay = 0
+        record(
+            "card saves: neither a save nor a read touches the Keychain on the main thread", vault.onMain == 0,
+            "at 50 ms an access, longest main-thread stall: save \(saveBefore) → \(saveAfter) ms, number and code \(readBefore) → \(readAfter) ms")
     }
 }
 #endif

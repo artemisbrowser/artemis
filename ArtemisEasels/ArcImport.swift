@@ -11,6 +11,8 @@ import CryptoKit
 nonisolated enum ArcImport {
     private static let maxEasels = 2000
     private static let maxFile = 64 << 20
+    /// characters an imported text keeps
+    private static let maxText = 100_000
     /// one import at a time, so a second import of the same export finds the first one's easels
     static let queue = DispatchQueue(label: "easels.arc-import", qos: .userInitiated)
 
@@ -77,8 +79,8 @@ nonisolated enum ArcImport {
                 budget -= (try? assets.appendingPathComponent(stored.asset).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 return stored.asset
             }
-            let title = plain(json["title"] as? String ?? "", 200).trimmingCharacters(in: .whitespacesAndNewlines)
-            var file = EaselFile(name: title.isEmpty ? plain(easel.name, 200) : title)
+            let title = EaselItem.plain(json["title"] as? String ?? "", 200).trimmingCharacters(in: .whitespacesAndNewlines)
+            var file = EaselFile(name: title.isEmpty ? EaselItem.plain(easel.name, 200) : title)
             file.arc = key
             let before = (result.skipped, result.leftOut)
             var videos: [URL] = []
@@ -159,16 +161,7 @@ nonisolated enum ArcImport {
     /// why an Arc object stayed out, as the plural phrase an import summary lists
     private struct Skip: Error { let reason: String }
 
-    /// `text` without control characters, line breaks or bidi marks, at most `limit` scalars
-    private static func plain(_ text: String, _ limit: Int) -> String {
-        let hidden: Set<Unicode.GeneralCategory> = [.control, .lineSeparator, .paragraphSeparator]
-        let marks: [ClosedRange<UInt32>] = [0x061C...0x061C, 0x200E...0x200F, 0x202A...0x202E, 0x2066...0x2069]
-        return String(String.UnicodeScalarView(text.unicodeScalars.lazy.filter { scalar in
-            !hidden.contains(scalar.properties.generalCategory) && !marks.contains { $0.contains(scalar.value) }
-        }.prefix(limit)))
-    }
-
-    private static func quoted(_ name: String) -> String { "“\(plain(name, 60))”" }
+    private static func quoted(_ name: String) -> String { "“\(EaselItem.plain(name, 60))”" }
 
     /// `lost` names a part of the object that couldn't come with it
     private static func item(
@@ -189,7 +182,7 @@ nonisolated enum ArcImport {
             let style = content["paragraphStyle"] as? String
             let size: EaselItem.TextSize = ["ultra", "h0", "h1"].contains(style) ? .title : style == "h2" ? .heading : .body
             if let font = content["fontFamily"] as? String, font != "clean" { lost("text fonts") }
-            return .text(string, size: size, at: frame.origin, width: max(frame.width, 40))
+            return .text(String(string.prefix(maxText)), size: size, at: frame.origin, width: max(frame.width, 40))
         case "richText":
             guard let string = content["text"] as? String, !string.isEmpty else { throw Skip(reason: "empty texts") }
             let formats = content["formats"] as? [[String: Any]] ?? []
@@ -201,7 +194,7 @@ nonisolated enum ArcImport {
                 if headings.contains(type) { return format["location"] as? Int == 0 && type == lead ? nil : "headings inside text" }
                 return styles[type].map { "\($0) words" } ?? (type == "link" ? "links inside text" : type.hasSuffix("List") ? "lists" : "\(quoted(type)) text formatting")
             }).forEach(lost)
-            return .text(string, size: lead == "h1" ? .title : ["h2", "h3"].contains(lead) ? .heading : .body, at: frame.origin, width: max(frame.width, 40))
+            return .text(String(string.prefix(maxText)), size: lead == "h1" ? .title : ["h2", "h3"].contains(lead) ? .heading : .body, at: frame.origin, width: max(frame.width, 40))
         case "image":
             guard let asset = picture(content) else { throw Skip(reason: "pictures missing from the export or unreadable") }
             if content["altText"] as? String ?? "" != "" { lost("picture descriptions") }
@@ -217,7 +210,9 @@ nonisolated enum ArcImport {
             }
             if url == nil, content["url"] != nil { lost("capture pages that aren't web addresses") }
             if (content["image"] as? [String: Any])?["altText"] as? String ?? "" != "" { lost("picture descriptions") }
-            return EaselItem(kind: EaselItem.Kind.image.rawValue, frame: frame, asset: asset, url: url, title: content["title"] as? String)
+            return EaselItem(
+                kind: EaselItem.Kind.image.rawValue, frame: frame, asset: asset, url: url,
+                title: (content["title"] as? String).map { EaselItem.plain($0, EaselItem.maxTitle) })
         case "link":
             guard let url = web("source") else { throw Skip(reason: "links that aren't web addresses") }
             var link = EaselItem.link(url, title: content["title"] as? String, at: frame.origin)

@@ -7,8 +7,10 @@ struct AboutSettings: View {
     @Environment(TabManager.self) private var tabManager
     @AppStorage(Updates.channelKey) private var updateChannel = "release"
     @AppStorage(Reports.enabledKey) private var sendsErrorReports = false
+    @AppStorage(ActiveCount.enabledKey) private var countsThisMac = false
     @AppStorage(AppIconChoice.storageKey) private var iconRaw = AppIconChoice.bundled.rawValue
     @AppStorage(WhatsNew.enabledKey) private var showsWhatsNew = true
+    @State private var acknowledging = false
 
     static var version: String {
         "Version \(Updates.running) (\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"))"
@@ -73,16 +75,16 @@ struct AboutSettings: View {
                     let flow = Updates.shared.flow
                     SettingsPlainRow(title: "Artemis \(Updates.running)") {
                         Group {
-                            if case .failed(let why) = flow { Text(why) } else if let title = flow.title { Text(title) }
+                            switch flow {
+                            case .failed(let why), .misplaced(.outside(let why?)): Text(why)
+                            default: if let title = flow.title { Text(title) }
+                            }
                         }
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        if flow == .misplaced {
-                            InfoButton(
-                                "macOS is running Artemis from a temporary read-only copy, which updates can't replace. Quit Artemis, drag it into Applications, and open it from there.")
-                        }
+                        .lineLimit(4)
+                        if case .misplaced(let place) = flow { InfoButton(place.info) }
                         Button(flow.offer?.title ?? "Check Now") { Updates.shared.act() }
-                            .disabled(flow.isBusy || flow == .misplaced)
+                            .disabled(flow.isBusy || flow.showsPill && flow.offer == nil)
                     }
                     .settingsAnchor(.checkForUpdates)
                 }
@@ -131,7 +133,7 @@ struct AboutSettings: View {
 
             SettingsCard(title: "Privacy") {
                 SettingsPlainRow(
-                    title: "Browsing data", info: "Your browsing data is stored as plain JSON files in one folder on this Mac."
+                    title: "Browsing data", info: "Spaces, tabs and history are files in one folder on this Mac. Cookies and site data are kept by WebKit, passwords in your keychain."
                 ) {
                     Text("Stored on this Mac").foregroundStyle(.secondary)
                     Button("Show in Finder") {
@@ -139,9 +141,8 @@ struct AboutSettings: View {
                     }
                 }
                 .settingsAnchor(.dataFolder)
-                SettingsPlainRow(title: "Usage analytics") {
-                    Text("None").foregroundStyle(.secondary)
-                }
+                SettingsToggle(
+                    title: ActiveCount.title, info: ActiveCount.disclosure, isOn: $countsThisMac.undoable(ActiveCount.title))
                 .settingsAnchor(.usageAnalytics)
                 SettingsPlainRow(title: "Error reports", info: Reports.disclosure) {
                     Text(sendsErrorReports ? "On" : "Off").foregroundStyle(.secondary)
@@ -153,12 +154,12 @@ struct AboutSettings: View {
             SettingsCard(title: "Backup") {
                 SettingsPlainRow(
                     title: "Export",
-                    info: "Spaces, tabs, favourites\(BoostInjection.offered ? ", Boosts" : "") and settings in one file."
+                    info: "Spaces, tabs, favourites, Boosts and some settings in one file."
                 ) {
                     Button("Export Backup…") { Task { await BackupIO.export(from: tabManager) } }
                 }
                 .settingsAnchor(.exportBackup)
-                SettingsPlainRow(title: "Restore", info: "Replaces your spaces and tabs with a backup's.") {
+                SettingsPlainRow(title: "Restore", info: "Replaces your spaces and tabs, and applies the backup's settings.") {
                     Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: tabManager) }
                 }
                 .settingsAnchor(.restoreBackup)
@@ -178,14 +179,23 @@ struct AboutSettings: View {
                     link(
                         "Licence", detail: "GNU General Public License 3.0",
                         "https://github.com/artemisbrowser/artemis/blob/main/LICENSE", id: .licence)
-                    link(
-                        "Acknowledgements", info: "The open source work Artemis builds on.",
-                        "https://github.com/artemisbrowser/artemis/blob/main/THIRD-PARTY-NOTICES.md", id: .acknowledgements)
+                    SettingsPlainRow(title: "Acknowledgements", info: "The people and open source work Artemis builds on.") {
+                        Button { acknowledging = true } label: { Image(systemName: "chevron.right") }
+                            .tooltip("Show Acknowledgements")
+                            .accessibilityLabel("Show Acknowledgements")
+                    }
+                    .settingsAnchor(.acknowledgements)
                     link("Website", detail: "artemisbrowser.app", "https://artemisbrowser.app", id: .website)
                 }
                 Text("Artemis is made by Fin.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
+            }
+        }
+        .sheet(isPresented: $acknowledging) {
+            AcknowledgementsSheet { url in
+                acknowledging = false
+                tabManager.revealTab(tabManager.newTab(url: url))
             }
         }
     }

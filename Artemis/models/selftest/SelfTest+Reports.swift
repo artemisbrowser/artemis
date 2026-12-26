@@ -11,6 +11,7 @@ import Compression
 import CoreLocation
 import CryptoKit
 import JavaScriptCore
+import MetricKit
 import Network
 import os
 import Sparkle
@@ -76,7 +77,7 @@ extension SelfTest {
                 ["binaryName": frame.0, "offsetIntoBinaryTextSegment": frame.1, "subFrames": caller.map { [$0] } ?? []]
             }
             let thread: [String: Any] = ["threadAttributed": true, "callStackRootFrames": [root ?? [:]]]
-            return Reports.innermostFrames(["callStackTree": ["callStacks": [thread]]])
+            return Reports.innermostFrames(["callStackTree": ["callStacks": [thread]]], sampled: false)
         }
         let app = ProcessInfo.processInfo.processName
         let built = frames([(app, 100), (app, 200), ("SwiftUI", 7), ("AppKit", 9)])
@@ -86,6 +87,65 @@ extension SelfTest {
                 && built == frames([(app, 140), ("SwiftUI", 7), ("AppKit", 9)])
                 && built != frames([(app, 100), ("SwiftUI", 8), ("AppKit", 9)]),
             built.joined(separator: "|"))
+
+        final class Thrown: MXCrashDiagnosticObjectiveCExceptionReason {
+            override var exceptionName: String { "NSRangeException" }
+            override var composedMessage: String { "secret page text" }
+        }
+        final class Crash: MXCrashDiagnostic {
+            override var exceptionReason: MXCrashDiagnosticObjectiveCExceptionReason? { Thrown() }
+            override func jsonRepresentation() -> Data {
+                let thrown: [String: Any] = [
+                    "exceptionName": "NSRangeException", "className": "NSException", "exceptionType": "",
+                    "composedMessage": "secret page text", "formatString": "secret %@", "arguments": ["secret page text"],
+                ]
+                let meta: [String: Any] = ["signal": 6, "objectiveCexceptionReason": thrown]
+                return (try? JSONSerialization.data(withJSONObject: ["diagnosticMetaData": meta])) ?? Data()
+            }
+        }
+        let entry = Reports.crashEntry(Crash()).map { String(decoding: $0, as: UTF8.self) } ?? "none"
+        record(
+            "reports: a crash names its exception and leaves out the exception's text",
+            entry.contains("NSRangeException") && entry.contains("NSException") && !entry.contains("secret"), entry)
+
+        final class Deep: MXCrashDiagnostic {
+            override func jsonRepresentation() -> Data {
+                let frames = (0..<600).map { #"{"binaryName":"Deep \"}]","offsetIntoBinaryTextSegment":\#($0),"subFrames":["# }
+                return Data(
+                    (#"{"callStackTree":{"callStacks":[{"threadAttributed":true,"callStackRootFrames":["# + frames.joined()
+                        + String(repeating: "]}", count: 600) + "]}]}}").utf8)
+            }
+        }
+        let deep = Reports.crashEntry(Deep())
+        let site = deep.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            .map { Reports.innermostFrames($0["payload"] as Any, sampled: false) }
+        let sendable = deep.map { Reports.crashReports([$0], logged: []).allSatisfy { $0.body != nil } }
+        record(
+            "reports: a crash 600 frames deep is reported, cut at its outer end",
+            site?.first == #"Deep "}]+0"# && sendable == true, "frames \(site?.prefix(2) ?? []), sendable \(sendable ?? false)")
+
+        // a hang, CPU or disk-write tree is sampled and starts at the outermost frame
+        func sampled(hot: String) -> [String] {
+            func chain(_ names: [String], _ samples: Int) -> [String: Any] {
+                names.reversed().reduce(nil as [String: Any]?) { callee, name in
+                    [
+                        "binaryName": name, "offsetIntoBinaryTextSegment": 1, "sampleCount": samples,
+                        "subFrames": callee.map { [$0] } ?? [],
+                    ]
+                } ?? [:]
+            }
+            let root: [String: Any] = [
+                "binaryName": "dyld", "offsetIntoBinaryTextSegment": 5, "sampleCount": 11,
+                "subFrames": [chain([app, "AppKit", "Cold"], 2), chain([app, "AppKit", "SwiftUI", hot], 9)],
+            ]
+            return Reports.innermostFrames(
+                ["callStackTree": ["callStacks": [["callStackRootFrames": [root]]]]], sampled: true)
+        }
+        let hot = sampled(hot: "WebCore")
+        record(
+            "reports: a hang, CPU or disk-write report groups by its heaviest path's innermost frames",
+            hot.first == "WebCore+1" && hot != sampled(hot: "CoreText"),
+            hot.joined(separator: "|"))
 
         func crash(in build: String?, version: String = "0.9.0", bundle: String = "1") -> Data {
             let frame: [String: Any] = [
@@ -202,6 +262,183 @@ extension SelfTest {
         record(
             "reports: a long reason is clipped at a whole word before it is redacted",
             long.hasPrefix("SelfTestLong: <url> | "), String(long.prefix(80)))
+        await testErrorReportsStart()
+    }
+
+    /// nothing here reaches the server: the backoff holds every automatic report in the outbox
+    private static func testErrorReportsStart() async {
+        let defaults = UserDefaults.standard, through = "reportErrorsThrough", on = "reportsOnSince"
+        let keys = [Reports.enabledKey, through, on, "reportBackoffUntil"]
+        let prior = keys.map { ($0, defaults.object(forKey: $0)) }
+        defaults.set(Date.distantFuture, forKey: "reportBackoffUntil")
+        let outbox = AppStorageLocation.file("Outbox"), crashes = AppStorageLocation.file("Crashes")
+        let log = AppStorageLocation.file("diagnostics.jsonl"), logged = try? Data(contentsOf: log)
+        // a self-test run logs to memory alone, and the reports read the disk
+        func write(_ events: [(message: String, ago: TimeInterval)]) {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let lines = events.compactMap { message, ago -> Data? in
+                let event = Diagnostics.Event(
+                    t: .now - ago, level: .error, area: "selftest", message: message, sig: message)
+                return (try? encoder.encode(event)).map { $0 + Data("\n".utf8) }
+            }
+            try? lines.reduce(Data(), +).write(to: log)
+        }
+        /// what is waiting in the outbox, then empties it
+        func takeOutbox() -> String {
+            Reports.queued(in: outbox).map { file in
+                defer { try? FileManager.default.removeItem(at: file) }
+                return (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            }.joined()
+        }
+        func turn(_ isOn: Bool) { defaults.set(isOn, forKey: Reports.enabledKey) }
+        func entry(_ summary: String) -> Data {
+            Data(#"{"sig":"\#(summary)","summary":"\#(summary)","payload":{}}"#.utf8)
+        }
+        func wait(_ summary: String, expendable: Bool) {
+            Reports.enqueue(entry(summary), in: crashes, cap: 5, expendable: expendable)
+        }
+        _ = takeOutbox()
+        for file in Reports.queued(in: crashes) { try? FileManager.default.removeItem(at: file) }
+        // already on, with no time stored
+        turn(true)
+        defaults.removeObject(forKey: on)
+        defaults.set(Date.now - 7200, forKey: through)
+        write([("early-error", 10)])
+        wait("kept-hang", expendable: true)
+        Reports.enqueue(Data("queued-earlier".utf8), in: outbox, cap: Reports.outboxCap, expendable: true)
+        Reports.watchSwitch()
+        await Reports.sendErrors()
+        await Reports.sendCrashes(automatic: true)
+        let kept = takeOutbox()
+        record(
+            "reports: found already on, nothing waiting is dropped and errors from before the launch still go",
+            ["queued-earlier", "kept-hang", "early-error"].allSatisfy { kept.contains($0) }, String(kept.prefix(300)))
+        turn(false)
+
+        write([("old-error", 7200)])
+        defaults.removeObject(forKey: through)
+        wait("old-hang", expendable: true)
+        wait("old-crash", expendable: false)
+        turn(true)
+        let left = Reports.queued(in: crashes).compactMap { try? String(contentsOf: $0, encoding: .utf8) }.joined()
+        record(
+            "reports: turning them on drops a waiting hang and keeps a waiting crash",
+            left.contains("old-crash") && !left.contains("old-hang"), left)
+        await Reports.sendErrors()
+        await Reports.sendCrashes(automatic: true)
+        let first = takeOutbox()
+        record(
+            "reports: once on, an automatic crash report leaves out errors logged before",
+            first.contains("old-crash") && !first.contains("old-error"), String(first.prefix(300)))
+
+        // on for two hours, with one error from before and one since
+        write([("old-error", 10800), ("new-error", 1800)])
+        defaults.set(Date.now - 7200, forKey: on)
+        await Reports.sendErrors()
+        let due = takeOutbox()
+        record(
+            "reports: the hourly report holds what was logged since reports were turned on, never before",
+            due.contains("new-error") && !due.contains("old-error"), String(due.prefix(300)))
+
+        defaults.set(Date.now - 7200, forKey: on)
+        defaults.set(Date.now - 7200, forKey: through)
+        Reports.enqueue(Data("queued-before-off".utf8), in: outbox, cap: Reports.outboxCap, expendable: true)
+        let start = Date.now
+        turn(false)
+        turn(true)
+        let restarted = (defaults.object(forKey: on) as? Date).map { $0 >= start } == true
+        await Reports.sendErrors()
+        let after = takeOutbox()
+        record(
+            "reports: off and on again between two passes starts over from the later moment",
+            restarted && after.isEmpty, "restarted \(restarted), outbox \(after.prefix(300))")
+
+        final class Hang: MXHangDiagnostic {
+            override var hangDuration: Measurement<UnitDuration> { .init(value: 3, unit: .seconds) }
+            override func jsonRepresentation() -> Data { Data("{}".utf8) }
+        }
+        final class Crash: MXCrashDiagnostic {
+            var json = "{}"
+            override func jsonRepresentation() -> Data { Data(json.utf8) }
+        }
+        final class Payload: MXDiagnosticPayload {
+            var began = Date.now
+            var crashed: [MXCrashDiagnostic]?
+            override var timeStampBegin: Date { began }
+            override var crashDiagnostics: [MXCrashDiagnostic]? { crashed }
+            override var hangDiagnostics: [MXHangDiagnostic]? { [Hang()] }
+            override var cpuExceptionDiagnostics: [MXCPUExceptionDiagnostic]? { nil }
+            override var diskWriteExceptionDiagnostics: [MXDiskWriteExceptionDiagnostic]? { nil }
+        }
+        func receive(began: Date) {
+            let payload = Payload()
+            payload.began = began
+            CrashCatcher.shared.didReceive([payload])
+        }
+        func deliver(began: Date) async -> Bool {
+            receive(began: began)
+            await settle(.seconds(3)) { !Reports.queued(in: outbox).isEmpty }
+            return takeOutbox().contains("hang:")
+        }
+        let late = await deliver(began: start - 60), fresh = await deliver(began: .now + 1)
+        record(
+            "reports: a hang from before reports were turned on is not sent when it arrives after",
+            !late && fresh, "before \(late), after \(fresh)")
+
+        turn(false)
+        receive(began: .now)
+        wait("declined-crash", expendable: false)
+        let export = FileManager.default.temporaryDirectory.appendingPathComponent("selftest-logs-\(UUID().uuidString).json")
+        _ = await Reports.saveLogs(to: export, diagnostics: [:])
+        let exported = (try? String(contentsOf: export, encoding: .utf8)) ?? ""
+        try? FileManager.default.removeItem(at: export)
+        let carried = Reports.crashReports(
+            Reports.waiting(automatic: false).compactMap { try? Data(contentsOf: $0) }, logged: []
+        ).compactMap { $0.body.map { String(decoding: $0, as: UTF8.self) } }.joined()
+        record(
+            "reports: a hang kept while they are off is in an export and not in what Send carries",
+            exported.contains("hang:") && carried.contains("declined-crash") && !carried.contains("hang:"),
+            "exported \(exported.contains("hang:")), carried \(carried.prefix(300))")
+
+        Reports.answerCrash(.alertThirdButtonReturn)
+        turn(true)
+        await Reports.sendCrashes(automatic: true)
+        let declined = takeOutbox()
+        record(
+            "reports: a crash answered Don’t Send never goes out, even once reports are on",
+            !declined.contains("declined-crash"), String(declined.prefix(300)))
+
+        await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            _ = await Reports.deliver(Data("cancelled-send".utf8), automatic: true)
+        }.value
+        _ = await Reports.deliver(Data("standing-send".utf8), automatic: true)
+        let sends = takeOutbox()
+        record(
+            "reports: a send that was cancelled is not kept for later",
+            !sends.contains("cancelled-send") && sends.contains("standing-send"), String(sends.prefix(300)))
+
+        // reports off, and a crash whose diagnostic can't be read arrives beside a hang, then one that can
+        // stays swapped for the rest of the run: a question still waiting its three seconds must not reach the screen
+        var asked = 0
+        Reports.askCrash = { asked += 1 }
+        turn(false)
+        let unread = Payload(), read = Payload()
+        (unread.crashed, read.crashed) = ([Crash()], [Crash()])
+        (unread.crashed?.first as? Crash)?.json = "["
+        CrashCatcher.shared.didReceive([unread])
+        try? await Task.sleep(for: .seconds(3.5))
+        let early = asked
+        CrashCatcher.shared.didReceive([read])
+        await settle(.seconds(5)) { asked > early }
+        record(
+            "reports: the crash question follows only a crash that left something to send",
+            early == 0 && asked == 1, "\(early) then \(asked)")
+
+        for file in Reports.queued(in: crashes) { try? FileManager.default.removeItem(at: file) }
+        for (key, value) in prior { defaults.set(value, forKey: key) }
+        if let logged { try? logged.write(to: log) } else { try? FileManager.default.removeItem(at: log) }
     }
 }
 #endif

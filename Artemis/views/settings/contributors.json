@@ -1,0 +1,41 @@
+[
+  {
+    "name": "Jordy",
+    "login": "jordylegrand-cpu",
+    "commits": 56,
+    "match": ["891b36e57d9e0402"],
+    "work": [
+      { "what": "A closed window gives back its memory, and Artemis does less work as you move the pointer.", "link": "https://github.com/artemisbrowser/artemis/pull/16" },
+      { "what": "Tabs, icons, web apps and search history are saved reliably, even as you quit.", "link": "https://github.com/artemisbrowser/artemis/pull/15" },
+      { "what": "Extensions keep sign-ins and requests on the sites they belong to.", "link": "https://github.com/artemisbrowser/artemis/pull/14" },
+      { "what": "You can import an Apple Passwords export, with its passkeys, codes and cards.", "link": "https://github.com/artemisbrowser/artemis/pull/13" },
+      { "what": "Saved cards fill from their own popover, with a nickname and an optional security code.", "link": "https://github.com/artemisbrowser/artemis/pull/12" },
+      { "what": "Agents can do far more on a page: cookies, downloads, dialogs, frames, screenshots and PDFs.", "link": "https://github.com/artemisbrowser/artemis/pull/11" }
+    ]
+  },
+  {
+    "name": "René",
+    "login": "diazdesandi",
+    "commits": 3,
+    "match": ["d5ba37c90c7a8ab7"],
+    "work": [
+      { "what": "The sidebar slides away at once when you hide it from the keyboard or a menu.", "link": "https://github.com/artemisbrowser/artemis/pull/7" },
+      { "what": "Scout uses less energy while a page is open in it.", "link": "https://github.com/artemisbrowser/artemis/pull/6" },
+      { "what": "The sidebar does less work as each site's icon arrives.", "link": "https://github.com/artemisbrowser/artemis/pull/5" }
+    ]
+  },
+  {
+    "name": "Abdul Aziz Naufal Ramadhan",
+    "login": "rnaufal32",
+    "commits": 6,
+    "match": ["4e0c1478c67265e9"],
+    "work": [
+      { "what": "Your mouse's side buttons go back and forward." },
+      { "what": "Middle-clicking a tab in the sidebar closes it." },
+      { "what": "Closing a pinned tab's page keeps its title." },
+      { "what": "An option marks sleeping tabs in the sidebar." },
+      { "what": "An option keeps awake pins in view when the pinned section folds." },
+      { "what": "An option lets one tab use a different profile from its space." }
+    ]
+  }
+]

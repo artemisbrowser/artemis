@@ -430,12 +430,10 @@ final class SplitGroup: Identifiable {
     }
 }
 
-/// a pane's frame in the split container's space. `id` is the tab, so the pane
-/// layer's `ForEach` never remounts a pane
-struct PaneFrame: Identifiable, Equatable {
+/// a pane's frame in the split container's space
+struct PaneFrame: Equatable {
     let tab: UUID
     let rect: CGRect
-    var id: UUID { tab }
 }
 
 /// one resizable divider: the node `path` + `boundary` it adjusts, and the

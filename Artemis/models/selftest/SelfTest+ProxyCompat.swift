@@ -10,6 +10,7 @@ import CommonCrypto
 import Compression
 import CoreLocation
 import CryptoKit
+import IOKit.pwr_mgt
 import JavaScriptCore
 import Network
 import os
@@ -183,6 +184,19 @@ extension SelfTest {
                     && bridge.activeProxy(in: Profile.defaultID)?.hasCredentials == false
                     && WKWebsiteDataStore.default().proxyConfigurations.count == 1
             }())
+        // the second launch has only the backup: the first set the damaged file aside
+        let state = AppStorageLocation.file("proxy-state.json")
+        try? Data("{\"mode\":".utf8).write(to: state)
+        let hosts = (0..<2).map { _ in
+            bridge.forgetForTesting(in: Profile.defaultID)
+            bridge.restorePersisted()
+            return bridge.activeProxy(in: Profile.defaultID)?.host ?? "direct"
+        }
+        record("compat: a damaged proxy file restores its backup, at the launch after too",
+            hosts == ["nl-ams.proxy.test", "nl-ams.proxy.test"], "\(hosts)")
+        _ = await bridge.handle([
+            "artemisCompat": "setting.set", "name": "proxy", "value": chromeValue,
+        ], from: "selftest", in: Profile.defaultID)
         _ = await bridge.handle([
             "artemisCompat": "proxy.credentials", "username": "probeuser", "password": "probepass",
         ], from: "selftest", in: Profile.defaultID)
@@ -226,9 +240,15 @@ extension SelfTest {
         record("compat: clear removes the proxy",
             WKWebsiteDataStore.default().proxyConfigurations.isEmpty
                 && bridge.activeProxy(in: Profile.defaultID) == nil)
-        record("compat: clearing forgets the persisted state too",
-            !FileManager.default.fileExists(
-                atPath: AppStorageLocation.file("proxy-state.json").path))
+        let left = ((try? FileManager.default.contentsOfDirectory(atPath: state.deletingLastPathComponent().path)) ?? [])
+            .filter { $0.hasPrefix(state.lastPathComponent) }
+        record("compat: clearing forgets the persisted state too, its backup and damaged copies with it", left.isEmpty, "\(left)")
+        let backup = state.appendingPathExtension("bak")
+        try? JSONSerialization.data(withJSONObject: chromeValue).write(to: backup)
+        bridge.restorePersisted()
+        record("compat: a backup alone, as older builds left a cleared proxy, restores nothing",
+            bridge.activeProxy(in: Profile.defaultID) == nil)
+        try? FileManager.default.removeItem(at: backup)
         // the extension that set it is removed or disabled: Chrome reverts the setting
         _ = await bridge.handle([
             "artemisCompat": "setting.set", "name": "proxy", "value": chromeValue,
@@ -313,6 +333,8 @@ extension SelfTest {
         } else {
             note("compat: skipped the controller-start release — stored extensions were still rehydrating after 10 s")
         }
+
+        await recordFetchBridge()
 
         // the compat channel answers a type only for a caller Chrome would let make it
         let gate = ExtensionAPIBridge.shared
@@ -417,8 +439,9 @@ extension SelfTest {
 
         // a search from an extension of a profile the window isn't in opens in front, in its profile
         if let manager = BrowserWindows.shared.browserScope,
-            let searcher = await throwawayContext(["permissions": ["search"]])
+            let searcher = await throwawayContext(["permissions": ["search"]], running: true)
         {
+            defer { stopThrowaway(searcher) }
             let unspoken = await gate.handle(["artemisCompat": "tts.speak", "text": "a"], for: searcher)
             if let speaker = await throwawayContext(["permissions": ["tts"]]) {
                 let end = await gate.handle(["artemisCompat": "tts.speak", "text": "a"], for: speaker)?["event"] as? String
@@ -427,6 +450,52 @@ extension SelfTest {
                     end == "end" && !voices.isEmpty && unspoken?["event"] == nil,
                     "\(end ?? "nil"), \(voices.count) voices, undeclared \(String(describing: unspoken))")
             }
+            // two probes, one declaring "power": a keep-awake only for a loaded instance that declares it
+            // the plumbing tests run with extensions off; the probes need them on
+            let extensionsWereOn = ExtensionManager.shared.isMasterEnabled
+            ExtensionManager.shared.isMasterEnabled = true
+            var powerProbes: [InstalledExtension] = []
+            for (name, permissions) in [("Artemis Power Probe", ["power"]), ("Artemis Power Probe Bare", [])] {
+                let root = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("selftest-power-\(UUID().uuidString)", isDirectory: true)
+                try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                try? JSONSerialization.data(withJSONObject: [
+                    "manifest_version": 3, "name": name, "version": "1.0", "permissions": permissions,
+                ]).write(to: root.appendingPathComponent("manifest.json"))
+                if let probe = try? await ExtensionManager.shared.installFromDisk(root) {
+                    ExtensionManager.shared.setEnabled(probe, true, in: Profile.defaultID)
+                    powerProbes.append(probe)
+                }
+                try? FileManager.default.removeItem(at: root)
+            }
+            let loaded = { powerProbes.compactMap { $0.contexts[Profile.defaultID] }.filter(\.isLoaded) }
+            for _ in 0..<50 where loaded().count < 2 { try? await Task.sleep(for: .milliseconds(100)) }
+            if loaded().count == 2, let waker = powerProbes[0].contexts[Profile.defaultID],
+                let other = powerProbes[1].contexts[Profile.defaultID]
+            {
+                let ask = { (type: String, level: String, from: WKWebExtensionContext) async -> [String] in
+                    _ = await gate.handle(["artemisCompat": type, "level": level], for: from)
+                    return powerAssertions(named: "Artemis Power Probe")
+                }
+                let undeclared = await ask("power.requestKeepAwake", "display", other)
+                let display = await ask("power.requestKeepAwake", "display", waker)
+                let system = await ask("power.requestKeepAwake", "system", waker)
+                let released = await ask("power.releaseKeepAwake", "", waker)
+                _ = await ask("power.requestKeepAwake", "system", waker)
+                ExtensionManager.shared.setEnabled(powerProbes[0], false, in: Profile.defaultID)
+                for _ in 0..<50 where waker.isLoaded { try? await Task.sleep(for: .milliseconds(100)) }
+                let unloaded = powerAssertions(named: "Artemis Power Probe")
+                let late = await ask("power.requestKeepAwake", "display", waker)
+                record("bridge: chrome.power keeps the Mac awake only for a loaded extension declaring it, one hold each, "
+                    + "replaced by its next, gone on release and unload",
+                    undeclared.isEmpty && display == ["PreventUserIdleDisplaySleep"] && system == ["PreventUserIdleSystemSleep"]
+                        && released.isEmpty && unloaded.isEmpty && !waker.isLoaded && late.isEmpty,
+                    "undeclared \(undeclared), \(display), \(system), released \(released), unloaded \(unloaded), asked after \(late)")
+            } else {
+                record("bridge: the chrome.power probes load", false, "\(powerProbes.count) installed, \(loaded().count) of 2 loaded")
+            }
+            for probe in powerProbes { ExtensionManager.shared.remove(probe) }
+            ExtensionManager.shared.isMasterEnabled = extensionsWereOn
             let engines = await gate.handle(["artemisCompat": "search.engines"], for: searcher)?["engines"] as? [[String: Any]] ?? []
             record("bridge: search.get lists the engines, the profile's own marked the default",
                 engines.count == SearchEngine.allCases.count
@@ -452,17 +521,9 @@ extension SelfTest {
             manager.deleteProfile(work)
         }
 
-        if let writer = await throwawayContext([:]) {
-            let bridge = ExtensionAPIBridge.shared
-            for add in [Int.max, Int.max, -1, -1] {
-                _ = await bridge.handle(["artemisCompat": "rules.writing", "add": add], for: writer)
-            }
-            record("bridge: rules.writing moves one step per message, whatever count an extension sends",
-                !bridge.writesRules(writer))
-        }
-
         // contentSettings: the permission types are the site's own Artemis permissions; the rest refuse a change
-        if let settings = await throwawayContext(["permissions": ["contentSettings"]]) {
+        if let settings = await throwawayContext(["permissions": ["contentSettings"]], running: true) {
+            defer { stopThrowaway(settings) }
             let bridge = ExtensionAPIBridge.shared
             let site = "https://contentsettings.selftest.example"
             let ask = { (body: [String: Any]) in await bridge.handle(body, for: settings) ?? [:] }
@@ -555,7 +616,7 @@ extension SelfTest {
                     nativeCalls.push(msg);
                     return Promise.resolve({ ok: true });
                 }, getURL: (path) => "chrome-extension://self/" + String(path).replace(/^\\//, ""), getManifest: () => ({
-                    permissions: ["proxy", "privacy", "webNavigation", "idle", "notifications"] }) },
+                    permissions: ["proxy", "privacy", "webNavigation", "idle", "notifications", "power"] }) },
                 i18n: { getMessage: (name) => { if (!name) throw new Error("empty"); return name; } },
                 action: { setBadgeText: () => {} },
                 tabs: { query: () => Promise.resolve([{ id: 1, url: "https://a.test/" }]),
@@ -913,7 +974,7 @@ extension SelfTest {
                     + " The 'extensionID' value is invalid, because cross-extension messaging is not supported." };
                     cb(); runtime.lastError = undefined; },
                 getManifest: () => ({ manifest_version: 3,
-                    permissions: ["declarativeContent", "privacy", "system.cpu", "tabs", "webNavigation"] }) };
+                    permissions: ["declarativeContent", "privacy", "system.cpu", "system.display", "system.memory", "tabs", "webNavigation"] }) };
             globalThis.chrome = { runtime,
                 tabs: { get: (id) => Promise.resolve({ id, url: "https://meet.test/x" }), onUpdated: event(),
                     query: () => Promise.resolve([{ id: 4, url: "https://meet.test/x" }, { id: 5, url: "https://other.test/" }]) },
@@ -943,6 +1004,7 @@ extension SelfTest {
                 { id: "b", matches: ["http://localhost:3000/*"] }]);
             chrome.privacy.network.networkPredictionEnabled.get({}, (setting) => { out.prediction = setting.levelOfControl; });
             chrome.tabs.detectLanguage(4, (language) => { out.language = language; });
+            out.system = ["cpu", "display", "memory"].map((key) => typeof (chrome.system[key] || {}).getInfo).join();
             chrome.system.cpu.getInfo().then((cpu) => { out.cpu = cpu.numOfProcessors + cpu.archName; });
             const pages = chrome.declarativeContent;
             pages.onPageChanged.removeRules(undefined, () => pages.onPageChanged.addRules([{
@@ -952,7 +1014,7 @@ extension SelfTest {
         let filled = fills.evaluateScript("JSON.stringify(out)").toString() ?? ""
         record("compat: Chrome's event, messaging, navigation, icon, menu, scripting, privacy, language, system and page-rule gaps are filled",
             filled == #"{"listeners":true,"elsewhere":"Could not establish connection. Receiving end does not exist.","#
-                + #""qualifiers":"link0","frozen":"7true","icon":"tabId,imageData","menu":"ctitle","ported":"a1","prediction":"not_controllable","cpu":"8arm64","language":"fr","shown":"+4"}"#
+                + #""qualifiers":"link0","frozen":"7true","icon":"tabId,imageData","menu":"ctitle","ported":"a1","system":"function,function,function","prediction":"not_controllable","cpu":"8arm64","language":"fr","shown":"+4"}"#
                 && fills.evaluateScript("asked.join(' ')").toString().contains(#""hostEquals":"meet.test""#),
             filled + " " + (fills.evaluateScript("asked.join(' ')").toString() ?? ""))
         // wasm-bindgen's glue and TypeScript's `using` helper, as Bitwarden 2026.11.1 runs them
@@ -1008,7 +1070,6 @@ extension SelfTest {
             globalThis.location = { protocol: "webkit-extension:", href: "webkit-extension://probe/worker.js" };
             globalThis.URL = function (url) {
                 this.protocol = url.split("//")[0]; this.hash = ""; this.href = url; this.origin = url.split("/").slice(0, 3).join("/"); };
-            globalThis.btoa = (binary) => "b64:" + binary;
             globalThis.importScripts = () => {};
             globalThis.chrome = globalThis.browser = { runtime: {
                 sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }),
@@ -1019,19 +1080,21 @@ extension SelfTest {
             globalThis.heard = [];
             globalThis.socket = new WebSocket("wss://push.test/live", "v1");
             socket.onopen = () => { heard.push("open " + socket.readyState + socket.protocol); socket.send("hi"); socket.send(new Uint8Array([65]).buffer); };
-            socket.onmessage = (e) => heard.push("message " + e.data);
+            socket.onmessage = (e) => heard.push("message " + (typeof e.data === "string" ? e.data : new Uint8Array(e.data).join(".")));
             socket.onclose = (e) => heard.push("close " + e.code + e.wasClean + socket.readyState);
             wire.fire({ socket: "open", protocol: "v1" });
             """)
         socketed.evaluateScript("""
             wire.fire({ socket: "message", text: "yo" });
+            socket.binaryType = "arraybuffer";
+            wire.fire({ socket: "message", base64: "AP/DKA==" });
             socket.close(3001, "bye");
             wire.fire({ socket: "close", code: 3001, reason: "bye", clean: true });
             """)
         let socket = socketed.evaluateScript("heard.join() + ' ' + posted.join(' ')").toString() ?? ""
         record("compat: a service worker's WebSocket rides a native port, text and binary, to a clean close",
-            socket == #"open 1v1,message yo,close 3001true3 {"event":"socket.open","url":"wss://push.test/live","protocols":["v1"]} "#
-                + #"{"text":"hi"} {"base64":"b64:A"} {"close":{"code":3001,"reason":"bye"}}"#,
+            socket == #"open 1v1,message yo,message 0.255.195.40,close 3001true3 {"event":"socket.open","url":"wss://push.test/live","protocols":["v1"]} "#
+                + #"{"text":"hi"} {"base64":"QQ=="} {"close":{"code":3001,"reason":"bye"}}"#,
             socket)
         let redeclared = JSContext()!
         redeclared.evaluateScript("""
@@ -1122,6 +1185,61 @@ extension SelfTest {
         }
         record("compat: a worker has no requestIdleCallback, as in Chrome (Scribe binds it to `window`); a page has one",
             idle == ["undefined", "function"], idle.joined(separator: " "))
+        let idleTimers = JSContext()!
+        idleTimers.evaluateScript("""
+            globalThis.setTimeout = () => 0;
+            globalThis.liveTimers = new Map();
+            let nextTimer = 0;
+            globalThis.setInterval = (fn) => { liveTimers.set(++nextTimer, fn); return nextTimer; };
+            globalThis.clearInterval = (id) => { liveTimers.delete(id); };
+            globalThis.idleReply = {};
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve(idleReply), getManifest: () => ({ permissions: ["idle"] }) } };
+            """)
+        idleTimers.evaluateScript(ExtensionCompat.compatJS)
+        let idlePolls = idleTimers.evaluateScript("""
+            (() => {
+              globalThis.heard = [];
+              globalThis.idleListener = (state) => heard.push(state);
+              const steps = [() => chrome.idle.setDetectionInterval(30), () => chrome.idle.onStateChanged.addListener(idleListener),
+                () => chrome.idle.onStateChanged.removeListener(idleListener), () => chrome.idle.onStateChanged.addListener(idleListener)];
+              const counts = steps.map((step) => { step(); return liveTimers.size; });
+              idleReply = { locked: true };
+              liveTimers.forEach((poll) => poll());
+              return JSON.stringify(counts);
+            })()
+            """).toString()
+        // off and on again while locked: the next poll still reports the lock
+        idleTimers.evaluateScript("""
+            chrome.idle.onStateChanged.removeListener(idleListener);
+            chrome.idle.onStateChanged.addListener(idleListener);
+            liveTimers.forEach((poll) => poll());
+            """)
+        let idleHeard = idleTimers.evaluateScript("JSON.stringify(heard)").toString()
+        record("compat: chrome.idle polls only while a listener is on, and a listener added back hears the lock it missed",
+            idlePolls == "[0,1,0,1]" && idleHeard == #"["locked","locked"]"#,
+            "\(idlePolls ?? "nil") \(idleHeard ?? "nil")")
+        let pushed = JSContext()!
+        pushed.evaluateScript("""
+            globalThis.setTimeout = () => 0;
+            globalThis.posted = [];
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: ["notifications"] }),
+                connectNative: () => ({ postMessage: (m) => posted.push(m.event), disconnect() {},
+                    onMessage: { addListener: (fn) => { globalThis.deliver = fn; } }, onDisconnect: { addListener() {} } }) } };
+            """)
+        pushed.evaluateScript(ExtensionCompat.compatJS)
+        let pushHeard = pushed.evaluateScript("""
+            (() => {
+              const heard = [];
+              chrome.notifications.onClicked.addListener((id) => heard.push(id));
+              for (const seq of [7, 7, 8]) deliver({ event: "notifications.clicked", id: "n" + seq, seq });
+              deliver({ event: "push.background" });
+              return JSON.stringify([posted, heard]);
+            })()
+            """).toString()
+        record("compat: a background's push port announces it, again if WebKit hands it back, and an event it hears twice fires once",
+            pushHeard == #"[["push.background","push.background"],["n7","n8"]]"#, pushHeard ?? "nil")
         let bridged = JSContext()!
         bridged.evaluateScript("""
             globalThis.ServiceWorkerGlobalScope = class { static [Symbol.hasInstance]() { return true; } };
@@ -1290,6 +1408,61 @@ extension SelfTest {
             jarred.evaluateScript("jar.slice().sort().join(' ') + ' asked ' + asked.join()").toString()
                 == "firefox-default firefox-default none null asked persistent-1",
             jarred.evaluateScript("jar.join(' ') + ' asked ' + asked.join()").toString() ?? "")
+        // getAll answers with the jar as it was when asked, 200 virtual ms later
+        let churn = JSContext()!
+        churn.evaluateScript("""
+            globalThis.clock = 0; globalThis.timers = []; globalThis.reads = 0; globalThis.heard = [];
+            Date.now = () => clock;
+            globalThis.setTimeout = (fn, ms = 0) => { const timer = { fn, at: clock + ms }; timers.push(timer); return timer; };
+            globalThis.clearTimeout = (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); };
+            globalThis.advance = (ms) => {
+              const end = clock + ms;
+              for (let due; (due = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0]);) {
+                timers.splice(timers.indexOf(due), 1);
+                clock = Math.max(clock, due.at);
+                due.fn();
+              }
+              clock = end;
+            };
+            const jar = new Map([["n", "0"], ["c", "0"]]);
+            let fire = null;
+            globalThis.chrome = globalThis.browser = { runtime: { sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({}) },
+                cookies: {
+                    getAll: () => {
+                        reads += 1;
+                        const now = [...jar].map(([name, value]) => ({ storeId: "0", domain: "a.example", path: "/", name, value }));
+                        return new Promise((done) => setTimeout(() => done(now), 200));
+                    },
+                    onChanged: { addListener: (fn) => { fire = fn; }, removeListener() {}, hasListener: () => false } } };
+            globalThis.change = (name, value) => { if (value === undefined) jar.delete(name); else jar.set(name, value); if (fire) fire(); };
+            globalThis.importScripts = () => {};
+            """)
+        churn.evaluateScript(ExtensionCompat.compatJS)
+        churn.evaluateScript("""
+            chrome.cookies.onChanged.addListener((info) =>
+              heard.push({ at: clock, text: [info.removed, info.cookie.name, info.cause, info.cookie.value].join(":") }));
+            """)
+        for step in 0..<60 { churn.evaluateScript(step % 2 == 0 ? "change('n', String(\(step / 2 + 1))); advance(50)" : "advance(50)") }
+        for _ in 0..<40 { churn.evaluateScript("advance(100)") }
+        let reads = churn.evaluateScript("reads").toInt32()
+        let lastHeard = churn.evaluateScript("heard[heard.length - 1].text").toString() ?? ""
+        record("compat: a run of cookie changes reads the jar a few times, not once per change, and the listener hears the last state",
+            reads <= 4 && lastHeard == "false:n:explicit:30", "\(reads) reads over 30 changes in 3 s, last heard \(lastHeard)")
+
+        churn.evaluateScript("globalThis.mark = heard.length; change('n', '31'); change('b', '1'); change('c')")
+        for _ in 0..<20 { churn.evaluateScript("advance(100)") }
+        let shaped = churn.evaluateScript("heard.slice(mark).map((each) => each.text).join(' ')").toString() ?? ""
+        record("compat: each cookie changed between two jar reads gets its own onChanged event of Chrome's shape",
+            shaped == "true:n:overwrite:30 false:n:explicit:31 true:c:explicit:0 false:b:explicit:1", shaped)
+
+        churn.evaluateScript("globalThis.mark = heard.length; globalThis.began = clock; change('n', '32')")
+        for _ in 0..<60 where churn.evaluateScript("heard.length === mark").toBool() { churn.evaluateScript("advance(50)") }
+        let alone = churn.evaluateScript("heard.length > mark ? heard[mark].at - began : -1").toInt32()
+        churn.evaluateScript("globalThis.mark = heard.length; globalThis.began = clock")
+        for step in 0..<80 { churn.evaluateScript(step % 2 == 0 ? "change('n', 'r\(step)'); advance(50)" : "advance(50)") }
+        let running = churn.evaluateScript("heard.length > mark ? heard[mark].at - began : -1").toInt32()
+        record("compat: a cookie change reaches the listener within 0.75 s alone and within 2.25 s inside a run of changes",
+            (0...750).contains(alone) && (0...2250).contains(running), "alone \(alone) ms, in a run \(running) ms")
         let twoJars = JSContext()!
         twoJars.evaluateScript("""
             globalThis.asked = [];
@@ -1385,9 +1558,27 @@ extension SelfTest {
         record("compat: the background relays its content world's console reports and nothing else",
             geckoCalls.contains("relay-probe") && !geckoCalls.contains("\"artemisCompat\":\"setting.set\""))
 
-        // userScripts: a script's code becomes package files that native runs in the extension's
-        // world; only a MAIN-world one registers through scripting, and messages come over the push port
+        gecko.evaluateScript("""
+            nativeCalls.length = 0;
+            globalThis.setInterval = () => 1;
+            chrome.proxy.onRequest.addListener(() => ({ type: "https", host: "vpn.test", port: 443, username: "u", password: "p" }));
+            """)
+        let order = gecko.evaluateScript(
+            "nativeCalls.map((c) => JSON.parse(c).artemisCompat).filter((c) => /^(setting|proxy)/.test(c)).join(' ')").toString() ?? ""
+        record("compat: a Firefox VPN's login follows its proxy, as the bridge takes it only from the proxy's owner",
+            order == "setting.set proxy.credentials", order)
+
+        // userScripts: a script's code becomes package files that native runs, and messages come over the push port
+        let locks = """
+            const turns = {};
+            globalThis.navigator = { locks: { request: (name, work) => {
+                const run = (turns[name] || Promise.resolve()).then(() => work({ name }));
+                turns[name] = run.catch(() => {});
+                return run;
+            } } };
+            """
         let users = JSContext()!
+        users.evaluateScript(locks)
         users.evaluateScript("""
             const event = () => { const fns = new Set(); return { addListener: (f) => fns.add(f),
                 removeListener: (f) => fns.delete(f), hasListener: (f) => fns.has(f),
@@ -1406,7 +1597,7 @@ extension SelfTest {
                 sendNativeMessage: (id, m) => {
                     if (m.artemisCompat === "userScripts.write") {
                         files[m.name.replace(/-[0-9a-z]+$/, "")] = m.code;
-                        return Promise.resolve({ ok: true, path: "__artemis/user/" + m.name + ".js" });
+                        return Promise.resolve({ ok: true, path: "__artemis/userscripts/" + m.name + ".js" });
                     }
                     if (m.artemisCompat === "userScripts.registry") {
                         if (m.set) saved = m.set;
@@ -1445,10 +1636,8 @@ extension SelfTest {
                 return scope.ranA;
             });
             """)
-        record("compat: only a MAIN-world user script registers through scripting",
-            users.evaluateScript("!registered['artemis-user:A'] && registered['artemis-user:M'].world").toString() == "MAIN")
-        record("compat: userScripts drop a registration this profile's registry doesn't list",
-            users.evaluateScript("!registered['artemis-user:Z'] && !!registered.own").toBool())
+        record("compat: user scripts of both worlds stay out of scripting's registrations, and what older shims left there goes",
+            users.evaluateScript("Object.keys(registered).join() + ' ' + saved.scripts.M.world + ' ' + saved.scripts.A.id").toString() == "own MAIN A")
         record("compat: userScripts honour include globs, in a file that names no `chrome`",
             users.evaluateScript("runs.join(',') + ' ' + files['A-0'].includes('chrome')").toString() == "true,false false")
         record("compat: an unversioned user-script registry has its files written again",
@@ -1457,53 +1646,49 @@ extension SelfTest {
         record("compat: a pushed user-script message reaches onUserScriptMessage only, with the sender found by its frame",
             users.evaluateScript("heard.join(',')").toString() == "user A tab 7 frame 0 https://example.com"
                 && users.evaluateScript("sent.join(' ')").toString()
-                    == #"{"event":"userScripts.listening"} {"artemisCompat":"userScripts.reply","id":"m1","message":"1"}"#,
+                    == #"{"event":"push.background"} {"event":"userScripts.listening"} {"artemisCompat":"userScripts.reply","id":"m1","message":"1"}"#,
             users.evaluateScript("heard.join(',') + ' | ' + sent.join(' ')").toString())
         record("compat: the shim and the native probe name a document by the same expression",
             ExtensionCompat.compatJS.contains("const frameKey = () => " + UserScriptWorld.frameKey + ";"))
 
-        // ScriptCat starts its unregister → reset → register pass twice at once; Chrome applies each call whole
+        // a page and the background, each with its own copy of the shim, change the scripts at once
         let raced = (0...16).compactMap { lag -> String? in
-            let race = JSContext()!
-            race.evaluateScript("""
-                globalThis.files = { "inject-0": "old" };
-                globalThis.registered = { "artemis-user:inject": { id: "artemis-user:inject" } };
-                globalThis.failed = [];
-                const event = () => ({ addListener() {}, removeListener() {}, hasListener: () => false });
-                globalThis.chrome = { runtime: { id: "probe", getManifest: () => ({ permissions: ["userScripts", "scripting"] }),
-                    getURL: (path) => path, onMessage: event(), onConnect: event(),
-                    sendNativeMessage: (id, m) => {
-                        if (m.artemisCompat === "userScripts.write") { files[m.name] = m.code; return Promise.resolve({ ok: true, path: m.name }); }
-                        if (m.artemisCompat === "userScripts.delete") m.names.forEach((name) => delete files[name]);
-                        if (m.artemisCompat === "userScripts.registry") return Promise.resolve({ ok: true, registry: { version: 2, world: {},
-                            scripts: { inject: { id: "inject", world: "MAIN", matches: ["<all_urls>"], js: [{ code: "1" }], files: ["inject-0"] } } } });
-                        return Promise.resolve({ ok: true });
-                    } },
-                    scripting: {
-                        registerContentScripts: (list) => list.every((s) => s.js.every((f) => f in files))
-                            ? (list.forEach((s) => registered[s.id] = s), Promise.resolve())
-                            : Promise.reject(new Error("Unable to find " + list.map((s) => s.js).join())),
-                        getRegisteredContentScripts: () => Promise.resolve(Object.values(registered)),
-                        unregisterContentScripts: ({ ids }) => { ids.forEach((id) => delete registered[id]); return Promise.resolve(); },
-                    } };
-                """)
-            race.evaluateScript(ExtensionCompat.compatJS)
-            race.evaluateScript("""
-                const pass = async () => {
-                    try {
-                        await chrome.userScripts.unregister();
-                        await chrome.userScripts.resetWorldConfiguration();
-                        await chrome.userScripts.register([{ id: "inject", world: "MAIN", matches: ["<all_urls>"], js: [{ code: "1" }] }]);
-                    } catch (e) { if (!/Duplicate/.test(e.message)) failed.push(e.message); }
-                };
-                pass();
-                (async () => { for (let i = 0; i < \(lag); i++) await null; pass(); })();
-                """)
-            let held = race.evaluateScript(
-                "failed.length == 0 && !!registered['artemis-user:inject'] && registered['artemis-user:inject'].js.every((f) => f in files)").toBool()
-            return held ? nil : "lag \(lag): " + (race.evaluateScript("failed.join(';')").toString() ?? "")
+            let machine = JSVirtualMachine()!
+            let page = JSContext(virtualMachine: machine)!, background = JSContext(virtualMachine: machine)!
+            page.evaluateScript(locks)
+            page.evaluateScript("globalThis.shared = { files: {}, registry: {}, failed: [], locks: navigator.locks };")
+            for (context, id) in [(page, "a"), (background, "b")] {
+                context.setObject(page.objectForKeyedSubscript("shared"), forKeyedSubscript: "shared" as NSString)
+                context.evaluateScript("""
+                    globalThis.navigator = { locks: shared.locks };
+                    const event = () => ({ addListener() {}, removeListener() {}, hasListener: () => false });
+                    const later = async (value) => { for (let i = 0; i < 3; i++) await null; return value; };
+                    globalThis.chrome = { runtime: { id: "probe", getManifest: () => ({ permissions: ["userScripts", "scripting"] }),
+                        getURL: (path) => path, onMessage: event(), onConnect: event(),
+                        sendNativeMessage: (id, m) => {
+                            if (m.artemisCompat === "userScripts.write") { shared.files[m.name] = m.code; return later({ ok: true, path: m.name }); }
+                            if (m.artemisCompat === "userScripts.registry") {
+                                if (m.set) shared.registry = JSON.parse(JSON.stringify(m.set));
+                                return later({ ok: true, registry: JSON.parse(JSON.stringify(shared.registry)) });
+                            }
+                            return later({ ok: true });
+                        } },
+                        scripting: { getRegisteredContentScripts: () => later([]) } };
+                    """)
+                context.evaluateScript(ExtensionCompat.compatJS)
+                context.evaluateScript("""
+                    chrome.userScripts.getScripts();
+                    shared.add_\(id) = () => chrome.userScripts.register([{ id: "\(id)", world: "MAIN", matches: ["<all_urls>"], js: [{ code: "1" }] }])
+                        .catch((error) => shared.failed.push(error.message));
+                    """)
+            }
+            page.evaluateScript("shared.add_a(); (async () => { for (let i = 0; i < \(lag); i++) await null; shared.add_b(); })();")
+            let held = page.evaluateScript(
+                "[...shared.failed, ...Object.values(shared.registry.scripts || {}).map((s) => s.id + s.files.every((f) => f in shared.files))].join()")
+                .toString() ?? ""
+            return held == "atrue,btrue" ? nil : "lag \(lag): \(held)"
         }
-        record("compat: two user-script passes at once leave the MAIN script registered with its file",
+        record("compat: user scripts a page and the background register at once are both kept, with their files",
             raced.isEmpty, raced.joined(separator: " | "))
 
         // declarativeNetRequest: WebKit compiles no regexFilter with alternation or \d \w \s
@@ -1568,6 +1753,33 @@ extension SelfTest {
             """
         record("compat: a rule that excludes request domains is held above every other id, its methods named as excluded too",
             rules.evaluateScript(methods).toString() == "1500000144:get/get,10:get/none", rules.evaluateScript(methods).toString())
+        // the shim's rule comparison is the only JSON.stringify it calls with a replacer; each read is a fresh copy
+        let stored = JSContext()!
+        stored.evaluateScript("""
+            globalThis.held = Array.from({ length: 5000 }, (_, n) => ({ id: n + 1, priority: 1, action: { type: "block" },
+                condition: { urlFilter: "||r" + n + ".example^", resourceTypes: ["script", "image"] } }));
+            globalThis.chrome = { runtime: { sendNativeMessage: () => Promise.resolve({}),
+                getManifest: () => ({ permissions: ["declarativeNetRequest"] }) },
+                declarativeNetRequest: {
+                    getEnabledRulesets: () => Promise.resolve([]),
+                    getDynamicRules: () => Promise.resolve(JSON.parse(JSON.stringify(held))),
+                    updateDynamicRules: (o) => {
+                        held = held.filter((r) => !(o.removeRuleIds || []).includes(r.id)).concat(o.addRules || []);
+                        return Promise.resolve();
+                    } } };
+            """)
+        stored.evaluateScript(ExtensionCompat.compatJS)
+        stored.evaluateScript("""
+            const stringify = JSON.stringify;
+            globalThis.compared = 0;
+            JSON.stringify = function (value, replacer) { if (typeof replacer === "function") compared++; return stringify.apply(this, arguments); };
+            chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: [1],
+                addRules: [{ id: 9001, priority: 1, action: { type: "block" }, condition: { urlFilter: "||x.example^" } }] });
+            """)
+        let compared = stored.evaluateScript("compared").toInt32()
+        let landed = stored.evaluateScript("held.length + ' ' + held.some((r) => r.id === 9001) + ' ' + held.some((r) => r.id === 1)").toString() ?? ""
+        record("compat: a one-rule write over 5000 dynamic rules compares only the rules it changes",
+            compared > 0 && compared < 20 && landed == "5000 true false", "\(compared) compared, \(landed)")
         let session = JSContext()!
         session.evaluateScript("""
             globalThis.held = [{ id: 7 }, { id: 2000000001, artemisSessionId: 1 }, { id: 2000000002, artemisSessionId: 5 }];
@@ -1611,6 +1823,48 @@ extension SelfTest {
         record("compat: session rules a reloaded extension has not set again read as absent but stay held, in id order",
             sessionSeen == #" | 2,3 | 3 | 7 | [{"id":7},{"id":2000000001,"artemisSessionId":1},"#
                 + #"{"id":2000000002,"artemisSessionId":3},{"id":2000000003,"artemisSessionId":5}]"#, sessionSeen)
+        for isReversed in [false, true] {
+            let reordered = JSContext()!
+            reordered.evaluateScript("""
+                const row = (id, type, excludes, own) => ({ id, priority: 1, action: { type }, ...own,
+                    condition: { urlFilter: "x", ...(excludes ? { excludedRequestDomains: ["example.org"] } : {}) } });
+                globalThis.held = [row(5, "block"), row(1500000112, "block", true), row(1500000144, "redirect", true), row(10, "redirect"),
+                    row(2000000001, "redirect", false, { artemisSessionId: 2 }),
+                    row(2000000002, "redirect", true, { artemisSessionId: 1500000016 })];
+                globalThis.writes = 0;
+                globalThis.later = [];
+                globalThis.setTimeout = (run, ms) => { if (ms === 20000) later.push(run); else Promise.resolve().then(run); };
+                globalThis.chrome = { runtime: {
+                        sendNativeMessage: (to, m) => Promise.resolve({ live: \(isReversed ? "[1, 1500000032]" : "[2, 1500000016]") }),
+                        getManifest: () => ({ permissions: ["declarativeNetRequest"], \(ExtensionCompat.laterRedirectsFirstKey): \(isReversed) }) },
+                    declarativeNetRequest: {
+                        getEnabledRulesets: () => Promise.resolve([]),
+                        getDynamicRules: () => Promise.resolve(held),
+                        updateDynamicRules: (o) => {
+                            writes++;
+                            held = held.filter((r) => !(o.removeRuleIds || []).includes(r.id)).concat(o.addRules || []);
+                            return Promise.resolve();
+                        },
+                        getSessionRules: () => Promise.resolve([]),
+                        updateSessionRules: () => Promise.reject(new Error("session store used")) } };
+                """)
+            reordered.evaluateScript(ExtensionCompat.compatJS)
+            reordered.evaluateScript("""
+                const dnr = chrome.declarativeNetRequest;
+                const ids = (list) => list.map((r) => r.id).sort((a, b) => a - b).join();
+                const listed = () => Promise.all([dnr.getDynamicRules(), dnr.getSessionRules()]).then((lists) => lists.map(ids).join("+"));
+                const seen = [];
+                listed().then((list) => { seen.push(list); later.forEach((run) => run()); return listed(); }).then((list) => {
+                    seen.push(list, writes, held.map((r) => r.id + (r.artemisSessionId ? ":" + r.artemisSessionId : "")).sort().join());
+                    return dnr.updateDynamicRules({ removeRuleIds: [9, 10] });
+                }).then(listed).then((list) => { globalThis.moved = seen.concat(list).join(" | "); });
+                """)
+            let moved = reordered.evaluateScript("globalThis.moved").toString() ?? ""
+            let rows = isReversed ? "1 | 1500000112,1500000160,2000000001:1,2000000002:1500000032,5,9"
+                : "0 | 10,1500000112,1500000144,2000000001:2,2000000002:1500000016,5"
+            record("compat: redirect rules stored for the other order are \(isReversed ? "re-sent once in this one" : "left as they are where the order is the same")"
+                + ", other rules untouched", moved == "5,7,9,10+1,2 | 5,7,9,10+1,2 | \(rows) | 5,7+1,2", moved)
+        }
         let refusing = JSContext()!
         refusing.evaluateScript("""
             globalThis.held = [{ id: 2000000001, artemisSessionId: 9, condition: { urlFilter: "stale" } }];
@@ -1707,6 +1961,37 @@ extension SelfTest {
             js.evaluateScript(
                 "typeof chrome.privacy.services.passwordSavingEnabled.get").toString()
                 == "function")
+        // replies held back: each power message may go only once the one before it is answered
+        js.evaluateScript("""
+            globalThis.heldReplies = [];
+            globalThis.answeringSend = chrome.runtime.sendNativeMessage;
+            chrome.runtime.sendNativeMessage = (id, msg) => {
+              nativeCalls.push(msg);
+              return new Promise((answer) => heldReplies.push(answer));
+            };
+            chrome.power.requestKeepAwake(chrome.power.Level.DISPLAY);
+            chrome.power.requestKeepAwake("system");
+            chrome.power.releaseKeepAwake();
+            try { chrome.power.requestKeepAwake("bright"); } catch (e) { globalThis.badLevel = e instanceof TypeError; }
+            """)
+        let powerCalls = {
+            js.evaluateScript("""
+                JSON.stringify(nativeCalls.filter((m) => /^power\\./.test(m.artemisCompat))
+                  .map((m) => m.artemisCompat + ":" + (m.level || "")))
+                """).toString() ?? ""
+        }
+        var powerSent = [powerCalls()]
+        for _ in 0..<3 {
+            js.evaluateScript("heldReplies.length && heldReplies.shift()({ ok: true })")
+            powerSent.append(powerCalls())
+        }
+        js.evaluateScript("chrome.runtime.sendNativeMessage = answeringSend")
+        let display = #""power.requestKeepAwake:display""#, system = #""power.requestKeepAwake:system""#
+        record("compat: chrome.power sends Keep Awake's requests to native one at a time, each once the last is answered, "
+            + "and refuses a level Chrome refuses",
+            powerSent == ["[\(display)]", "[\(display),\(system)]", "[\(display),\(system),\"power.releaseKeepAwake:\"]",
+                "[\(display),\(system),\"power.releaseKeepAwake:\"]"]
+                && js.evaluateScript("globalThis.badLevel").toBool(), "\(powerSent)")
 
         // the real system idle clock behind the shim: read it twice and watch it move, allowing
         // for a reset if someone touches the machine. an unattended run can be an hour idle
@@ -1721,11 +2006,8 @@ extension SelfTest {
                 && secondIdle["locked"] as? Bool == false,
             "\(before.map(String.init) ?? "nil") → \(after.map(String.init) ?? "nil")s")
 
-        // the Safari-flavoured endpoint Bitwarden routes through: clipboard round-trip (preserving
-        // whatever the user had), biometrics honestly declined, and no host at all for an
-        // extension without both clipboard permissions
-        let pasteboard = NSPasteboard.general
-        let userClipboard = pasteboard.string(forType: .string)
+        // the Safari-flavoured endpoint Bitwarden routes through: clipboard round-trip, biometrics
+        // honestly declined, and no host at all for an extension without both clipboard permissions
         if let bitwarden = await throwawayContext(["permissions": ["clipboardRead", "clipboardWrite"]]),
             let stranger = await throwawayContext(["permissions": ["clipboardWrite"]])
         {
@@ -1742,7 +2024,7 @@ extension SelfTest {
                 ["title": "Artemis", "body": "Update ready", "context": "System"], from: bitwarden)
             record(
                 "compat: an extension's notification names the extension, whatever it says of itself",
-                note.subtitle == "Artemis Throwaway Probe" && note.title == "Artemis" && note.body == "System\nUpdate ready",
+                note.subtitle == "Artemis Throwaway Probe · Extension" && note.title == "Artemis" && note.body == "System\nUpdate ready",
                 "\(note.subtitle) | \(note.body)")
             let export = FileManager.default.temporaryDirectory.appending(path: "export-\(UUID().uuidString).command")
             let panel = PasswordManagerBridge.destination
@@ -1764,9 +2046,6 @@ extension SelfTest {
         } else {
             record("compat: bitwarden probe contexts build", false)
         }
-        pasteboard.clearContents()
-        if let userClipboard { pasteboard.setString(userClipboard, forType: .string) }
-        // after the clipboard is the user's again: the answer takes ten seconds
         if let bitwarden = await throwawayContext(["permissions": ["clipboardRead", "clipboardWrite"]]) {
             bitwarden.setPermissionStatus(.grantedExplicitly, for: .clipboardWrite)
             let asked = ContinuousClock.now
@@ -1802,7 +2081,19 @@ extension SelfTest {
     }
 
     /// an unloaded context over a throwaway manifest: it holds nothing it isn't granted here
-    private static func throwawayContext(_ manifest: [String: Any]) async -> WKWebExtensionContext? {
+    /// the types of this process's power assertions whose name contains `name`
+    static func powerAssertions(named name: String) -> [String] {
+        var byProcess: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&byProcess) == kIOReturnSuccess,
+            let all = byProcess?.takeRetainedValue() as? [NSNumber: [[String: Any]]]
+        else { return [] }
+        return (all[NSNumber(value: getpid())] ?? [])
+            .filter { ($0["AssertName"] as? String)?.contains(name) == true }
+            .compactMap { $0["AssertType"] as? String }.sorted()
+    }
+
+    /// `running` loads it in the default profile, until `stopThrowaway`
+    static func throwawayContext(_ manifest: [String: Any], running: Bool = false) async -> WKWebExtensionContext? {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("selftest-context-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1811,7 +2102,14 @@ extension SelfTest {
             ["manifest_version": 3, "name": "Artemis Throwaway Probe", "version": "1.0"]) { mine, _ in mine }
         try? JSONSerialization.data(withJSONObject: full).write(to: root.appendingPathComponent("manifest.json"))
         guard let parsed = try? await WKWebExtension(resourceBaseURL: root) else { return nil }
-        return WKWebExtensionContext(for: parsed)
+        let context = WKWebExtensionContext(for: parsed)
+        if running { try? WebExtensionRuntime.controller(for: Profile.defaultID).load(context) }
+        return context
+    }
+
+    static func stopThrowaway(_ context: WKWebExtensionContext) {
+        ExtensionAPIBridge.shared.tearDown(context)
+        try? context.webExtensionController?.unload(context)
     }
 
     /// what an extension reaches past its grants: pages through a user script's text, other schemes and
@@ -1878,7 +2176,8 @@ extension SelfTest {
         record("bridge gate: a redirect keeps credentials to its origin and never leaves http(s)",
             guarded == ["true/true/true", "true/true/true"], "\(guarded)")
 
-        if let identity = await throwawayContext(["permissions": ["identity"]]) {
+        if let identity = await throwawayContext(["permissions": ["identity"]], running: true) {
+            defer { stopThrowaway(identity) }
             var replies: [String] = []
             // a page that loads and fails answers "User interaction required."
             for url in ["http://idp.example/auth", "file:///etc/hosts", "http://127.0.0.1:9/auth"] {
@@ -1942,7 +2241,7 @@ extension SelfTest {
         let fits = await ZipArchive.extract(manyZip, to: out("fits-out"))
         let left = [out("big-out"), out("many-out")].filter { fm.fileExists(atPath: $0.path) }.count
         record("zip: unpacking stops at a cap on the bytes and entries it has written, and leaves nothing behind",
-            !tooBig && !tooMany && fits && left == 0 && fm.fileExists(atPath: out("fits-out").appendingPathComponent("39.txt").path),
+            tooBig == .tooBig && tooMany == .tooMany && fits == .unpacked && left == 0 && fm.fileExists(atPath: out("fits-out").appendingPathComponent("39.txt").path),
             "big \(tooBig), many \(tooMany), fits \(fits), left \(left)")
     }
 
@@ -2113,8 +2412,9 @@ extension SelfTest {
                 == "knheggckgoiihginacbkhaalnibhilkk.chromiumapp.org",
             patched[ExtensionCompat.redirectHostKey] as? String ?? "nil")
         if let planted = await throwawayContext(
-            ["permissions": ["identity"], ExtensionCompat.redirectHostKey: "victim.invalid"])
+            ["permissions": ["identity"], ExtensionCompat.redirectHostKey: "victim.invalid"], running: true)
         {
+            defer { stopThrowaway(planted) }
             let launch = { (url: String) async -> String? in
                 await ExtensionAPIBridge.shared.handle(
                     ["artemisCompat": "identity.launch", "url": url, "interactive": false], for: planted
@@ -2166,6 +2466,25 @@ extension SelfTest {
                     && !FileManager.default.fileExists(
                         atPath: premarkedRoot.appendingPathComponent(ExtensionInstaller.packageOriginFile).path),
                 host ?? "nil")
+            // as the version before this one left it, then prepared by the next launch
+            let (patched, shim) = (premarkedRoot.appendingPathComponent("manifest.json"), premarkedRoot.appendingPathComponent("__artemis/compat.js"))
+            let current = try? String(contentsOf: shim, encoding: .utf8)
+            let stale: [(String, String, Any)] = [
+                ("by the last shim version", ExtensionCompat.markerKey, ExtensionCompat.shimVersion - 1),
+                ("on a macOS that runs redirect rules in the other order", ExtensionCompat.laterRedirectsFirstKey, !ExtensionCompat.laterRedirectsFirst),
+            ]
+            for (how, key, value) in stale {
+                var older = repatched
+                older[key] = value
+                try? JSONSerialization.data(withJSONObject: older).write(to: patched)
+                try? "// the last version's shim".write(to: shim, atomically: true, encoding: .utf8)
+                _ = await ExtensionCompat.prepare(storedID: premarkedID)
+                let renewed = (try? Data(contentsOf: patched)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? NSDictionary }
+                record("compat: an extension patched \(how) is patched again, once, with this one",
+                    !repatched.isEmpty && renewed == repatched as NSDictionary
+                        && current != nil && (try? String(contentsOf: shim, encoding: .utf8)) == current,
+                    "\(key) \(renewed?[key] ?? "none")")
+            }
         } else {
             record("bridge: a package's own artemis_ keys and origin sidecar are dropped at install", false, "install failed")
         }
@@ -2198,7 +2517,7 @@ extension SelfTest {
             _ = files("userScripts.registry", ["set": ["scripts": ["1": ["id": "1"]]]], other)
             let defaultRegistry = files("userScripts.registry", [:], Profile.defaultID)["registry"] as? [String: Any]
             record("bridge: user scripts and their registry are each profile's own",
-                paths == ["__artemis/user/1-0.js", "__artemis/user/\(other.uuidString)/1-0.js"]
+                paths == ["__artemis/userscripts/1-0.js", "__artemis/userscripts/\(other.uuidString)/1-0.js"]
                     && FileManager.default.fileExists(atPath: scriptsRoot.appendingPathComponent(paths[1]).path)
                     && defaultRegistry?.isEmpty == true,
                 paths.joined(separator: ", "))
@@ -2217,14 +2536,15 @@ extension SelfTest {
                     && (recent?["sessions"] as? [Any])?.isEmpty == true)
         }
 
+        await recordNotificationButtons()
         record("bridge: page notifications are not mistaken for an extension's",
-            !ExtensionAPIBridge.shared.notificationResponded(
-                "\(UUID().uuidString)/1", clicked: true)
+            ExtensionAPIBridge.shared.notificationResponded(
+                "\(UUID().uuidString)/1", clicked: true) == nil
                 && ExtensionAPIBridge.shared.notificationResponded(
-                    "extension/unknown-context/1", clicked: true))
+                    "extension/unknown-context/1", clicked: true) != nil)
         let marked: [String: Any] = [
             ExtensionCompat.markerKey: true,
-            "permissions": ["proxy", "browsingData", "webRequestAuthProvider", "webRequestBlocking", "privacy"],
+            "permissions": ["proxy", "browsingData", "webRequestAuthProvider", "webRequestBlocking", "privacy", "declarativeContent"],
         ]
         let vpn = ExtensionManager.permissionCoverage(of: marked)
         let authOnly = ExtensionManager.permissionCoverage(
@@ -2232,6 +2552,7 @@ extension SelfTest {
         record(
             "bridge: what the shim fills isn't listed as missing, and a proxy's login counts as filled",
             vpn.missing == ["webRequestBlocking"] && vpn.bridged.contains("browsingData")
+                && vpn.bridged.contains("declarativeContent")
                 && vpn.bridged.contains("webRequestAuthProvider") && authOnly.missing == ["webRequestAuthProvider"],
             "bridged \(vpn.bridged), missing \(vpn.missing), auth only \(authOnly.missing)")
         record("bridge: unsupportedAPIs no longer claims devtools, which WebKit has",

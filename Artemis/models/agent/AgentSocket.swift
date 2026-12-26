@@ -4,7 +4,7 @@
 import Foundation
 import Security
 
-nonisolated struct AgentFailure: Error {
+nonisolated struct AgentFailure: Error, Equatable {
     let message: String
     /// a pause for the user's answer, reported to the agent as a result, not an error
     let waitsOnUser: Bool
@@ -12,6 +12,9 @@ nonisolated struct AgentFailure: Error {
         self.message = message
         self.waitsOnUser = waitsOnUser
     }
+
+    static let stuck = AgentFailure(
+        "The page isn't responding. If this was an action, it may still happen once the page recovers, so check with take_snapshot before trying again.")
 }
 
 /// the Unix socket the running app serves agent tool calls on, as newline-delimited
@@ -146,15 +149,18 @@ nonisolated enum AgentSocket {
         return AgentBridge.identity("\(identifier) (\(team))")
     }
 
-    static func writeAll(_ fd: Int32, _ data: Data) {
+    /// false when the rest of `data` can't be written
+    @discardableResult
+    static func writeAll(_ fd: Int32, _ data: Data) -> Bool {
         data.withUnsafeBytes { buffer in
             var offset = 0
             while offset < buffer.count {
                 let n = write(fd, buffer.baseAddress! + offset, buffer.count - offset)
                 if n < 0, errno == EINTR { continue }
-                guard n > 0 else { return }
+                guard n > 0 else { return false }
                 offset += n
             }
+            return true
         }
     }
 

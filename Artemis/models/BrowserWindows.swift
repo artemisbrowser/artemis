@@ -23,9 +23,14 @@ final class BrowserWindows {
     private var registry: [ObjectIdentifier: (window: NSWindow, manager: TabManager)] = [:]
     @ObservationIgnored private var launchWorkClaimed = false
 
-    /// the space a window about to open should land on — set by New Window, read
-    /// by the root view as it builds its manager
+    /// the space a window about to open should land on, read by the root view as it
+    /// builds its manager
     @ObservationIgnored var pendingSpaceID: Space.ID?
+
+    /// New Window was chosen: the window about to open lands on the first space, the seed's included
+    @ObservationIgnored var opensOnFirstSpace = false
+    /// the app is choosing New Window for itself; its item may run, and its window build, at once or later
+    @ObservationIgnored var isChoosingNewWindow = false
 
     /// the manager the next browser window takes rather than making one: the
     /// app's first, built before any window exists, or the last browser window's
@@ -58,6 +63,7 @@ final class BrowserWindows {
 
     func register(_ manager: TabManager, for window: NSWindow) {
         registry[ObjectIdentifier(window)] = (window, manager)
+        if manager.kind == .incognito { IncognitoClose.watch(window) }
         showRestoredSpace(manager, in: window)
         UndoRoute.shared.watch(window)
         if window.isKeyWindow || current == nil { current = manager }
@@ -215,14 +221,21 @@ extension BrowserWindows {
     /// the manager for a window that is opening: the app's seed for the first
     /// window, a fresh one on `space` after that
     func nextManager(startingOn space: Space.ID?) -> TabManager {
+        let first = opensOnFirstSpace ? BrowserCore.shared.spaces.first : nil
+        opensOnFirstSpace = false
         if let seed {
             self.seed = nil
+            if let first {
+                seed.selectSpace(first, animatePosition: false)
+                seed.spacePagePosition = 0
+                seed.backdropPosition = 0
+            }
             // pages slept while no window showed them wake in this one
             let shown = seed.onScreenTabIDs
             if seed.allTabs.contains(where: { $0.isHibernated && shown.contains($0.id) }) { seed.prepareCurrentSpace() }
             return seed
         }
-        return TabManager(kind: .main, startingOn: space)
+        return TabManager(kind: .main, startingOn: first?.id ?? space)
     }
 }
 
@@ -231,14 +244,5 @@ extension SearchEngine {
     static var current: SearchEngine {
         let windows = BrowserWindows.shared
         return (windows.current ?? windows.browserScope)?.currentProfile.searchEngine ?? stored
-    }
-}
-
-extension SearchSuggest {
-    /// the setting of the profile in the window you're in
-    static var isEnabled: Bool {
-        let windows = BrowserWindows.shared
-        return (windows.current ?? windows.browserScope)?.currentProfile.suggestsSearches
-            ?? UserDefaults.standard.bool(forKey: enabledKey)
     }
 }

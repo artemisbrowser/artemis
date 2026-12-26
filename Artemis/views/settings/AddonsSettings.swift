@@ -8,8 +8,8 @@ extension Addons.ID {
     nonisolated var title: String {
         switch self {
         case .boosts: "Boosts"
-        case .devTools: "Developer tools"
-        case .webApps: "Web apps"
+        case .devTools: "Developer Tools"
+        case .webApps: "Web Apps"
         case .intelligence: "Intelligence"
         case .agent: "Agent"
         case .capture: "Capture"
@@ -178,12 +178,13 @@ private struct LoopingVideo: NSViewRepresentable {
     static func dismantleNSView(_ view: DemoPlayerView, coordinator: ()) { view.end() }
 }
 
-/// a file played muted, without controls, over and over, only while some of it shows in a window on screen;
+/// a file played muted, without controls, over and over, only while some of it shows in the key window
+/// (or the window whose popover is key);
 /// held on a frame otherwise, and on its first under Reduce Motion
 final class DemoPlayerView: NSView {
     private let player = AVQueuePlayer()
     private let looper: AVPlayerLooper
-    var isStill = false { didSet { sync() } }
+    var isStill = false { didSet { updatePlayback() } }
 
     init(_ url: URL) {
         looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
@@ -199,25 +200,32 @@ final class DemoPlayerView: NSView {
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
     var isPlaying: Bool { player.rate > 0 }
-    var shows: Bool { window?.occlusionState.contains(.visible) == true && !visibleRect.isEmpty }
+    var shows: Bool {
+        guard let window, window.isKeyWindow || NSApp.keyWindow?.parent === window else { return false }
+        return window.occlusionState.contains(.visible) && !visibleRect.isEmpty
+    }
 
     override func viewDidMoveToWindow() {
         let center = NotificationCenter.default
         center.removeObserver(self)
-        if let window { center.addObserver(self, selector: #selector(sync), name: NSWindow.didChangeOcclusionStateNotification, object: window) }
+        if let window {
+            center.addObserver(self, selector: #selector(updatePlayback), name: NSWindow.didChangeOcclusionStateNotification, object: window)
+            center.addObserver(self, selector: #selector(updatePlayback), name: NSWindow.didResignKeyNotification, object: window)
+            center.addObserver(self, selector: #selector(updatePlayback), name: NSWindow.didBecomeKeyNotification, object: nil)
+        }
         if let clip = enclosingScrollView?.contentView {
             clip.postsBoundsChangedNotifications = true
-            center.addObserver(self, selector: #selector(sync), name: NSView.boundsDidChangeNotification, object: clip)
+            center.addObserver(self, selector: #selector(updatePlayback), name: NSView.boundsDidChangeNotification, object: clip)
         }
-        sync()
+        updatePlayback()
     }
 
     override func layout() {
         super.layout()
-        sync()
+        updatePlayback()
     }
 
-    @objc private func sync() {
+    @objc private func updatePlayback() {
         if shows, !isStill { player.play() } else { player.pause() }
     }
 
@@ -242,7 +250,7 @@ private struct AddonTile: View {
                         Text(id.title).font(.body.weight(.semibold))
                         Text(addons.failure(id) ?? id.detail)
                             .font(.caption)
-                            .foregroundStyle(addons.failed.contains(id) ? AnyShapeStyle(.error) : AnyShapeStyle(.secondary))
+                            .foregroundStyle(addons.failed[id] != nil ? AnyShapeStyle(.error) : AnyShapeStyle(.secondary))
                             .lineLimit(2, reservesSpace: true)
                     }
                     .padding(.horizontal, 6)
@@ -317,7 +325,7 @@ struct AddonButton: View {
         HStack(spacing: 8) {
             if addons.installing.contains(id) {
                 ProgressView().controlSize(.small)
-            } else if addons.failed.contains(id), Addons.added.contains(id) {
+            } else if addons.failed[id] != nil, Addons.added.contains(id) {
                 Button("Try Again") { Task { await addons.update() } }
                     .accessibilityLabel("Try adding \(id.title) again")
                 Button("Remove", role: .destructive) { removing = true }

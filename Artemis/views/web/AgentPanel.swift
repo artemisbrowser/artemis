@@ -36,7 +36,7 @@ struct AgentPanel: View {
         .onChange(of: tabManager.agentTask?.id) { isListing = false }
         .task(id: tabManager.isAgentPanelVisible) {
             guard !tabManager.isAgentPanelVisible else { return isMounted = true }
-            try? await Task.sleep(for: .seconds(Motion.sidebarSpring.settlingDuration))
+            try? await Task.sleep(for: .seconds(Motion.panelSlideSpring.settlingDuration))
             if !Task.isCancelled { isMounted = false }
         }
         .accessibilityElement(children: .contain)

@@ -7,6 +7,8 @@ import SwiftUI
 /// home; from anywhere else it turns with the pointer, and a flick coasts on to an upright
 struct HeldMark: View {
     let side: CGFloat
+    /// the two tones to draw in; nil takes the app icon's
+    var glyph: (light: Color, base: Color)? = nil
     @AppStorage(AppIconChoice.storageKey) private var icon = AppIconChoice.bundled
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -15,7 +17,7 @@ struct HeldMark: View {
 
     var body: some View {
         TimelineView(.animation(paused: !isMoving)) { context in
-            MarkFace(pose: spin.pose(at: context.date.timeIntervalSinceReferenceDate), side: side, icon: icon, dark: scheme == .dark)
+            MarkFace(pose: spin.pose(at: context.date.timeIntervalSinceReferenceDate), side: side, glyph: glyph ?? icon.glyph, dark: scheme == .dark)
                 .sensoryFeedback(.alignment, trigger: spin.clicks)
                 .sensoryFeedback(.levelChange, trigger: spin.ticks)
                 .onChange(of: context.date) { if spin.isAtRest { isMoving = false } }
@@ -38,6 +40,9 @@ struct HeldMark: View {
                 .onEnded { _ in spin.release(at: Date.now.timeIntervalSinceReferenceDate) }
         )
         .onChange(of: reduceMotion, initial: true) { spin.reduceMotion = reduceMotion }
+        #if ARTEMIS_LAB
+        .onChange(of: RGBA((glyph ?? icon.glyph).base), initial: true) { _, base in EmptyCardProbe.markBase = base }
+        #endif
         .accessibilityElement()
         .accessibilityLabel("No open tabs")
         .accessibilityAdjustableAction { direction in

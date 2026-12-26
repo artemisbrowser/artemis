@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import SwiftUI
+import WebKit
 
 struct MainView: View {
     @Environment(TabManager.self) private var tabManager
@@ -9,9 +10,12 @@ struct MainView: View {
     @Environment(\.openSettings) private var openSettings
     @AppStorage("sidebarWidth") private var storedSidebarWidth = 250.0
     @AppStorage("agentPanelWidth") private var storedAgentPanelWidth = 360.0
+    /// the width a drag is at; stored once, as it ends
+    @State private var draggedSidebarWidth: Double?
+    @State private var draggedAgentPanelWidth: Double?
     /// whole points whatever is stored: a fractional width puts the page's host on a half point
-    private var sidebarWidth: Double { storedSidebarWidth.rounded() }
-    private var agentPanelWidth: Double { storedAgentPanelWidth.rounded() }
+    private var sidebarWidth: Double { draggedSidebarWidth ?? storedSidebarWidth.rounded() }
+    private var agentPanelWidth: Double { draggedAgentPanelWidth ?? storedAgentPanelWidth.rounded() }
 
     private static let sidebarWidthRange = 160.0...450.0
     private static let agentPanelWidthRange = 300.0...560.0
@@ -30,15 +34,11 @@ struct MainView: View {
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbarSetting = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
-    /// a developer page brings the row with it
-    private var showsToolbar: Bool {
-        (tabsOnTop ? !tabManager.isTabBarHidden : showsToolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
-    }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
     /// ms the cursor dwells on the edge before the sidebar peeks
     @AppStorage("sidebarRevealDelay") private var sidebarRevealDelay = 100.0
     /// width in pt of the window-edge strip that catches the hover
-    @AppStorage("sidebarHoverAreaWidth") private var sidebarHoverAreaWidth = 8.0
+    @AppStorage("sidebarHoverAreaWidth") private var sidebarHoverAreaWidth = WindowChrome.defaultHoverArea
     /// seconds the peek's slide-in runs; its bounce is fixed
     @AppStorage("sidebarRevealDuration") private var sidebarRevealDuration = 0.2
     /// set only from the onChange handlers, never mid-render
@@ -110,7 +110,7 @@ struct MainView: View {
             placement: shellPlacement,
             cause: .init(
                 collapsed: isSidebarCollapsed, overlayVisible: isSidebarOverlayVisible,
-                panelOpen: isPanelVisible),
+                panelOpen: isPanelVisible, dragging: draggedSidebarWidth != nil || draggedAgentPanelWidth != nil),
             revealDuration: sidebarRevealDuration, sidebarScroll: tabManager.sidebarScroll,
             onMiddleClick: { [weak tabManager] in tabManager?.closeHoveredRow() })
         .onChange(of: tabsOnTop) { _, onTop in tabManager.tabsOnTop = onTop }
@@ -143,12 +143,14 @@ struct MainView: View {
                     .padding(.leading, pinnedFootprint - Self.seamGrabWidth / 2)
             }
         }
-        .animation(Motion.panel, value: tabManager.isLibraryOpen)
+        .animation(Motion.library, value: tabManager.isLibraryOpen)
         // the panel's edge, gripped as the sidebar's is: the whole rim when it is wide enough, else astride the seam
         .overlay(alignment: .trailing) {
             if isPanelVisible {
                 let inRim = isAgentPanelDocked && rim >= WindowChrome.minGrabWidth
-                SidebarResizeHandle(width: $storedAgentPanelWidth, range: Self.agentPanelWidthRange)
+                SidebarResizeHandle(
+                    width: $storedAgentPanelWidth, dragged: $draggedAgentPanelWidth, range: Self.agentPanelWidthRange,
+                    label: "Resize agent panel")
                     // a drag away from the window's edge widens the panel
                     .environment(\.layoutDirection, direction == .leftToRight ? .rightToLeft : .leftToRight)
                     .frame(width: inRim ? rim : Self.seamGrabWidth)
@@ -166,7 +168,7 @@ struct MainView: View {
                     // its top corner, out to the rim, drags the window like the band beside it
                     .overlay(alignment: .topLeading) {
                         WindowDragStrip()
-                            .frame(width: max(rim, sidebarHoverAreaWidth), height: max(rim, PageDragBand.height))
+                            .frame(width: rim, height: max(rim, PageDragBand.height))
                     }
             }
         }
@@ -323,9 +325,6 @@ struct MainView: View {
                 .animation(Motion.fade, value: tabManager.easelCaptureDraft == nil)
                 .animation(Motion.fade, value: tabManager.easelCaptureDraft?.isPicking)
         }
-        .onChange(of: tabManager.unlockedContentTab?.id) { _, id in
-            if let draft = tabManager.easelCaptureDraft, draft.tab.id != id { tabManager.endEaselCapture() }
-        }
         .overlay {
             cardOverlay
                 .animation(Motion.pop, value: tabManager.card)
@@ -333,7 +332,7 @@ struct MainView: View {
         .background {
             // pinning from the peek swaps in place
             WindowBackdrop(sidebarPinned: !isSidebarCollapsed, animatesPin: !isSidebarOverlayVisible)
-                .animation(Motion.panel, value: tabManager.isLibraryOpen)
+                .animation(Motion.library, value: tabManager.isLibraryOpen)
                 // the pinned sidebar's frost strip sits on its leading side
                 .environment(\.layoutDirection, direction)
         }
@@ -362,10 +361,7 @@ struct MainView: View {
             pinSlide?.cancel()
         }
         .task {
-            // a window opening on an empty space or a blank page shows the ⌘T bar
-            if tabManager.selectedTab?.isBlank ?? true, !SpaceLock.shared.isLocked(tabManager.currentSpace) {
-                tabManager.openNewTabBar()
-            }
+            if !ActiveCount.ask(in: tabManager) { tabManager.openNewTabBarIfBlank() }
             // everything below runs once per app, not per window
             guard BrowserWindows.shared.claimLaunchWork() else { return }
 
@@ -477,7 +473,7 @@ struct MainView: View {
     /// while nothing has been written
     @ViewBuilder
     private var feedbackOverlay: some View {
-        if let draft = tabManager.feedback {
+        if let draft = tabManager.feedback, !draft.isHidden {
             ZStack {
                 Color.black.opacity(0.25)
                     .contentShape(Rectangle())
@@ -508,13 +504,15 @@ struct MainView: View {
             if let card = tabManager.card {
                 Color.black.opacity(0.25)
                     .contentShape(Rectangle())
-                    .onTapGesture { tabManager.card = nil }
+                    // the count card is a question: only Done or Esc closes it
+                    .onTapGesture { if card != .activeCount { tabManager.card = nil } }
                     .transition(.opacity)
                 Group {
                     switch card {
                     case .gift: GiftCard(manager: tabManager)
                     case .homeIcon: HomeIconCard(manager: tabManager)
                     case .addon(let id): AddonOfferCard(manager: tabManager, id: id)
+                    case .activeCount: ActiveCountCard(manager: tabManager)
                     }
                 }
                 .offset(y: -20)
@@ -543,7 +541,7 @@ struct MainView: View {
             isLibraryWide = tabManager.isLibraryOpen
         }
         let slide = librarySlides
-        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.panelSpring.settlingDuration) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.librarySpring.settlingDuration) {
             guard slide == librarySlides else { return }
             isLibraryEdgeInLayer = false
             guard !tabManager.isLibraryOpen else { return }
@@ -557,8 +555,9 @@ struct MainView: View {
         Color.clear
             .frame(width: sidebarHoverAreaWidth)
             .frame(maxHeight: .infinity)
-            .contentShape(Rectangle())
             .background(EdgeOverhang(strip: sidebarHoverAreaWidth, onHover: edgeHovered))
+            // it reaches over the page's edge, whose clicks and swipes stay the page's
+            .allowsHitTesting(false)
     }
 
     private func edgeHovered(_ hovering: Bool, offWindow: Bool) {
@@ -692,9 +691,9 @@ struct MainView: View {
         // pinning or unpinning snaps the rig, which keeps its pinned look while it slides;
         // only the overlay wears the panel
         .animation(nil, value: isSidebarCollapsed)
-        .animation(Motion.panel, value: tabManager.isLibraryOpen)
+        .animation(Motion.library, value: tabManager.isLibraryOpen)
         // the rig is in its own host, which no `withAnimation` here reaches
-        .animation(Motion.panel, value: isLibraryWide)
+        .animation(Motion.library, value: isLibraryWide)
     }
 
     /// where the shell puts the sidebar and the card. the sidebar host is as wide
@@ -714,7 +713,8 @@ struct MainView: View {
             sidebarPassTrailing: peek > 0 ? 0 : hostWidth - (slack + rig + rigGripWidth),
             contentX: contentX,
             contentTrailing: isAgentPanelDocked ? agentPanelWidth : 0,
-            panelInset: isPanelVisible ? agentPanelWidth : 0,
+            // closed, a floating panel rests where its shadow clears the page
+            panelInset: isPanelVisible ? agentPanelWidth : isAgentPanelFloating ? -OverlayPanel.shadowReach : 0,
             panelWidth: agentPanelWidth,
             edge: isLibraryEdgeInLayer
                 ? .init(
@@ -740,7 +740,7 @@ struct MainView: View {
     private var isModalOverlayUp: Bool {
         tabManager.peekTab != nil || tabManager.isSpaceCreatorVisible
             || tabManager.importer != nil
-            || tabManager.feedback != nil || tabManager.liveFolderDraft != nil || tabManager.card != nil
+            || tabManager.feedback?.isHidden == false || tabManager.liveFolderDraft != nil || tabManager.card != nil
             || tabManager.watchDraft?.isPicking == false || tabManager.easelCaptureDraft?.isPicking == false
     }
 
@@ -766,30 +766,10 @@ struct MainView: View {
 
     /// the web card with its rim, as the shell's content host shows it
     private var cardArea: some View {
-        VStack(spacing: 0) {
-            if tabsOnTop, !tabManager.isTabBarHidden {
-                TabBar().padding(.top, BrowserToolbar.top / 2)
-            }
-            if showsToolbar {
-                BrowserToolbar()
-                    .animation(Motion.sidebar) {
-                        $0.padding(.top, BrowserToolbar.top)
-                            .padding(.leading, rim == 0 && isSidebarCollapsed ? BrowserToolbar.top : 0)
-                            .padding(.trailing, toolbarGap)
-                    }
-            }
-            webCard
-                .overlay { LinkHoverCapsule() }
-                // only the rim animates: the host's own resize, already glided by the shell, lands as is
-                .animation(Motion.sidebar) {
-                    $0.padding(.top, showsToolbar ? toolbarGap : rim)
-                        .padding([.trailing, .bottom], rim)
-                }
-                // the visible card frame, for drag-to-split
-                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
-                    frames.contentFrame = $0
-                }
-        }
+        CardColumn(
+            tabsOnTop: tabsOnTop, toolbarSetting: showsToolbarSetting, rim: rim, toolbarGap: toolbarGap,
+            isSidebarCollapsed: isSidebarCollapsed, frames: frames, card: webCard.overlay { LinkHoverCapsule() }
+        )
         // behind everything: the rim, the toolbar row's gaps and an empty space's card
         .background(WindowDragStrip())
     }
@@ -798,6 +778,7 @@ struct MainView: View {
     private func resizeHandle(width: CGFloat) -> some View {
         SidebarResizeHandle(
             width: $storedSidebarWidth,
+            dragged: $draggedSidebarWidth,
             range: Self.sidebarWidthRange,
             scrollerThumb: { [drag] in drag.scrollerThumb },
             scroll: tabManager.sidebarScroll,
@@ -844,16 +825,7 @@ struct MainView: View {
         }
         .overlay { CommandBarPageShield() }
         .overlay(alignment: .topTrailing) { CardCornerControls() }
-        // a site's camera, microphone or location request sits over its page
-        .overlay(alignment: .topLeading) {
-            if let request = tabManager.currentPermissionRequest {
-                PermissionPrompt(request: request)
-                    .environment(\.layoutDirection, .leftToRight)
-                    .padding(14)
-                    .transition(Motion.slide(.top))
-            }
-        }
-        .animation(Motion.panel, value: tabManager.currentPermissionRequest?.id)
+        .overlay { CardQuestions() }
     }
 
     // MARK: - Drag-to-split
@@ -992,7 +964,7 @@ private struct AgentPanelHost: View {
     }
 }
 
-/// the collapsed sidebar's download and agent pills over the page's corner, as they are off-screen with the sidebar;
+/// the collapsed sidebar's download, agent and proxy pills over the page's corner, as they are off-screen with the sidebar;
 /// a view of its own so tint and shelf changes re-run this rather than the window body
 private struct CollapsedDownloadOverlay: View {
     @Environment(TabManager.self) private var tabManager
@@ -1006,6 +978,7 @@ private struct CollapsedDownloadOverlay: View {
                 VStack(spacing: 8) {
                     DownloadPill(isLanding: true)
                     AgentPill()
+                    ProxyPill(isOverPage: true)
                 }
                 .frame(width: 240)
                 .padding(.leading, max(edgeInset, 0) + 12)
@@ -1015,6 +988,7 @@ private struct CollapsedDownloadOverlay: View {
         }
         .animation(Motion.pop, value: collapsed && DownloadManager.shared.shelf.isEmpty)
         .animation(Motion.pop, value: AgentBridge.shared.connectedTitle)
+        .animation(Motion.pop, value: ProxyNotice.shared.reasons)
     }
 }
 
@@ -1085,16 +1059,17 @@ struct CommandBarRoot: View {
     var bar: Bar?
     let environment: Environment
     var report: (CGRect) -> Void = { _ in }
+    var reach: (CGRect) -> Void = { _ in }
 
     var body: some View {
         GeometryReader { geo in
             if let bar {
                 // a fresh bar each time it opens or switches between new tab and address
-                CommandBar(address: bar.address, live: bar.live)
+                CommandBar(address: bar.address, launcher: bar.launcher, live: bar.live, reach: reach)
                     .id(bar.mount)
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("commandBarHost")) } action: { report($0) }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, geo.size.height * 0.2)
+                    .frame(maxWidth: .infinity, alignment: bar.corner ? .trailing : .center)
+                    .padding(.top, bar.corner ? Self.cornerInset : geo.size.height * 0.2)
             }
         }
         .coordinateSpace(.named("commandBarHost"))
@@ -1105,8 +1080,14 @@ struct CommandBarRoot: View {
         .environment(\.layoutDirection, environment.layoutDirection)
     }
 
+    /// the corner bar's gap below the menu bar, equal to its padding from the screen's side
+    static let cornerInset: CGFloat = 24
+
     struct Bar {
         let address: Bool
+        let launcher: Bool
+        /// in the top trailing corner, as ⌥⌘N's over another app
+        let corner: Bool
         let mount: Int
         /// false from the moment it starts to close
         let live: () -> Bool
@@ -1122,9 +1103,17 @@ struct CommandBarRoot: View {
 }
 
 final class CommandBarHost: NSHostingView<CommandBarRoot> {
+    /// ⌥⌘N's bar, which `QuickLaunch` opens and closes rather than its manager
+    var launcher = false
+    /// see `CommandBarRoot.Bar.corner`
+    var corner = false
+    /// once a close has finished
+    var onHidden: () -> Void = {}
     private(set) var shown = false
     /// where the bar is, in this view's flipped coordinates; clicks elsewhere pass through
-    private var barRect = CGRect.zero
+    private(set) var barRect = CGRect.zero
+    /// where the bar's scopes are drawn, past its own frame
+    private(set) var reachRect = CGRect.zero
     /// the grow's progress: 0 hidden, 1 shown, on `Motion.popSpring` from `start`
     private var from: CGFloat = 0
     private var target: CGFloat = 0
@@ -1206,12 +1195,13 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
         func animationDidStop(_ animation: CAAnimation, finished: Bool) { if finished { done() } }
     }
 
-    /// scale about the top centre of this view, in the superlayer's space
+    /// scale about the top centre of this view, or the corner bar's top trailing corner, in the superlayer's space
     private func transform(_ progress: CGFloat, _ layer: CALayer) -> NSValue {
         let scale = 0.97 + 0.03 * progress
         let frame = layer.frame
         let down = layer.superlayer?.contentsAreFlipped() ?? false
-        let dx = frame.midX - layer.position.x
+        let rtl = rootView.environment.layoutDirection == .rightToLeft
+        let dx = (corner ? (rtl ? frame.minX : frame.maxX) : frame.midX) - layer.position.x
         let dy = (down ? frame.minY : frame.maxY) - layer.position.y
         var t = CATransform3DMakeTranslation(-dx, -dy, 0)
         t = CATransform3DConcat(t, CATransform3DMakeScale(scale, scale, 1))
@@ -1238,16 +1228,22 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
         guard !shown else { return }
         isHidden = true
         barRect = .zero
+        reachRect = .zero
         render(rootView.environment)
+        onHidden()
     }
 
     /// first mounted in a window, where its focus can land; a move between windows keeps it
     private func render(_ environment: CommandBarRoot.Environment) {
         let mounted = (shown || !isHidden) && (window != nil || rootView.bar != nil)
         rootView = CommandBarRoot(
-            bar: mounted ? .init(address: address, mount: mount, live: { [weak self] in self?.shown == true }) : nil,
-            environment: environment
-        ) { [weak self] in self?.barRect = $0 }
+            bar: mounted
+                ? .init(
+                    address: address, launcher: launcher, corner: corner, mount: mount,
+                    live: { [weak self] in self?.shown == true }) : nil,
+            environment: environment,
+            report: { [weak self] in self?.barRect = $0 },
+            reach: { [weak self] in self?.reachRect = $0 })
     }
 
     override func viewDidMoveToWindow() {
@@ -1258,14 +1254,15 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
-        guard shown, barRect.contains(convert(point, from: superview)) else { return nil }
+        let local = convert(point, from: superview)
+        guard shown, barRect.contains(local) || reachRect.contains(local) else { return nil }
         return super.hitTest(point)
     }
 
     // MARK: - Early keys
 
-    /// keys typed while the bar is open but its field hasn't the keyboard (⌘T to mount, or a
-    /// re-host as the buttons fold), oldest first, replayed to the field once it has
+    /// keys typed while the bar is open but its field hasn't the keyboard (⌘T to mount),
+    /// oldest first, replayed to the field once it has
     private var heldKeys: [NSEvent] = []
     private var heldSince: CFTimeInterval = 0
     private var hadKeyboard = false
@@ -1285,7 +1282,7 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
     /// what the model says, which is ahead of `shown` until SwiftUI's next update
     private var isOpen: Bool {
         let manager = rootView.environment.tabManager
-        return manager.isCommandBarVisible && manager.addressBarOrigin == nil
+        return launcher ? shown : manager.isCommandBarVisible && manager.addressBarOrigin == nil
     }
 
     func holdEarlyKeys() {
@@ -1389,6 +1386,47 @@ private struct WindowBackdrop: View {
     }
 }
 
+/// the toolbar row over the card, in a view of its own so the shown tab's
+/// dev-page state invalidates this column rather than the window body
+private struct CardColumn<Card: View>: View {
+    @Environment(TabManager.self) private var tabManager
+    let tabsOnTop: Bool
+    let toolbarSetting: Bool
+    let rim: CGFloat
+    let toolbarGap: CGFloat
+    let isSidebarCollapsed: Bool
+    let frames: CardFrames
+    let card: Card
+
+    var body: some View {
+        // a developer page brings the row with it
+        let showsToolbar = (tabsOnTop ? !tabManager.isTabBarHidden : toolbarSetting) || tabManager.unlockedContentTab?.isDevPage == true
+        VStack(spacing: 0) {
+            if tabsOnTop, !tabManager.isTabBarHidden {
+                TabBar().padding(.top, BrowserToolbar.top / 2)
+            }
+            if showsToolbar {
+                BrowserToolbar()
+                    .animation(Motion.sidebar) {
+                        $0.padding(.top, BrowserToolbar.top)
+                            .padding(.leading, rim == 0 && isSidebarCollapsed ? BrowserToolbar.top : 0)
+                            .padding(.trailing, toolbarGap)
+                    }
+            }
+            card
+                // only the rim animates: the host's own resize, already glided by the shell, lands as is
+                .animation(Motion.sidebar) {
+                    $0.padding(.top, showsToolbar ? toolbarGap : rim)
+                        .padding([.trailing, .bottom], rim)
+                }
+                // the visible card frame, for drag-to-split
+                .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) {
+                    frames.contentFrame = $0
+                }
+        }
+    }
+}
+
 /// the find bar and zoom chip over the card, in a view of their own so the
 /// shown tab's changes invalidate this corner rather than the window body
 private struct CardCornerControls: View {
@@ -1401,14 +1439,29 @@ private struct CardCornerControls: View {
                 FindBar(tab: tab)
                     .id(tab.id)
             }
-            if let tab = tabManager.displayedContentTab {
+            if let tab = tabManager.selectedTab {
                 // the find bar brings its own 12pt margin, so the chip only needs one without it
                 ZoomChip(tab: tab)
                     .padding(.top, tabManager.isFindBarVisible ? 0 : 12)
                     .padding(.trailing, 12)
             }
         }
-        .animation(Motion.panel, value: tabManager.displayedContentTab?.zoomLevel)
+        .animation(Motion.panel, value: tabManager.selectedTab?.zoomLevel)
+    }
+}
+
+/// a site's camera, microphone or location request and an agent's fill, over the page or split pane that asked.
+/// apart from the window body, so a divider drag re-runs only this
+private struct CardQuestions: View {
+    @Environment(TabManager.self) private var tabManager
+    @Environment(RearrangeDragState.self) private var rearrange
+
+    var body: some View {
+        let permission = tabManager.currentPermissionRequest, fill = tabManager.currentAgentFill
+        let group = permission == nil && fill == nil ? nil : tabManager.displayedSplitGroup
+        Color.clear
+            .allowsHitTesting(false)
+            .pageQuestions(permission: permission, fill: fill, panes: group.map { rearrange.previewRoot(for: $0) ?? $0.layoutRoot })
     }
 }
 
@@ -1423,9 +1476,82 @@ private struct CardStack: View {
     // the spaces whose pages are kept mounted (current ± 1), refreshed after a
     // switch settles so the set never changes mid-gesture
     @State private var warmSpaceIDs: Set<Space.ID> = []
+    /// the content the latest switch went to; unobserved, so a page-to-page switch costs no extra pass
+    @State private var switched = Switched()
+    /// the content the latest switch left, still drawn until the incoming content has faded in or it has faded out
+    @State private var leaving: Shown?
+    /// the tab the start page last showed for, which keeps it while that tab's first load runs
+    @State private var startPageTab: BrowserTab.ID?
+    /// the latest switch to play, from the content `left` to that of `id`: the next one waits over it to present
+    @State private var playing: (id: [BrowserTab.ID], left: [BrowserTab.ID], play: SplitSwitch)?
 
-    /// a space with no tabs at all — the web card steps aside and lets the
-    /// space's own backdrop (theme colour) fill the area, no start page
+    private final class Switched {
+        var target: Shown?
+        /// false while `target` waits to fade in: what it would fade over is still what shows
+        var began = true
+        /// the switch to `target`, while it plays, and since when
+        var play: (start: CFTimeInterval, play: SplitSwitch)?
+        var serial = 0
+    }
+
+    /// what the card draws: one page, or a split
+    private enum Shown {
+        case page(BrowserTab?)
+        case split(SplitGroup, Space)
+
+        var tabs: [BrowserTab] {
+            switch self {
+            case .page(let tab): tab.map { [$0] } ?? []
+            case .split(let group, let space): space.tabs(in: group)
+            }
+        }
+        var id: [BrowserTab.ID] { tabs.map(\.id) }
+        var isSplit: Bool { if case .split = self { true } else { false } }
+    }
+
+    private struct DrawnSplit: Identifiable {
+        let group: SplitGroup, space: Space, incoming: Bool
+        var id: SplitGroup.ID { group.id }
+    }
+
+    /// a locked space's own page or split is no page: a switch would keep it drawn under what it goes to
+    private var shownNow: Shown {
+        tabManager.unlockedSplitGroup.map { .split($0, tabManager.currentSpace) } ?? .page(tabManager.unlockedContentTab)
+    }
+
+    /// a switch to or from a split keeps what it leaves drawn until the switch has played; a split made
+    /// from or back into the shown page swaps in place
+    private func underneath(_ now: Shown) -> Shown? {
+        guard let before = switched.target?.id == now.id || !switched.began ? leaving : switched.target,
+            before.isSplit || now.isSplit, Set(before.id).isDisjoint(with: now.id)
+        else { return nil }
+        // a page drawn by the card itself, not PageStack, arrives at once
+        if case .page(let tab?) = now, tab.isMiniPlayerActive || tab.loadError != nil || tab.reader != nil || tab.url == nil {
+            return nil
+        }
+        return before
+    }
+
+    /// returns once each pane has presented in this window, was painted under a swipe's peek,
+    /// or has the still it slept with in a window, or after `SplitMorph.presentCap`
+    private func presented(_ tabs: [BrowserTab]) async {
+        var left = 0
+        for tab in tabs where tab.wakeStill == nil && tabManager.pageStack?.painted(tab.id) != true {
+            guard let webView = tab.madeWebView else { continue }
+            left += 1
+            unsafeBitCast(webView, to: WKWebViewPresentationSPI.self)._doAfterNextPresentationUpdate { left -= 1 }
+        }
+        let waking = tabs.filter { $0.wakeStill != nil }
+        func drawn(_ tab: BrowserTab) -> Bool {
+            tab.madeWebView.map { $0.window != nil && !$0.isHiddenOrHasHiddenAncestor } == true
+        }
+        let cap = ContinuousClock.now + SplitMorph.presentCap
+        while left > 0 || !waking.allSatisfy(drawn), ContinuousClock.now < cap, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(4))
+        }
+    }
+
+    /// a space with no tabs at all: no start page, and no card base or shadow, only `EmptyCard`
     private var isEmptySpace: Bool { tabManager.selectedTab == nil }
 
     private var accent: Color { tabManager.currentSpace.appearance.accent }
@@ -1443,15 +1569,33 @@ private struct CardStack: View {
                     .background(tabManager.currentSpace.appearance.cardBase)
                     .environment(\.chromeInk, tabManager.currentSpace.appearance.cardInk)
                     .clipShape(shape)
-            } else if let split = tabManager.displayedSplitGroup {
+            } else {
+                let now = shownNow, under = underneath(now)
+                let play = playing?.id == now.id ? playing?.play : nil
+                let hasBegun = under == nil || play != nil, turnsBack = play == nil && playing?.left == now.id
+                let leftPage = under?.isSplit == false && under?.tabs.isEmpty == false
+                let fadesPage = under.map { Self.fadesPage(now, $0) } == true
+                let pageShows = if !now.isSplit { !fadesPage || play != nil } else { leftPage && (!fadesPage || play == nil) }
+                // whole under a split that comes in over it or uncovers it, and at once, whatever moves the sidebar
+                singleCard(now, under: under, play: play, fades: fadesPage)
+                    // grouped, so a fading card's base and shadow never show through its page
+                    .compositingGroup()
+                    .animation(fadesPage && play != nil ? .spring(SplitMorph.spring) : nil) { $0.opacity(pageShows ? 1 : 0) }
+                    .allowsHitTesting(!now.isSplit && hasBegun)
+                    .zIndex(fadesPage ? 3 : 0)
                 // panes carry their own base, rounding and shadow. keyed, so another split
                 // starts with no pane frames or link pick of this one's
-                SplitContentView(group: split)
-                    .environment(\.layoutDirection, .leftToRight)
-                    .id(split.id)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                singleCard
+                ForEach(drawnSplits(now, under: under)) { split in
+                    let toward: SplitGroup? = if !split.incoming, case .split(let group, _) = now { group } else { nil }
+                    SplitCard(
+                        group: split.group, space: split.space, incoming: split.incoming, isSwitching: under != nil, play: play,
+                        turnsBack: turnsBack, overPage: leftPage, fades: !fadesPage, toward: toward?.layoutRoot)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .allowsHitTesting(split.incoming && hasBegun)
+                        // one turned back to stays under what fades in over it until that turns too
+                        .zIndex(!split.incoming ? 1 : turnsBack ? 0.5 : 2)
+                        .transition(.identity)
+                }
             }
 
             // a pane being rearranged, or a sidebar tab dragged into the content
@@ -1460,6 +1604,50 @@ private struct CardStack: View {
                     .environment(\.layoutDirection, .leftToRight)
             }
         }
+        // what a switch goes to is held unseen until it has presented
+        .task(id: shownNow.id) {
+            #if ARTEMIS_LAB
+                let asked = CACurrentMediaTime()
+            #endif
+            let now = shownNow, under = underneath(now)
+            let turned = leaving?.id == now.id && under != nil ? switched.play : nil
+            switched.target = now
+            switched.play = nil
+            if under != nil || leaving != nil { leaving = under }
+            guard let under else {
+                switched.began = true
+                playing = nil
+                return
+            }
+            switched.began = false
+            func sample(_ shown: Shown) async -> [BrowserTab.ID: PaneEdges] {
+                guard case .split(let group, let space) = shown else { return [:] }
+                let tabs = space.tabs(in: group)
+                return await PaneEdges.sample(group.layoutRoot, tabs: tabs, in: tabManager.pageSize, cap: SplitMorph.sampleCap)
+            }
+            let sampling = Task { Self.morphs(now, under) ? await sample(under) : [:] }
+            if turned == nil { await presented(now.tabs) }
+            // a split opening out of a page grows from its own panes' edges, once they have presented
+            let edges = under.isSplit ? await sampling.value : Self.morphs(now, under) ? await sample(now) : [:]
+            guard !Task.isCancelled else { return }
+            #if ARTEMIS_LAB
+                SplitMorph.waits.append(CACurrentMediaTime() - asked)
+            #endif
+            switched.began = true
+            switched.serial += 1
+            // a switch turned back midway plays on until here, then the same blend the other way round
+            let from = turned.map { start, play in
+                (1 - play.from) * (1 - SplitMorph.spring.value(target: 1.0, time: CACurrentMediaTime() - start))
+            }
+            let play = SplitSwitch(serial: switched.serial, from: from ?? 0, morphs: Self.morphs(now, under), edges: edges)
+            switched.play = (CACurrentMediaTime(), play)
+            playing = (now.id, under.id, play)
+            try? await Task.sleep(for: .seconds(play.duration))
+            guard !Task.isCancelled else { return }
+            switched.play = nil
+            leaving = nil
+            playing = nil
+        }
         // seeded at once so the first swipe already has its neighbours mounted
         .onAppear {
             if warmSpaceIDs.isEmpty { warmSpaceIDs = tabManager.neighborSpaceIDs() }
@@ -1467,8 +1655,8 @@ private struct CardStack: View {
         // mounting a page that is about to show blocks main; unhiding does not. a
         // committed swipe's neighbours mount at once, a slide's after it finishes;
         // loading unloaded neighbours waits for idle
-        .task(id: tabManager.contentSpaceID ?? tabManager.selectedSpaceID) {
-            if !tabManager.switchSlides || tabManager.contentSpaceID != nil {
+        .task(id: tabManager.selectedSpaceID) {
+            if !tabManager.switchSlides {
                 warmSpaceIDs = tabManager.neighborSpaceIDs()
             }
             try? await Task.sleep(for: .milliseconds(450))
@@ -1478,36 +1666,67 @@ private struct CardStack: View {
         }
     }
 
+    /// a switch to or from a split, whose gaps open, close or stay as the incoming content fades in
+    private static func morphs(_ now: Shown, _ under: Shown) -> Bool {
+        (now.isSplit || under.isSplit) && !now.tabs.isEmpty && !under.tabs.isEmpty
+    }
+
+    /// a split in a Glass space has no backdrop of its own for its gaps to show, so the page fades above it instead
+    private static func fadesPage(_ now: Shown, _ under: Shown) -> Bool {
+        switch (now, under) {
+        case (.split(_, let space), .page(_?)), (.page(_?), .split(_, let space)): space.appearance.fill == .glass
+        default: false
+        }
+    }
+
     /// web views kept mounted: the shown page and the warm neighbours (current ± 1
     /// space). PageStack keeps the page a switch fades from until the fade lands
     private var mountedTabs: [BrowserTab] {
         var tabs: [BrowserTab] = []
         func add(_ tab: BrowserTab?) {
             // a page on its first load mounts too; PageStack holds it clear until it commits
-            guard let tab, tab.url != nil || BrowserTab.skipsPaintWait && tab.awaitingMount != nil,
+            guard let tab, tab.url != nil || BrowserTab.skipsPaintWait && tab.lastAttemptedURL != nil,
                 !tabs.contains(where: { $0.id == tab.id })
             else { return }
             tabs.append(tab)
         }
+        // a split's pane stays out: mounted here at full width it would rewrap and lose its reader's place
+        func addUnsplit(_ tab: BrowserTab?, of space: Space) {
+            guard let tab, space.splitGroup(containing: tab.id) == nil else { return }
+            add(tab)
+        }
         // what's shown, even before the warm set refreshes
-        add(tabManager.displayedContentTab)
+        add(tabManager.selectedTab)
         for space in tabManager.spaces where warmSpaceIDs.contains(space.id) {
-            add(tabManager.shownPage(in: space))
+            addUnsplit(tabManager.shownPage(in: space), of: space)
         }
         // under a favourite the space's own tab stays mounted, so going back unhides it
         let current = tabManager.currentSpace
-        add(tabManager.selectedTab(in: current) ?? current.firstOpenTab)
+        addUnsplit(tabManager.selectedTab(in: current) ?? current.firstOpenTab, of: current)
         return tabs
     }
 
-    /// the single-page card: its mounted web views, the error/start fallbacks, base, rounding and shadow
+    private func drawnSplits(_ now: Shown, under: Shown?) -> [DrawnSplit] {
+        [(under, false), (now, true)].compactMap { shown, incoming in
+            guard case .split(let group, let space)? = shown else { return nil }
+            return DrawnSplit(group: group, space: space, incoming: incoming)
+        }
+    }
+
+    /// the single-page card: its mounted web views, the error/start fallbacks, base, rounding and shadow.
+    /// under a split it holds only the page the split comes in over. `fades`: the whole card does, shadow included
     @ViewBuilder
-    private var singleCard: some View {
-        let shown = tabManager.displayedContentTab
+    private func singleCard(_ now: Shown, under: Shown?, play: SplitSwitch?, fades: Bool) -> some View {
+        let isPage = !now.isSplit, isCovered = under?.isSplit == true
+        let shown: BrowserTab? =
+            switch (now, under) {
+            case (.page(let tab), _), (.split, .page(let tab)?): tab
+            default: nil
+            }
         ZStack {
             let shownID = shown?.loadError == nil ? shown?.id : nil
-            let tabs = mountedTabs
-            PageStack(tabs: tabs, shownID: shownID)
+            let tabs = isPage ? mountedTabs : shown.map { [$0] } ?? []
+            PageStack(tabs: tabs, shownID: shownID, isCovered: isCovered)
             ForEach(tabs) { tab in
                 Color.clear
                     .pageDialog(for: tab, isShown: tab.id == shownID)
@@ -1522,13 +1741,13 @@ private struct CardStack: View {
                 ErrorPage(tab: tab)
             } else if let tab = shown, tab.reader != nil {
                 SavedCopyLabel(tab: tab)
-            } else if shown?.url == nil {
-                // an empty space reveals the window's backdrop, with the mark's glass in the backdrop's scheme
+            } else if isPage, shown?.url == nil {
                 if isEmptySpace {
-                    HeldMark(side: 176)
-                        .environment(\.colorScheme, tabManager.currentSpace.appearance.chromeInk == .white ? .dark : .light)
-                } else {
+                    EmptyCard(shape: shape, appearance: tabManager.currentSpace.appearance)
+                } else if shown?.lastAttemptedURL == nil || shown?.id == startPageTab {
+                    // a page first loading out of sight leaves the page it replaces up until it commits
                     StartPage()
+                        .onChange(of: shown?.id, initial: true) { startPageTab = shown?.id }
                 }
             }
         }
@@ -1550,10 +1769,48 @@ private struct CardStack: View {
             }
         }
         .clipShape(shape)
-        // no shadow over an empty space, so the card melts into the backdrop
-        .shadow(color: .black.opacity(isEmptySpace ? 0 : 0.35), radius: 12, y: 3)
+        // no shadow over an empty space, so the card melts into the backdrop, nor under a split, which casts its own
+        .background {
+            let isCast = isPage ? !isEmptySpace && (!isCovered || play != nil || fades) : shown != nil && (play == nil || fades)
+            PathShadow(shape: shape, opacity: isCast ? 0.35 : 0, radius: 12, y: 3, play: fades ? nil : play)
+        }
     }
 }
+
+/// a space with no pages: a faint card in the backdrop's ink where its page would sit, the mark's glass at
+/// its centre in the backdrop's scheme
+private struct EmptyCard: View {
+    let shape: UnevenRoundedRectangle
+    let appearance: SpaceAppearance
+
+    var body: some View {
+        let ink = appearance.chromeInk
+        ZStack {
+            shape.fill(ink.opacity(0.06))
+                // half the stroke shows inside the card's clip
+                .overlay(shape.stroke(ink.opacity(0.08), lineWidth: 2))
+                .allowsHitTesting(false)
+            HeldMark(side: 176, glyph: appearance.markGlyph)
+                .environment(\.colorScheme, ink == .white ? .dark : .light)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("No pages open")
+        #if ARTEMIS_LAB
+        .onAppear { EmptyCardProbe.shows += 1; EmptyCardProbe.shown = true }
+        .onDisappear { EmptyCardProbe.shown = false }
+        #endif
+    }
+}
+
+#if ARTEMIS_LAB
+/// the empty space's card: how often it has appeared, and whether it shows now
+enum EmptyCardProbe {
+    static var shows = 0
+    static var shown = false
+    /// the mark's base colour as drawn
+    static var markBase: RGBA?
+}
+#endif
 
 /// the panel's page-side look, shared with the shell's mask and shadow that draw its edge mid-slide
 enum OverlayPanel {
@@ -1561,6 +1818,8 @@ enum OverlayPanel {
     static let shadowOpacity = 0.45
     static let shadowRadius: CGFloat = 18
     static let shadowX: CGFloat = 6
+    /// how far the shadow shows past the panel: the blur's three standard deviations and its offset
+    static let shadowReach = 3 * shadowRadius + shadowX
 }
 
 /// the overlay sidebar's backdrop: the window's position-driven SpaceBackdrop
@@ -1598,11 +1857,11 @@ private struct OverlayPanelBackground: View {
                         .allowsHitTesting(false)
                 }
             }
-            // gated to clear rather than branched, so the substrate's VEV stays
-            // mounted and never grey-flashes mid-slide
-            .shadow(
-                color: .black.opacity(OverlayPanel.shadowOpacity * (1 - glass)), radius: OverlayPanel.shadowRadius,
-                x: onRight ? -OverlayPanel.shadowX : OverlayPanel.shadowX, y: 0)
+            .background {
+                PathShadow(
+                    shape: shape, opacity: OverlayPanel.shadowOpacity * (1 - glass), radius: OverlayPanel.shadowRadius,
+                    x: onRight ? -OverlayPanel.shadowX : OverlayPanel.shadowX)
+            }
             .allowsHitTesting(false)
             .environment(\.layoutDirection, .leftToRight)
     }

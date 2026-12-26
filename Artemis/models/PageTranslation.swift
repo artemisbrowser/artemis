@@ -96,8 +96,19 @@ enum PageTranslation {
         return await frameTree(of: webView).map(flat)
     }
 
+    /// every frame of the page after the frames it sits in, outermost first; nil without the frame-tree SPI
+    static func framePaths(in webView: WKWebView) async -> [[WKFrameInfo]]? {
+        func paths(_ node: FrameNode, in outer: [WKFrameInfo]) -> [[WKFrameInfo]] {
+            let path = outer + [node.info]
+            return [path] + node.children.flatMap { paths($0, in: path) }
+        }
+        return await frameTree(of: webView).map { paths($0, in: []) }
+    }
+
     private static func frameTree(of webView: WKWebView) async -> FrameNode? {
         guard webView.responds(to: NSSelectorFromString("_frames:")) else { return nil }
+        // a hidden page's process gets no CPU on a busy Mac until a script raises it; `_frames:` doesn't
+        webView.callAsyncJavaScript("", in: nil, in: .defaultClient)
         return await withCheckedContinuation { done in
             unsafeBitCast(webView, to: WKWebViewFramesSPI.self)._frames { node in
                 done.resume(returning: node.map(FrameNode.init))
@@ -409,7 +420,7 @@ final class PageTranslator {
     }
 
     func start() {
-        task = Task { await run() }
+        task = Task { [weak self] in await self?.run() }
     }
 
     /// `restoring` puts the original text back in every frame

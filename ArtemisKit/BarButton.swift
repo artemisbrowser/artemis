@@ -8,6 +8,8 @@ extension EnvironmentValues {
     @Entry public var addonDesign: (any AddonDesign)? = nil
     /// a bar's glyphs, rings and highlights: white on a dark bar, `.primary` on glass over a page
     @Entry public var barInk: Color = .white
+    /// the bar's one button: it is as big as the glass, not 4 pt clear of its edge
+    @Entry var isAloneInBar = false
 }
 
 /// a bar button's round face: a circle of ink under the pointer, a firmer one while it's on
@@ -15,6 +17,7 @@ public struct BarFace: ViewModifier {
     let isOn: Bool
     @Environment(\.barInk) private var ink
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isAloneInBar) private var isAlone
     @State private var isHovering = false
 
     public init(isOn: Bool) { self.isOn = isOn }
@@ -23,7 +26,7 @@ public struct BarFace: ViewModifier {
         content
             .font(.system(size: 13, weight: .medium))
             .foregroundStyle(ink.opacity(isEnabled ? (isOn || isHovering ? 1 : 0.8) : 0.3))
-            .frame(width: 30, height: 30)
+            .frame(width: isAlone ? 38 : 30, height: isAlone ? 38 : 30)
             .background(ink.opacity(isOn ? 0.22 : isHovering && isEnabled ? 0.13 : 0), in: Circle())
             .contentShape(Circle())
             .onHover { isHovering = $0 }
@@ -91,8 +94,11 @@ public struct BarGroup<Content: View>: View {
     public init(@ViewBuilder _ content: () -> Content) { self.content = content() }
 
     public var body: some View {
-        HStack(spacing: 2) { content }
-            .padding(4)
-            .glassEffect(.regular, in: .capsule)
+        Group(subviews: content) { buttons in
+            HStack(spacing: 2) { buttons }
+                .padding(buttons.count == 1 ? 0 : 4)
+                .environment(\.isAloneInBar, buttons.count == 1)
+                .glassEffect(.regular, in: .capsule)
+        }
     }
 }

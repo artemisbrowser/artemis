@@ -52,6 +52,37 @@ extension SelfTest {
         record(
             "tooltip: and one whose shortcut goes stops watching",
             withKeys > 0 && afterLosingKeys == 0, "\(afterLosingKeys) left")
+
+        // a control in a window of its own gets the floating panel
+        let other = NSPanel(contentRect: CGRect(x: 40, y: 40, width: 40, height: 40), styleMask: .borderless, backing: .buffered, defer: false)
+        other.isReleasedWhenClosed = false
+        other.orderFront(nil)
+        func floating() -> TooltipState.Active {
+            TooltipState.Active(
+                id: UUID(), text: "tip", keys: ["⌘", "K"], anchor: .zero, cursor: .zero, style: .cursor, windowNumber: other.windowNumber)
+        }
+        var counts: [Int] = []
+        // twice, as the hidden bubble is drawn again by the next one
+        for _ in 0..<2 {
+            let tip = floating()
+            state.show(tip)
+            await settle { TooltipState.keycapMonitors > before }
+            counts.append(TooltipState.keycapMonitors - before)
+            state.hideNow(id: tip.id)
+            await settle(.seconds(1)) { TooltipState.keycapMonitors == before }
+            counts.append(TooltipState.keycapMonitors - before)
+        }
+        record("tooltip: a hidden floating one watches no keys, and the next one does again", counts == [1, 0, 1, 0], "\(counts)")
+        do {
+            let short = TooltipState()
+            short.show(floating())
+            await settle { TooltipState.keycapMonitors > before }
+        }
+        await settle(.seconds(1)) { TooltipState.keycapMonitors == before }
+        record(
+            "tooltip: a window that goes with a floating one up leaves nothing watching",
+            TooltipState.keycapMonitors == before, "\(TooltipState.keycapMonitors - before) left")
+        other.close()
     }
 }
 #endif

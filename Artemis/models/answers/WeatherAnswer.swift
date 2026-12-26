@@ -62,7 +62,7 @@ enum WeatherAnswer {
             return nil
         }
         let words = place.split(separator: " ").filter { !["in", "at", "for", "like"].contains($0) }
-        let calendar = Calendar.current
+        let calendar = Answer.calendar(in: .current)
         let today = calendar.startOfDay(for: now)
         guard words.count <= 4, words.allSatisfy({ $0.allSatisfy { $0.isLetter || "-',.".contains($0) } }),
             let day = DateAnswer.date(phrase, today: today, calendar: calendar, future: false), day < today,
@@ -220,7 +220,7 @@ enum WeatherAnswer {
         let title = "\(whole(high))° / \(whole(low))°" + (fahrenheit ? "F" : "C")
         let rain = (daily["precipitation_sum"] as? [Double])?.first.map { "Rain \(Answer.number($0, digits: inches ? 2 : 1)) \(inches ? "in" : "mm")" }
         let wind = (daily["wind_speed_10m_max"] as? [Double])?.first.map { "Wind up to \(whole($0)) \(miles ? "mph" : "km/h")" }
-        let spoken = date.formatted(Date.FormatStyle(timeZone: .gmt).weekday(.wide).day().month(.wide).year().locale(Answer.locale))
+        let spoken = date.formatted(Answer.date(in: .gmt).weekday(.wide).day().month(.wide).year())
         return Answer(
             id: "weather", title: title, caption: [spot.full, spoken, sky.name].filter { !$0.isEmpty }.joined(separator: " · "),
             body: ["High \(whole(high))°", "Low \(whole(low))°", rain, wind].compactMap { $0 }.joined(separator: " · ")

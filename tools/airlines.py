@@ -2,15 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
-"""Writes Artemis/models/answers/Airlines.swift from the CC0 VRS standing data adsb.lol serves:
-airlines with at least 20 routes heard, their IATA code on the one with most routes. Run from the repo root."""
-import collections, csv, gzip, io, re, urllib.request
+"""Writes Artemis/models/answers/Airlines.swift and flights.bin from the CC0 VRS standing data adsb.lol serves:
+airlines with at least 20 routes heard, their IATA code on the one with most routes, and the numbers each one flies.
+Run from the repo root."""
+import collections, csv, gzip, io, re, urllib.request, zlib
 
 def fetch(url):
     return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Artemis"}), timeout=60).read()
 
 airlines = csv.DictReader(io.StringIO(fetch("https://raw.githubusercontent.com/vradarserver/standing-data/main/airlines/schema-01/airlines.csv").decode("utf-8-sig")))
-routes = csv.DictReader(io.StringIO(gzip.decompress(fetch("https://vrs-standing-data.adsb.lol/routes.csv.gz")).decode("utf-8-sig")))
+routes = list(csv.DictReader(io.StringIO(gzip.decompress(fetch("https://vrs-standing-data.adsb.lol/routes.csv.gz")).decode("utf-8-sig"))))
 heard = collections.Counter(r["AirlineCode"] for r in routes)
 rows = [a for a in airlines if re.fullmatch("[A-Z]{3}", a["ICAO"] or "") and heard[a["ICAO"]] >= 20]
 owner = {}
@@ -29,4 +30,23 @@ nonisolated extension FlightAnswer {{
         """
 }}
 ''')
-print(len(lines), "airlines")
+numbers = collections.defaultdict(set)
+for r in routes:
+    if re.fullmatch("[0-9]{1,4}", r["Callsign"][3:]):
+        numbers[r["Callsign"][:3]].add(int(r["Callsign"][3:]))
+# per airline: its ICAO code, the byte count of what follows (24 bits, big-endian), then each step up from the
+# number before it, from -1, seven bits a byte, low bits first, the top bit set while more follow. raw deflate over all
+packed = bytearray()
+for code in sorted(a["ICAO"] for a in rows):
+    steps, last = bytearray(), -1
+    for number in sorted(numbers[code]):
+        step, last = number - last, number
+        while step >= 128:
+            steps.append(128 | step & 127)
+            step >>= 7
+        steps.append(step)
+    packed += code.encode() + len(steps).to_bytes(3, "big") + steps
+deflate = zlib.compressobj(9, zlib.DEFLATED, -15)
+packed = deflate.compress(bytes(packed)) + deflate.flush()
+open("Artemis/models/answers/flights.bin", "wb").write(packed)
+print(len(lines), "airlines,", sum(len(numbers[a["ICAO"]]) for a in rows), "flight numbers in", len(packed), "bytes")

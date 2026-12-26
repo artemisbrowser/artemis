@@ -12,12 +12,6 @@ import WebKit
     func _setWindowOcclusionDetectionEnabled(_ enabled: Bool)
 }
 
-/// private WKWebView SPI: runs the block once the web view has put its next
-/// frame on screen, so a change made in script is visible, not just applied
-@objc private protocol WKWebViewPresentationSPI {
-    func _doAfterNextPresentationUpdate(_ updateBlock: @escaping () -> Void)
-}
-
 /// one caption track the page exposes
 private struct CaptionTrack: Identifiable, Equatable {
     let id: String
@@ -67,7 +61,7 @@ final class MiniPlayer {
     @ObservationIgnored private var pollTimer: Timer?
     /// a faster timer for caption text alone
     @ObservationIgnored private var captionTimer: Timer?
-    /// the page has captions `caption()` could read: a site profile's overlay or a live text track
+    /// captions have been live this session: a selected track, profile caption text, or a text track not disabled
     @ObservationIgnored private var hasCaptionSource = false
     @ObservationIgnored private var aspectApplied = false
 
@@ -406,7 +400,7 @@ final class MiniPlayer {
 
     /// jump by the configured interval; `direction` is -1 (back) or +1 (forward)
     func skip(_ direction: Double) {
-        let s = max(1, UserDefaults.standard.object(forKey: Self.skipSecondsKey) as? Double
+        let s = max(1, (UserDefaults.standard.object(forKey: Self.skipSecondsKey) as? Double).map(Self.seconds)
             ?? Self.defaultSkipSeconds)
         var t = currentTime + direction * s
         if duration > 0 { t = min(t, duration) }
@@ -518,6 +512,10 @@ final class MiniPlayer {
     /// "" turns captions off
     func selectCaption(_ id: String) {
         activeCaptionID = id
+        if !id.isEmpty {
+            hasCaptionSource = true
+            updateCaptionTimer()
+        }
         let arg = id.isEmpty ? "''" : "'\(id.jsEscaped)'"
         eval("window.__artemisPip && window.__artemisPip.ccSelect(\(arg))")
     }
@@ -748,10 +746,14 @@ final class MiniPlayer {
         }
     }
 
-    /// a page can replace `state()`, so its numbers are bounded before they size a panel or a range
+    /// a page can replace `state()`, so its numbers are bounded before they size a panel, a range or a slider
     static func seconds(_ value: Any?) -> Double {
         guard let value = value as? Double, value.isFinite else { return 0 }
         return min(max(value, 0), 1e7)
+    }
+
+    private static func level(_ value: Any?) -> Double? {
+        (value as? Double).flatMap { $0.isFinite ? min(max($0, 0), 1) : nil }
     }
 
     static func videoSize(_ state: [String: Any]) -> (Double, Double)? {
@@ -813,30 +815,27 @@ final class MiniPlayer {
 
     /// catalogs every labelled page button per site, an incognito page's excepted; the
     /// allowed ones showing now become pills, read each tick so a Settings toggle applies live
-    private func pollButtons() {
-        guard let webView, let host = siteHost else { return }
-        let catalogs = tab?.isPrivate == false
-        webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.buttons()") {
-            [weak self] result, _ in
-            guard let self, let labels = result as? [String] else { return }
-            let allowed = catalogs
-                ? PiPSiteButtons.merge(host: host, labels: labels) : PiPSiteButtons.allowed(host: host)
-            let shown = labels.filter { allowed.contains($0) }
-            if shown != self.pageButtons { self.pageButtons = shown }
-        }
+    private func showButtons(_ labels: [String]) {
+        guard let host = siteHost else { return }
+        let allowed = tab?.isPrivate == false
+            ? PiPSiteButtons.merge(host: host, labels: labels) : PiPSiteButtons.allowed(host: host)
+        let shown = labels.filter { allowed.contains($0) }
+        if shown != pageButtons { pageButtons = shown }
     }
 
     private func pollState() {
         // an orphan: its tab is gone or has replaced its view
         guard let webView, let panel, tab?.webView === webView else { return dismiss() }
-        pollButtons()
         webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
             [weak self] result, _ in
             guard let self, let d = result as? [String: Any] else { return }
+            if let labels = d["buttons"] as? [String] { self.showButtons(labels) }
+            // no video: only its buttons, none
+            guard d["playing"] != nil else { return }
             self.isPlaying = (d["playing"] as? Bool) ?? false
             self.duration = Self.seconds(d["duration"])
             self.muted = (d["muted"] as? Bool) ?? false
-            if !self.isAdjustingVolume { self.volume = (d["volume"] as? Double) ?? self.volume }
+            if !self.isAdjustingVolume { self.volume = Self.level(d["volume"]) ?? self.volume }
             self.activeCaptionID = (d["ccActive"] as? String) ?? ""
             let captionSource = (d["capSource"] as? Bool) ?? false
             if captionSource != self.hasCaptionSource {
@@ -880,7 +879,7 @@ private extension String {
 // MARK: - Chrome overlay
 
 /// the panel's controls; while hidden they stop hit-testing so clicks reach the page
-private struct MiniPlayerChrome: View {
+struct MiniPlayerChrome: View {
     @Bindable var player: MiniPlayer
     @AppStorage(MiniPlayer.cornerRadiusKey) private var cornerRadius = MiniPlayer.defaultCornerRadius
     @AppStorage(MiniPlayer.skipSecondsKey) private var skipSeconds = MiniPlayer.defaultSkipSeconds
@@ -963,7 +962,7 @@ private struct MiniPlayerChrome: View {
                     label: player.autoScroll ? "Stop auto-scroll" : "Auto-scroll", glass: true
                 ) { player.autoScroll.toggle() }
             }
-            ChromeButton(symbol: "xmark", label: "Close mini player", glass: true) { player.dismiss() }
+            ChromeButton(symbol: "xmark", label: "Close Mini-Player", glass: true) { player.dismiss() }
         }
     }
 
@@ -1036,9 +1035,8 @@ private struct MiniPlayerChrome: View {
     /// otherwise (the interval is user-configurable to anything)
     static func skipSymbol(forward: Bool, seconds: Double) -> String {
         let base = forward ? "goforward" : "gobackward"
-        let n = Int(seconds)
-        return (Double(n) == seconds && [5, 10, 15, 30, 45, 60, 75, 90].contains(n))
-            ? "\(base).\(n)" : base
+        guard let n = Int(exactly: seconds), [5, 10, 15, 30, 45, 60, 75, 90].contains(n) else { return base }
+        return "\(base).\(n)"
     }
 
     /// seconds → m:ss (or h:mm:ss past an hour)
@@ -1356,7 +1354,7 @@ private struct CallControls: View {
                     CallButton(symbol: "phone.down.fill", label: "Leave call", tint: .red) { player.leaveCall() }
                 }
                 Spacer(minLength: 0)
-                CallButton(symbol: "xmark", label: "Close mini player") { player.dismiss() }
+                CallButton(symbol: "xmark", label: "Close Mini-Player") { player.dismiss() }
             }
             .padding(.horizontal, MiniPlayer.callInset)
             .frame(height: MiniPlayer.callControlsHeight)
@@ -2185,8 +2183,8 @@ struct NotchFace: View {
                 .overlay(shape.fill(.white.opacity(hovered && Motion.reduceMotion ? 0.18 : 0)).allowsHitTesting(false))
         }
         .buttonStyle(.plain)
-        .tooltip("Show Mini Player")
-        .accessibilityLabel("Show Mini Player")
+        .tooltip("Show Mini-Player")
+        .accessibilityLabel("Show Mini-Player")
         .environment(\.layoutDirection, .leftToRight)
         .scaleEffect(hovered && !Motion.reduceMotion ? PiPGesture.notchHover : 1, anchor: onRight ? .trailing : .leading)
         .animation(Motion.hover, value: hovered)
@@ -2642,6 +2640,26 @@ extension MiniPlayer {
         return '';
       }
 
+      // the labels of buttons up right now; state() runs at 4Hz, the scan ~1Hz
+      function buttons() {
+        var now = Date.now();
+        if (st.btnCache && now - st.btnAt < 900) return st.btnCache;
+        st.btnAt = now;
+        try { sweep(); } catch (e) {}
+        try { st.btnCache = scanButtons(); } catch (e) { st.btnCache = []; }
+        return st.btnCache;
+      }
+
+      // a profile caption element with text: captions the site draws itself
+      function capShown() {
+        var sels = (st.prof && st.prof.cap) || [], scope = st.root || document;
+        for (var i = 0; i < sels.length; i++) {
+          var el = null; try { el = scope.querySelector(sels[i]); } catch (e) {}
+          if (el && (el.textContent || '').trim()) return true;
+        }
+        return false;
+      }
+
       function ccImpl() {
         if (st.prof && st.prof.cc) return st.prof.cc;
         return nativeCC(function () { return st.video; });
@@ -2793,17 +2811,21 @@ extension MiniPlayer {
         apply: apply,
         remove: remove,
         state: function () {
-          var v = st.video; if (!v) return null;
+          var v = st.video; if (!v) return { buttons: [] };
           var active = ''; try { active = ccImpl().active() || ''; } catch (e) {}
           var ad = false;
           try { ad = !!(st.root && st.root.classList &&
             (st.root.classList.contains('ad-showing') || st.root.classList.contains('ad-interrupting'))); } catch (e) {}
           var sk = null; try { sk = findSkip(); } catch (e) {}
           try { moveSkip(); } catch (e) {}
-          var capSource = !!(st.prof && st.prof.cap && st.prof.cap.length);
-          if (v.textTracks) for (var i = 0; i < v.textTracks.length; i++)
+          var capSource = st.capSeen || !!active || capShown();
+          if (v.textTracks) for (var i = 0; i < v.textTracks.length; i++) {
             if (v.textTracks[i].mode !== 'disabled') capSource = true;
-          return { ad: ad, capSource: capSource,
+            if (st.capCustom && v.textTracks[i].mode === 'showing') v.textTracks[i].mode = 'hidden';
+          }
+          if (capSource && !st.capSeen && st.capCustom) try { capText(); } catch (e) {}
+          st.capSeen = capSource;
+          return { ad: ad, capSource: capSource, buttons: buttons(),
             skippable: !!sk, skipLabel: sk ? sk.label : '',
             playing: !v.paused, current: v.currentTime || 0,
             duration: isFinite(v.duration) ? v.duration : 0, muted: !!v.muted,
@@ -2827,17 +2849,7 @@ extension MiniPlayer {
         ccList: function () { try { return ccImpl().list() || []; } catch (e) { return []; } },
         ccActive: function () { try { return ccImpl().active() || ''; } catch (e) { return ''; } },
         ccSelect: function (id) {
-          try { var c = ccImpl(); if (!id) { if (c.off) c.off(); } else c.select(id); } catch (e) {}
-        },
-        // the labels of buttons up right now; Swift polls at 4Hz, the scan runs ~1Hz
-        buttons: function () {
-          if (!st.video) return [];
-          var now = Date.now();
-          if (st.btnCache && now - st.btnAt < 900) return st.btnCache;
-          st.btnAt = now;
-          try { sweep(); } catch (e) {}
-          try { st.btnCache = scanButtons(); } catch (e) { st.btnCache = []; }
-          return st.btnCache;
+          try { var c = ccImpl(); if (!id) { if (c.off) c.off(); } else { c.select(id); st.capSeen = true; } } catch (e) {}
         },
         clickAllowed: function (label) {
           try {

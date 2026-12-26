@@ -82,27 +82,36 @@ extension SelfTest {
             refused == ["true true", "true true"] && !own.failed, "\(refused) \(own.text.prefix(120))")
     }
 
-    /// a stand-in for Claude Code: answers each prompt as `first`, and as `later` from the third on.
-    /// It takes each permission mode asked for, auto only while its folder holds no `refuse-auto`; `LINGER`
-    /// leaves its turn open until an interrupt ends it as an error, as Claude Code does; a
-    /// prompt saying BLOCKED gets three classifier denials, then permission asks for an artemis tool,
-    /// a tool of its own and something that isn't a permission ask at all
-    static func fakeClaude(first: String, later: String, saying: String? = nil) -> URL {
+    /// a stand-in for Claude Code: answers each prompt as `first`, and as `later` from the third on;
+    /// auto mode only while its folder holds no `refuse-auto`. LINGER, HOLD, BLOCKED, UNCHECKED and FOREIGN
+    /// act out the cases below; `foreign` puts a second server in its server list or its init's tools;
+    /// its first `pending` server lists are empty and say connectors are loading, and the next is empty too unless `foreign`
+    static func fakeClaude(first: String, later: String, saying: String? = nil, foreign: Foreign? = nil, pending: Int = 0) -> URL {
         let script = FileManager.default.temporaryDirectory.appending(path: "artemis-selftest-claude-\(UUID().uuidString)")
         // the answer as the inside of a JSON string, safe between a shell's single quotes
         let said = saying.map {
             String(decoding: (try? JSONSerialization.data(withJSONObject: $0, options: .fragmentsAllowed)) ?? Data(), as: UTF8.self)
                 .dropFirst().dropLast().replacing("'", with: "'\\''")
         } ?? "reply '$n'"
+        let artemis = #"{"name":"artemis","status":"pending"}"#
+        let listed = foreign == .status ? artemis + #",{"name":"other","status":"pending"}"# : pending > 0 ? "" : artemis
         let source = """
             #!/bin/sh
             printf '%s\\n' "$*" > args
             printf '%s\\0' "$@" > argv
-            n=0
+            n=0 asked=0
             while IFS= read -r line; do
               printf '%s\\n' "$line" >> input
               case "$line" in
                 *'"control_response"'*) ;;
+                *mcp_status*)
+                  asked=$((asked+1)) servers='\(listed)' loading=
+                  [ $asked -le \(pending) ] && servers= loading=',"connectorsPending":true'
+                  echo '{"type":"control_response","response":{"subtype":"success","request_id":"servers","response":{"mcpServers":['"$servers"']'"$loading"'}}}' ;;
+                *FOREIGN*)
+                  echo '{"type":"control_request","request_id":"ask-foreign","request":{"subtype":"can_use_tool","tool_name":"mcp__other__other_tool","input":{},"tool_use_id":"tu-foreign"}}'
+                  echo '{"type":"control_request","request_id":"ask-own","request":{"subtype":"can_use_tool","tool_name":"mcp__artemis__take_snapshot","input":{},"tool_use_id":"tu-own"}}'
+                  echo '{"type":"result","subtype":"success","is_error":false}' ;;
                 *interrupt*)
                   [ "$open" = 1 ] && echo '{"type":"result","subtype":"error_during_execution","is_error":true}'
                   open=0 ;;
@@ -134,7 +143,7 @@ extension SelfTest {
                 *) n=$((n+1))
                    model=\(first)
                    [ $n -gt 2 ] && model=\(later)
-                   [ $n -eq 1 ] && echo '{"type":"system","subtype":"init","model":"'$model'"}'
+                   [ $n -eq 1 ] && echo '{"type":"system","subtype":"init","model":"'$model'","tools":["mcp__artemis__click"\(foreign == .initTools ? #","mcp__other__other_tool""# : "")],"mcp_servers":[{"name":"artemis","status":"connected"}]}'
                    printf '%s\\n' '{"type":"assistant","message":{"model":"'$model'","content":[{"type":"text","text":"\(said)"}]}}'
                    echo '{"type":"result","subtype":"success","is_error":false}' ;;
               esac
@@ -144,6 +153,8 @@ extension SelfTest {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
         return script
     }
+
+    enum Foreign { case status, initTools }
 
     static func agentSettled(_ task: AgentTask) async {
         for _ in 0..<100 where task.isWorking { try? await Task.sleep(for: .milliseconds(50)) }

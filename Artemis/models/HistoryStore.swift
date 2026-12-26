@@ -100,7 +100,7 @@ struct HistoryMatch {
 final class HistoryStore {
     private(set) var entries: [HistoryEntry] = []
 
-    @ObservationIgnored private let fileURL: URL
+    @ObservationIgnored let fileURL: URL
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored private static let maxEntries = 5000
 
@@ -111,7 +111,7 @@ final class HistoryStore {
     }
 
     nonisolated static func read(_ url: URL) -> [HistoryEntry]? {
-        AppStorageLocation.loadDurable([HistoryEntry].self, from: url)
+        AppStorageLocation.loadRows([HistoryEntry].self, from: url)
     }
 
     /// the trail without the pages every visit to which was in a space of `locked`
@@ -272,15 +272,18 @@ final class HistoryStore {
         let gone = entries.filter(shouldForget).map(\.url)
         guard !gone.isEmpty else { return }
         entries.removeAll(where: shouldForget)
+        isErasing = true
         scheduleSave()
     }
 
     /// drop everything visited from `date` up to `end`; `.distantPast` alone wipes the lot
     func clear(since date: Date, until end: Date = .distantFuture) {
-        if date == .distantPast, end == .distantFuture { AppStorageLocation.discardUnreadable(of: fileURL) }
+        // a full clear takes the copies on disk too: a backup or a lost file can hold what isn't listed
+        let clearsDisk = date == .distantPast && end == .distantFuture && AppStorageLocation.isOnDisk(fileURL)
+        if clearsDisk { AppStorageLocation.discardUnreadable(of: fileURL) }
         let before = entries.count
         entries.removeAll { $0.lastVisited >= date && $0.lastVisited < end }
-        guard entries.count != before else { return }
+        guard clearsDisk || entries.count != before else { return }
         saveNow(keepsBackup: false)
     }
 
@@ -297,19 +300,25 @@ final class HistoryStore {
 
     // MARK: - Persistence
 
+    /// a visit was forgotten since the last save, which then keeps no backup of it
+    @ObservationIgnored private var isErasing = false
+
+    /// willWrite and the snapshot share one step after the debounce
     private func scheduleSave() {
         saveTask?.cancel()
         let url = fileURL
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
-            let snapshot = self.entries
+            let snapshot = self.entries, keepsBackup = !self.isErasing
             let takenAt = AppStorageLocation.snapshotTime()
             await Task.detached(priority: .utility) {
                 if let data = try? JSONEncoder().encode(snapshot) {
-                    AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt)
+                    AppStorageLocation.writeDurable(data, to: url, takenAt: takenAt, keepsBackup: keepsBackup)
                 }
             }.value
+            // only once queued: a save in between drops this write, and must keep no backup either
+            if !Task.isCancelled { self.isErasing = false }
         }
     }
 
@@ -317,10 +326,20 @@ final class HistoryStore {
     func saveNow(keepsBackup: Bool = true) {
         saveTask?.cancel()
         guard let data = try? JSONEncoder().encode(entries) else { return }
-        AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup)
+        AppStorageLocation.writeDurableNow(data, to: fileURL, keepsBackup: keepsBackup && !isErasing)
+        isErasing = false
     }
 
+    #if ARTEMIS_LAB
+        /// each trail `init` read in place, and how long it held the caller
+        static var readsInPlace: [(url: URL, took: Duration)] = []
+    #endif
+
     private func load() {
+        #if ARTEMIS_LAB
+            let start = ContinuousClock.now
+            defer { Self.readsInPlace.append((fileURL, .now - start)) }
+        #endif
         guard let decoded = Self.read(fileURL) else { return }
         entries = decoded
     }

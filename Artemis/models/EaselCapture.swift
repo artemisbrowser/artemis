@@ -77,7 +77,7 @@ extension TabManager {
 
     /// pictures the picked part into the chosen easel; the page stays in front
     func addToEasel() async {
-        guard let draft = easelCaptureDraft, let pick = draft.pick, let url = draft.tab.url, let service = Addons.easels,
+        guard let draft = easelCaptureDraft, let pick = draft.pick, let url = draft.tab.url, Addons.easels != nil,
             watchableSpace(for: draft.tab) === draft.space, !EaselPages.locked().contains(draft.easel ?? "")
         else { return endEaselCapture() }
         endEaselCapture()
@@ -91,23 +91,48 @@ extension TabManager {
                 const r = el.getBoundingClientRect()
                 return [r.left, r.top, r.width, r.height, scrollX, scrollY, innerWidth]
                 """, arguments: ["selector": pick.selector], in: nil, contentWorld: BrowserTab.captureWorld) as? [Double]
-        guard let n = read, n.count == 7, n[2] >= 1, n[3] >= 1, let geometry = await tab.pageGeometry() else { return }
+        guard let n = read, n.count == 7, n[2] >= 1, n[3] >= 1, let geometry = await tab.pageGeometry() else { return Self.say(Self.notAdded) }
         let client = CGRect(x: n[0], y: n[1], width: n[2], height: n[3])
-        guard let image = await tab.capture(.rect(geometry.viewRect(css: client))),
-            let png = await BrowserTab.png(image, side: EaselPages.maxSide),
-            watchableSpace(for: tab) === draft.space
-        else { return }
-        let folder = EaselPages.folder(of: BrowserCore.shared.profile(of: draft.space))
-        guard let id = draft.easel ?? service.create(in: folder)?.id else { return }
+        let image = await tab.capture(.rect(geometry.viewRect(css: client)))
+        var png: Data?
+        if let image { png = await BrowserTab.png(image, side: EaselPages.maxSide, pixels: EaselPages.maxPixels) }
+        guard watchableSpace(for: tab) === draft.space else { return }
+        guard let png else { return Self.say(Self.notAdded) }
         let live = EaselLiveSource(
             selector: pick.selector, crop: CGRect(origin: .zero, size: client.size), width: n[6],
             fallback: client.offsetBy(dx: n[4], dy: n[5]))
-        guard !service.addCapture(
-            png, from: url, title: LiveRow.plain(tab.displayTitle), live: draft.live ? live : nil, every: draft.every, to: id,
-            in: folder)
-        else { return }
+        let problem = Self.keep(
+            png, from: url, title: LiveRow.plain(tab.displayTitle), live: draft.live ? live : nil, every: draft.every, on: draft.easel, of: draft.space,
+            in: EaselPages.folder(of: BrowserCore.shared.profile(of: draft.space)))
+        if let problem { Self.say(problem) }
+    }
+
+    static let notAdded = "The capture couldn't be added to the easel."
+
+    /// adds a capture to `easel`, or to a new one of `space`'s that goes again if it can't; what to say when it wasn't added
+    static func keep(
+        _ png: Data, from url: URL, title: String, live: EaselLiveSource?, every: TimeInterval, on easel: String?, of space: Space, in folder: URL
+    ) -> String? {
+        guard let service = Addons.easels, let id = easel ?? service.create(in: folder)?.id else { return notAdded }
+        if service.addCapture(png, from: url, title: title, live: live, every: every, to: id, in: folder) {
+            if easel == nil { EaselPages.place(id, in: space.id) }
+            return nil
+        }
+        guard easel != nil else {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(id, isDirectory: true))
+            service.delete(id, in: folder)
+            return notAdded
+        }
+        service.flushAll()
+        let file = (try? Data(contentsOf: folder.appendingPathComponent("\(id)/easel.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) }
+        let items = (file as? [String: Any])?["items"] as? [[String: Any]] ?? []
+        guard items.count >= 500 || (live != nil && items.count { $0["live"] != nil } >= 12) else { return notAdded }
+        return live != nil ? "This easel is full, or already has 12 live captures." : "This easel is full."
+    }
+
+    private static func say(_ problem: String) {
         let alert = NSAlert()
-        alert.messageText = draft.live ? "This easel is full, or already has 12 live captures." : "This easel is full."
+        alert.messageText = problem
         alert.runModal()
     }
 }

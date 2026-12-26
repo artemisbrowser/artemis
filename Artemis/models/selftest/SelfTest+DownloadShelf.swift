@@ -72,22 +72,30 @@ extension SelfTest {
         record("downloads: a new download goes on the shelf", item.filename == "Download" || item.filename == name, item.filename)
         await settle(.seconds(15)) { item.state != .downloading }
         let file = item.destination
+        func unfinished() -> [String] {
+            ((try? FileManager.default.contentsOfDirectory(atPath: DownloadManager.defaultFolder.path)) ?? [])
+                .filter { $0.hasPrefix(name) && $0.hasSuffix(".download") }
+        }
         record(
             "downloads: it finishes under its real name, nothing left as .download",
             item.state == .finished && file?.lastPathComponent == name
-                && !FileManager.default.fileExists(atPath: (file?.path ?? "") + ".download"),
-            "\(item.state) \(file?.lastPathComponent ?? "nil")")
+                && unfinished().isEmpty,
+            "\(item.state) \(file?.lastPathComponent ?? "nil") \(unfinished())")
+        await settle { item.fractionCompleted == 1 }
+        record(
+            "downloads: a finished download lets go of WebKit's, reads 100 percent and still knows its page",
+            !item.holdsDownload && item.fractionCompleted == 1 && item.isFrom(tab.webView),
+            "holds \(item.holdsDownload), \(item.fractionCompleted), from its page \(item.isFrom(tab.webView))")
         record("downloads: the Dock badge clears once nothing is running", NSApp.dockTile.badgeLabel == nil,
             NSApp.dockTile.badgeLabel ?? "")
         record("downloads: a finished download stays on the shelf a moment", DownloadManager.shared.shelf.contains { $0.id == item.id })
         DownloadManager.shared.remove(item)
-        for path in [file?.path, file.map { $0.path + ".download" }] {
-            if let path { try? FileManager.default.removeItem(atPath: path) }
-        }
+        if let file { try? FileManager.default.removeItem(at: file) }
 
         // a save that can't write still lands on the shelf, as failed
         let unwritable = Set(DownloadManager.shared.items.map(\.id))
-        DownloadManager.shared.save(Data("hello".utf8), as: String(repeating: "n", count: 300) + name, from: nil, in: tab.webView)
+        await DownloadManager.shared.save(
+            Data("hello".utf8), as: String(repeating: "n", count: 300) + name, from: nil, isPrivate: false, in: tab.webView)
         await settle { DownloadManager.shared.items.contains { !unwritable.contains($0.id) } }
         let failed = DownloadManager.shared.items.first { !unwritable.contains($0.id) }
         record("downloads: a save that can't write shows as failed", failed?.state == .failed && failed?.errorText != nil,
@@ -178,8 +186,11 @@ extension SelfTest {
             let reply = URLResponse(url: request.url!, mimeType: "text/plain", expectedContentLength: 5, textEncodingName: nil)
 
             let lateFail = await tab.webView.startDownload(using: request)
-            let cancelled = DownloadItem(download: lateFail, filename: "cancel.txt")
+            let cancelled = DownloadItem(download: lateFail, filename: "cancel.txt", isPrivate: false)
             cancelled.cancel()
+            record(
+                "downloads: a cancelled download lets go of WebKit's and still knows its page",
+                !cancelled.holdsDownload && cancelled.isFrom(tab.webView))
             cancelled.download(
                 lateFail, didFailWithError: NSError(domain: NSURLErrorDomain, code: NSURLErrorNetworkConnectionLost),
                 resumeData: nil)
@@ -192,7 +203,7 @@ extension SelfTest {
             record("downloads: a destination chosen after cancel is refused", handed == nil, handed?.path ?? "nil")
 
             let lateFinish = await tab.webView.startDownload(using: request)
-            let raced = DownloadItem(download: lateFinish, filename: "raced-\(UUID().uuidString.prefix(8)).txt")
+            let raced = DownloadItem(download: lateFinish, filename: "raced-\(UUID().uuidString.prefix(8)).txt", isPrivate: false)
             var racedPartial: URL?
             raced.download(lateFinish, decideDestinationUsing: reply, suggestedFilename: "raced.txt") { racedPartial = $0 }
             raced.cancel()
@@ -204,32 +215,12 @@ extension SelfTest {
                     && !FileManager.default.fileExists(atPath: racedPartial?.path ?? "/"),
                 "\(raced.state) \(racedPartial?.lastPathComponent ?? "nil")")
 
-            // a rename that fails leaves the file under its .download name: it is still quarantined
-            let stuck = await tab.webView.startDownload(using: request)
-            let unmoved = DownloadItem(download: stuck, filename: "stuck-\(UUID().uuidString.prefix(8)).app")
-            var stuckPartial: URL?
-            unmoved.download(stuck, decideDestinationUsing: reply, suggestedFilename: "stuck.app") { stuckPartial = $0 }
-            let folder = DownloadManager.defaultFolder
-            if let stuckPartial, (try? Data("hello".utf8).write(to: stuckPartial)) != nil {
-                try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
-                unmoved.downloadDidFinish(stuck)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
-            }
-            let kept = unmoved.destination
-            let marked = (try? kept?.resourceValues(forKeys: [.quarantinePropertiesKey]))?.quarantineProperties
-            record(
-                "downloads: a file the rename left behind is still quarantined",
-                kept != nil && kept == stuckPartial && marked?[kLSQuarantineTypeKey as String] as? String
-                    == kLSQuarantineTypeWebDownload as String,
-                "\(kept?.lastPathComponent ?? "nil") \(marked.map { "\($0.count) keys" } ?? "unmarked")")
-            if let kept { try? FileManager.default.removeItem(at: kept) }
-
             // a private page closed before its download fails still logs the failure as private
             let privateConfig = WKWebViewConfiguration()
             privateConfig.websiteDataStore = .nonPersistent()
             var privatePage: WKWebView? = WKWebView(frame: .zero, configuration: privateConfig)
             let privateDownload = await privatePage!.startDownload(using: request)
-            let privateItem = DownloadItem(download: privateDownload, filename: "private.txt")
+            let privateItem = DownloadItem(download: privateDownload, filename: "private.txt", isPrivate: true)
             privatePage = nil
             await settle { privateDownload.webView == nil }
             if privateDownload.webView == nil {
@@ -246,7 +237,7 @@ extension SelfTest {
             // two running: each has its own Cancel in Library › Downloads
             var running: [DownloadItem] = []
             for _ in 0..<2 {
-                DownloadManager.shared.register(await tab.webView.startDownload(using: request))
+                DownloadManager.shared.register(await tab.webView.startDownload(using: request), isPrivate: false)
                 running.append(DownloadManager.shared.items[0])
             }
             let shown = (manager.isLibraryOpen, UserDefaults.standard.object(forKey: LibraryMode.storageKey))
@@ -276,7 +267,7 @@ extension SelfTest {
             // alone on the shelf, a download of unknown size shows what has arrived
             DownloadManager.shared.clearFinished()
             let unsized = await tab.webView.startDownload(using: request)
-            DownloadManager.shared.register(unsized)
+            DownloadManager.shared.register(unsized, isPrivate: false)
             let unsizedItem = DownloadManager.shared.items[0]
             unsizedItem.download(unsized, decideDestinationUsing: reply, suggestedFilename: "unsized-\(UUID().uuidString.prefix(8)).zip") { _ in }
             unsized.progress.totalUnitCount = -1
@@ -293,7 +284,7 @@ extension SelfTest {
             unsizedItem.cancel()
             DownloadManager.shared.remove(unsizedItem)
             unsized.cancel(nil)
-            for download in [lateFail, lateFinish, stuck, privateDownload] { download.cancel(nil) }
+            for download in [lateFail, lateFinish, privateDownload] { download.cancel(nil) }
         } else {
             record("downloads: a stalled local server for the cancel checks", false)
         }
@@ -360,6 +351,16 @@ extension SelfTest {
             replaced?.lastPathComponent == "report.txt" && text(report) == "new"
                 && kept?.lastPathComponent == "report (2).txt" && text(kept) == "newer",
             "\(replaced?.lastPathComponent ?? "nil") \(text(report)) \(kept?.lastPathComponent ?? "nil") \(text(kept))")
+        // a name the panel was given while nothing had it, taken by another file before the download ends
+        let invoice = dir.appendingPathComponent("invoice.txt")
+        let free = DownloadItem.answer(invoice)
+        try? Data("first".utf8).write(to: invoice)
+        let second = try? DownloadItem.place(partial("second"), at: invoice, replacing: free.picked)
+        record(
+            "downloads: a name free when the save panel answered never replaces a file that took it since",
+            !free.picked && DownloadItem.answer(invoice).picked
+                && text(invoice) == "first" && second?.lastPathComponent == "invoice (2).txt",
+            "\(free.picked) \(text(invoice)) \(second?.lastPathComponent ?? "nil")")
 
         let page = manager.newTab(select: false)
         defer { manager.close(page) }

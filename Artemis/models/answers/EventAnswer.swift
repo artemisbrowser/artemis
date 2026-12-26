@@ -83,7 +83,7 @@ nonisolated enum EventAnswer {
         func spoken(_ text: String) -> String? {
             guard let when = date(text) else { return nil }
             if text >= "1752" { return local(text)?.title }
-            return when.formatted(Date.FormatStyle(timeZone: utc).day().month(.wide).year().locale(Answer.locale))
+            return when.formatted(Answer.date(in: utc).day().month(.wide).year())
         }
         func distance(_ text: String) -> String? {
             guard let when = date(text), let years = Calendar(identifier: .gregorian).dateComponents([.year], from: when, to: now).year else { return nil }
@@ -100,7 +100,9 @@ nonisolated enum EventAnswer {
             parts = [spoken(day).map { Answer.Part(label: label, value: $0) }].compactMap { $0 }
                 + counted.parts.dropFirst().map { Answer.Part(value: $0.value) }
         } else if ask == .when, event.day == nil, let from = event.start, let to = event.end, let first = date(from), let last = date(to) {
-            title = (first..<last).formatted(Date.IntervalFormatStyle(date: .long, time: .omitted, locale: Answer.locale, timeZone: utc))
+            title = (first..<last).formatted(
+                Date.IntervalFormatStyle(
+                    date: .long, time: .omitted, locale: Answer.locale, calendar: Answer.calendar(in: utc), timeZone: utc))
             let lasted = local("days between \(from) and \(to)").map { $0.parts.dropFirst().last?.value ?? $0.title }
             parts = [lasted.map { Answer.Part(label: "Lasted", value: $0) }, distance(last < now ? to : from).map {
                 Answer.Part(label: last < now ? "Ended" : first < now ? "Began" : "Begins", value: $0)

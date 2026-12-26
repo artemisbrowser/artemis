@@ -3,6 +3,7 @@
 
 import AppKit
 import ArtemisKit
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
@@ -13,9 +14,20 @@ final class Capture: ArtemisAddon, CaptureService {
     /// set for as long as the add-on runs
     static var host: AddonHost!
 
-    override func start(_ host: AddonHost) { Self.host = host }
+    private var quit: (any NSObjectProtocol)?
 
-    override func stop() { CaptureEditor.flushAllNow() }
+    override func start(_ host: AddonHost) {
+        Self.host = host
+        quit = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
+            MainActor.assumeIsolated { CaptureEditor.dropExports() }
+        }
+    }
+
+    override func stop() {
+        quit.map(NotificationCenter.default.removeObserver)
+        CaptureEditor.flushAllNow()
+        CaptureEditor.dropExports()
+    }
 
     func pick(on page: WKWebView) { PageCaptureFlow.pick(on: CapturePage(webView: page)) }
 
@@ -23,7 +35,7 @@ final class Capture: ArtemisAddon, CaptureService {
 
     func flushAll() { CaptureEditor.flushAllNow() }
 
-    func show(_ file: URL, source: URL?, isScreenshot: Bool) { CaptureEditor.show(file, source: source, isScreenshot: isScreenshot) }
+    func show(_ file: URL, source: URL?, isScreenshot: Bool) { Task { await CaptureEditor.show(file, source: source, isScreenshot: isScreenshot) } }
 
     func presetRows() -> AnyView { AnyView(CapturePresetRows()) }
 
@@ -72,14 +84,34 @@ nonisolated enum CaptureLibrary {
         try writeNow(data, to: file, source: source)
     }
 
-    /// `write` on the calling thread, for a quit, after which no task runs
-    static func writeNow(_ data: Data, to file: URL, source: URL?) throws {
+    private static let quitWrites = DispatchQueue(label: "app.artemis.capture.quit", qos: .userInitiated)
+
+    /// `write` for a quit, after which no task runs: one not done by `deadline` counts as failed, and goes on
+    static func writeNow(_ image: CGImage, scale: CGFloat, to file: URL, source: URL?, by deadline: DispatchTime) -> (any Error)? {
+        let done = DispatchSemaphore(value: 0)
+        let failure = OSAllocatedUnfairLock<(any Error)?>(initialState: CocoaError(.fileWriteUnknown))
+        quitWrites.async {
+            let result = Result {
+                guard let data = encoded(image, scale: scale) else { throw CocoaError(.fileWriteUnknown) }
+                try writeNow(data, to: file, source: source)
+            }
+            failure.withLock { if case .failure(let error) = result { $0 = error } else { $0 = nil } }
+            done.signal()
+        }
+        _ = done.wait(timeout: deadline)
+        return failure.withLock { $0 }
+    }
+
+    private static func writeNow(_ data: Data, to file: URL, source: URL?) throws {
         try data.write(to: file, options: .atomic)
         if let source, let list = try? PropertyListSerialization.data(
             fromPropertyList: [source.absoluteString], format: .binary, options: 0) {
             _ = list.withUnsafeBytes { setxattr(file.path, whereFroms, $0.baseAddress, list.count, 0, 0) }
         }
     }
+
+    /// posted with a `freshFile` URL as its object once nothing more is written under it
+    static let released = Notification.Name("ArtemisCapture.released")
 
     /// an unused PNG path named after `title`, in the Captures folder unless `directory` is given
     @MainActor static func freshFile(named title: String, in directory: URL? = nil) -> URL {

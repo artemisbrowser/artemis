@@ -212,13 +212,15 @@ struct GutterScroller: View {
     @State private var grabbed: CGFloat?
 
     var body: some View {
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("GutterScroller")
+        #endif
         let m = scroll.metrics
         let track = scroll.track
         let thumb = m.content > 0 ? max(28, track.height * m.visible / m.content) : 0
         let travel = track.height - thumb
-        let page = tabManager?.spacePagePosition ?? 0
         // the track rides the pager, so there is no thumb while it sits between spaces
-        if m.maxOffset > 1, travel > 0, page == page.rounded() {
+        if m.maxOffset > 1, travel > 0, tabManager?.isPagerAtRest ?? true {
             let wide = hovering || grabbed != nil
             Capsule()
                 .fill(ink.opacity(wide ? 0.5 : 0.3))

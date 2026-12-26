@@ -63,7 +63,7 @@ enum ExtensionStores {
     /// the store's release of an installed extension when newer than it, else nil. `feed` stands
     /// in for the Chrome Web Store's update service, which speaks Chrome's update2 protocol
     static func newerRelease(of ext: InstalledExtension, feed: URL? = nil) async throws -> Release? {
-        let current = ext.version ?? "0"
+        let current = ext.webExtension.version ?? "0"
         guard let id = ext.source == .firefox ? geckoID(of: ext.webExtension.manifest) : ext.id,
             let release = try await Self.release(of: id, from: ext.source, version: current, feed: feed),
             release.version.compare(current, options: .numeric) == .orderedDescending

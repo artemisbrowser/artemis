@@ -318,7 +318,7 @@ nonisolated extension FlightAnswer {
         FCM N7 - Nordic Regional Airlines
         FDA - - African Airlines
         FDB FZ M Flydubai
-        FDX FX M Federal Express
+        FDX FX M FedEx Express
         FDY 9X M Southern Airways Express
         FEA FE - Far Eastern Air Transport
         FEG FT - FlyEgypt
@@ -370,7 +370,7 @@ nonisolated extension FlightAnswer {
         GOA IC - FLY91
         GOL - M Cardolaar
         GOW G8 M Go Air
-        GPD - - Tradewind Aviation
+        GPD TJ - Tradewind Aviation
         GPX IV - GP Aviation
         GRL GL - Air Greenland
         GTI 5Y M Atlas Air
@@ -429,7 +429,7 @@ nonisolated extension FlightAnswer {
         ITI - - Intairline
         ITY AZ M ITA Airways
         IWD - - Iberworld
-        IWY - - Interisland Airways Limited
+        IWY JY - interCaribbean Airways Limited
         IYE IY - Yemenia
         IZA I8 - Izhavia
         IZG - - Zagros Airlines
@@ -488,6 +488,7 @@ nonisolated extension FlightAnswer {
         KQA KQ - Kenya Airways
         KRE - - AeroSucre
         KRU NV - Karun Airlines
+        KSZ S6 - Sunrise Airways
         KXP WW - MJets Air
         KYE - - Sky Lease Cargo
         KZR KC M Air Astana
@@ -549,7 +550,7 @@ nonisolated extension FlightAnswer {
         MEP - M Midwest Airlines
         MES - - Mesaba Airlines
         MFX C6 - My Freighter
-        MGH 4M M Mavi Gok Aviation
+        MGH 4M M Mavi Gök Airlines
         MGL OM - MIAT Mongolian Airlines
         MGX YM - Montenegro Airlines
         MGY - - Madagascar Airlines
@@ -595,7 +596,7 @@ nonisolated extension FlightAnswer {
         NOK DD M Nok Air
         NOS NO M Neos
         NOZ DY M Norwegian Air Shuttle
-        NPT - - West Atlantic
+        NPT - - West Atlantic UK
         NRL - - Nolinor Aviation
         NSE 9R - SATENA
         NSZ D8 M Norwegian Air Sweden
@@ -834,7 +835,7 @@ nonisolated extension FlightAnswer {
         TVP 3Z M Smartwings Poland
         TVQ 6D - Smartwings Slovakia
         TVS QS M Smartwings
-        TWB TW M T'Way Air
+        TWB TW M Trinity Airways
         TWI TI M Tailwind Airlines
         TWN V2 - Avialeasing Aviation
         TXG - - 7Air Cargo

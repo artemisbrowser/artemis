@@ -8,7 +8,7 @@ import WebKit
 /// offscreen document promises
 final class OffscreenDocument: NSObject, WKNavigationDelegate {
     let url: URL
-    private let webView: WKWebView
+    let webView: WKWebView
     private var outcome: Bool?
     private var waiters: [CheckedContinuation<Bool, Never>] = []
 
@@ -28,6 +28,12 @@ final class OffscreenDocument: NSObject, WKNavigationDelegate {
     func loaded() async -> Bool {
         if let outcome { return outcome }
         return await withCheckedContinuation { waiters.append($0) }
+    }
+
+    /// a load still waited for counts as failed
+    func close() {
+        webView.closePage()
+        finish(false)
     }
 
     private func finish(_ ok: Bool) {

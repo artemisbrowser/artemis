@@ -97,8 +97,9 @@ extension SelfTest {
         else { return }
         grip.mouseDown(with: down)
         grip.mouseDragged(with: drag)
-        let dragged = UserDefaults.standard.double(forKey: "sidebarWidth")
+        let midDrag = UserDefaults.standard.object(forKey: "sidebarWidth") as? Double ?? 250
         grip.mouseUp(with: up)
+        let dragged = UserDefaults.standard.double(forKey: "sidebarWidth")
         if let stored { UserDefaults.standard.set(stored, forKey: "sidebarWidth") } else {
             UserDefaults.standard.removeObject(forKey: "sidebarWidth")
         }
@@ -106,12 +107,37 @@ extension SelfTest {
             "resize: a drag grabbed off-centre moves the edge by the pointer's travel",
             abs(dragged - (sidebarWidth + travel)) <= 0.5 && dragged == dragged.rounded(),
             "\(sidebarWidth) → \(dragged)")
+        record("resize: the width is stored once, as the drag ends", midDrag == sidebarWidth, "\(midDrag) mid-drag")
+
+        func storedWidth() -> Double { UserDefaults.standard.object(forKey: "sidebarWidth") as? Double ?? 250 }
+        let spoken = grip.isAccessibilityElement() && grip.accessibilityRole() == .splitter
+        // the width the strip itself holds, which a default written behind it reaches a turn later
+        let before = grip.accessibilityValue() as? Double ?? -1
+        _ = grip.accessibilityPerformIncrement()
+        let wider = storedWidth()
+        _ = grip.accessibilityPerformDecrement()
+        let back = storedWidth()
+        for _ in 0..<12 { _ = grip.accessibilityPerformIncrement() }
+        let widest = storedWidth()
+        if let stored { UserDefaults.standard.set(stored, forKey: "sidebarWidth") } else {
+            UserDefaults.standard.removeObject(forKey: "sidebarWidth")
+        }
+        let step = SidebarResizeHandle.step
+        record(
+            "resize: VoiceOver finds the strip as a splitter named for the sidebar, and its steps move the edge up to the widest",
+            spoken && grip.accessibilityLabel() == "Resize sidebar" && wider == min(before + step, 450)
+                && back == max(wider - step, 160) && widest == 450,
+            "splitter \(spoken), \(grip.accessibilityLabel() ?? "no label"), \(before) → \(wider) → \(back), widest \(widest)")
+        let empty = found.filter { $0.bounds.isEmpty }
+        record(
+            "resize: a strip with no room is not spoken", empty.allSatisfy { !$0.isAccessibilityElement() },
+            "\(empty.count) with no room")
 
         // a 10 x 300 strip whose scroller thumb covers x 4 and on, from 40 to 100 down from the top
         let strip = NSRect(x: 0, y: 0, width: 10, height: 300)
         let host = NSHostingView(
             rootView: SidebarResizeHandle(
-                width: .constant(250), range: 100...400, scrollerThumb: { CGRect(x: 4, y: 40, width: 12, height: 60) }))
+                width: .constant(250), dragged: .constant(nil), range: 100...400, scrollerThumb: { CGRect(x: 4, y: 40, width: 12, height: 60) }))
         host.frame = strip
         let lone = NSWindow(contentRect: strip, styleMask: [.borderless], backing: .buffered, defer: false)
         lone.contentView = host

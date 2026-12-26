@@ -68,7 +68,7 @@ extension SelfTest {
             Set(commands.filter { !$0.isAlternate }.map { "\($0.group) \($0.title)" }).count == commands.filter { !$0.isAlternate }.count)
 
         func found(_ query: String, near: Bool) -> [String] {
-            commands.filter { !$0.isAlternate && ShortcutsSettings.matches(query, $0.title, [$0].compactMap(shortcuts.combo), near: near) }
+            commands.filter { !$0.isAlternate && ShortcutsSettings.matches(query, $0.searchText, [$0].compactMap(shortcuts.combo), near: near) }
                 .map(\.title)
         }
         let splits = found("split", near: false)
@@ -81,6 +81,20 @@ extension SelfTest {
             "shortcuts: a near match stays near: mute finds only Mute Tab, and two letters guess at nothing",
             found("mute", near: true) == ["Mute Tab"] && found("mtue", near: true) == ["Mute Tab"] && found("xq", near: true).isEmpty,
             "mute \(found("mute", near: true)), mtue \(found("mtue", near: true))")
+        record(
+            "shortcuts: a search that spells a whole key finds just that key: cmd+t, shift cmd t and ⇧⌘T",
+            found("cmd+t", near: false) == ["New Tab…"] && found("shift cmd t", near: false) == ["Reopen Closed Tab"]
+                && found("cmd-t", near: false) == ["New Tab…"] && found("cmd =", near: false) == ["Zoom In"] && found("cmd +", near: false) == ["Zoom In"]
+                && found("⇧⌘T", near: true) == ["Reopen Closed Tab"] && found("shift cmd", near: false).count > 3,
+            "cmd+t \(found("cmd+t", near: false)), shift cmd t \(found("shift cmd t", near: false)), cmd = \(found("cmd =", near: false))")
+        let tour = ShortcutsTour(shortcuts: shortcuts)
+        let early = tour.press(key(1, .command)), hit = tour.press(key(17, .command)), other = tour.press(key(38, .command))
+        tour.at = 1
+        let late = tour.press(key(17, .command))
+        record(
+            "shortcuts: the essentials tour walks eight commands, each on its own key; all eight stay in the sheet, and only the shown step's tick it off",
+            tour.steps.count == 8 && Set(tour.steps.map(\.combo)).count == 8 && early && hit && late && !other && tour.pressed == [.newTab],
+            "\(tour.steps.map { "\($0.command.rawValue) \($0.combo.description)" }), ⌘S \(early), ⌘T \(hit), ⌘J \(other), late \(late)")
 
         NSApp.mainMenu.map(AppDelegate.refresh)
         let known = Set(fixed + commands.compactMap(shortcuts.combo))
@@ -102,7 +116,9 @@ extension SelfTest {
         record(
             "shortcuts: a taken key names its command",
             shortcuts.verdict(combo("⌘D"), for: .find) == .taken(.pin)
-                && ShortcutVerdict.taken(.pin).message(for: combo("⌘D")) == "⌘D is Pin Tab.",
+                && ShortcutVerdict.taken(.pin).message(for: combo("⌘D")) == "⌘D is Pin Tab."
+                && ShortcutVerdict.taken(.newTab).message(for: combo("⌘T")) == "⌘T is New Tab."
+                && ShortcutVerdict.kept("Settings…").message(for: combo("⌘,")) == "⌘, is kept for Settings.",
             "\(shortcuts.verdict(combo("⌘D"), for: .find))")
         let refusals: [(String, ShortcutVerdict)] = [
             ("⌘C", .kept("Copy")), ("⌘V", .kept("Paste")), ("⌘Z", .kept("Undo")), ("⌘A", .kept("Select All")),
@@ -118,14 +134,12 @@ extension SelfTest {
             "shortcuts: a command's own key read back as typed (⌘= for Zoom In's ⌘+) is its own, not taken",
             shortcuts.verdict(combo("⌘="), for: .zoomIn) == .free && shortcuts.verdict(combo("⌃⇧="), for: .addPane) == .free,
             "\(shortcuts.verdict(combo("⌘="), for: .zoomIn)) \(shortcuts.verdict(combo("⌃⇧="), for: .addPane))")
-        let boostsOffered = BoostInjection.offered
-        BoostInjection.offered = false
+        let away = !ShortcutCommand.boostSite.isAvailable
         shortcuts.set(combo("⌥⌘B"), for: .duplicate)
-        BoostInjection.offered = boostsOffered
         record(
             "shortcuts: a key taken while its command is unavailable leaves that command, so it never sits on two",
-            shortcuts.combo(.boostSite) == nil && shortcuts.combo(.duplicate) == combo("⌥⌘B"),
-            "\(String(describing: shortcuts.combo(.boostSite)))")
+            away && shortcuts.combo(.boostSite) == nil && shortcuts.combo(.duplicate) == combo("⌥⌘B"),
+            "unavailable \(away), \(String(describing: shortcuts.combo(.boostSite)))")
         shortcuts.custom = [:]
         record(
             "shortcuts: a free combination, a function key and a command's own key are allowed",
@@ -241,8 +255,8 @@ extension SelfTest {
                 "first letter from \(letter.minX), magnifier to \(glass.maxX), editor to \(clip.maxX), clear from \(clear.minX)"
             )
         }
-        await settle(.seconds(10)) { field("Search shortcuts") != nil && field("Search settings") != nil }
-        if let ours = field("Search shortcuts"), let sidebar = field("Search settings") {
+        await settle(.seconds(10)) { field("Search by name or keys") != nil && field("Search settings") != nil }
+        if let ours = field("Search by name or keys"), let sidebar = field("Search settings") {
             func look(_ f: NSSearchField) -> String { "\(f.controlSize.rawValue) \(f.font?.pointSize ?? 0)" }
             record(
                 "shortcuts: the pane's search field is set as the sidebar's and takes no focus as the pane opens",
@@ -310,7 +324,7 @@ extension SelfTest {
             record("shortcuts: confirming resets every shortcut", confirmed && shortcuts.custom.isEmpty)
             settings()?.attachedSheet.map { settings()?.endSheet($0) }
         } else {
-            record("shortcuts: the pane's search field is set as the sidebar's and takes no focus as the pane opens", false, "pane \(field("Search shortcuts") != nil), sidebar \(field("Search settings") != nil)")
+            record("shortcuts: the pane's search field is set as the sidebar's and takes no focus as the pane opens", false, "pane \(field("Search by name or keys") != nil), sidebar \(field("Search settings") != nil)")
         }
 
         // Passwords searches through the same field, with its count of matches inside
@@ -357,6 +371,21 @@ extension SelfTest {
             ran && title == "Keep Tab Loaded" && after == "Stop Keeping Tab Loaded" && !shortcuts.runBarAction(key(40, .command)),
             "ran \(ran), \(title ?? "nil") → \(after ?? "nil")")
         if ran { _ = shortcuts.runBarAction(key(40, [.control, .option])) }
+
+        func barFinds(_ input: String, _ id: String) -> Bool {
+            CommandBarEngine(manager: manager).items(input: input, scope: nil, textHits: [], suggestions: [])
+                .contains { if case .action(let action) = $0.kind { action.id == id } else { false } }
+        }
+        let media = await SettingsSearch.shared.search("picture in picture").prefix(5)
+        record(
+            "shortcuts: the Mini-Player is still found as picture in picture, in Shortcuts, Settings and the command bar",
+            found("picture in picture", near: false) == ["Mini-Player"] && barFinds("picture in picture", "pip")
+                && media.contains { $0.entry.section == "Mini-Player" },
+            "shortcuts \(found("picture in picture", near: false)), settings \(media)")
+        record(
+            "shortcuts: Clear Unpinned Tabs is still found as today, in Shortcuts and the command bar",
+            found("today", near: false) == ["Clear Unpinned Tabs"] && barFinds("today", "clear-today"),
+            "shortcuts \(found("today", near: false))")
     }
 }
 #endif

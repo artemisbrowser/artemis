@@ -62,7 +62,6 @@ extension SelfTest {
         }
 
         await type("k")
-        // the first character folds the scope buttons away, which re-hosts the field
         await settle { field()?.string == "k" }
         try? await Task.sleep(for: .milliseconds(600))
         await type("v")

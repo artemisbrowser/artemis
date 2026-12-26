@@ -85,6 +85,10 @@ extension SelfTest {
                 && FaviconStore.best([.init(src: "a.svg"), .init(src: "/b.ico")], relativeTo: base)?.absoluteString
                     == "https://site.example/b.ico",
             picked?.absoluteString ?? "none")
+        let wild = ["\(Int.min)x\(Int.min)", "-1x-1", "0x0", "\(Int.max)x1", "99999999999999999999x1", "x", "any"].map { size in
+            FaviconStore.best([.init(src: "wild.png", sizes: size), .init(src: "64.png", sizes: "64x64")], relativeTo: base)?.lastPathComponent ?? "none"
+        }
+        record("favicons: an icon with an impossible size is passed over", wild.allSatisfy { $0 == "64.png" }, wild.joined(separator: " "))
         // a manifest is fetched like any icon, so a data: one stands in for a site's
         func manifest(listing src: String) -> URL? {
             let json = Data(#"{"icons":[{"src":"\#(src)","sizes":"16x16"}]}"#.utf8)

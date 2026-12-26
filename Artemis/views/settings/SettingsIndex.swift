@@ -30,6 +30,9 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case acknowledgements
     case website
     case swipeNavigation
+    case hapticsSpaceSwitch
+    case hapticsReorder
+    case hapticsResizeStep
     case developerBar
     case downloadsFolder
     case downloadsAsk
@@ -42,6 +45,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case capturesRulerZoom
     case captureSecrets
     case tabSleep
+    case sleepingTabsLook
     case autoPictureInPicture
     case miniPlayerCorners
     case miniPlayerSkip
@@ -51,11 +55,13 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case nowPlaying
     case shortcuts
     case resetShortcuts
+    case shortcutsTour
     case folderSecondLine
     case folderTabCount
     case appIcon
     case profileList
     case profileName
+    case tabProfiles
     case searchEngine
     case searchSuggestions
     case archiveAfter
@@ -94,6 +100,8 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case blockAds
     case hideCookies
     case hideAnnoyances
+    case cleanLinks
+    case copyCleanLinks
     case adultHistory
     case faviconsFromDuckDuckGo
     case updateBlocklists
@@ -108,6 +116,12 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case errorReports
     case sendFeedback
     case dataFolder
+    case favouriteRows
+    case resizeSteps
+    case pageBlur
+    case pageBlurDrag
+    case pageBlurSidebar
+    case pageBlurPanel
     case revealDelay
     case hoverArea
     case revealSpeed
@@ -116,6 +130,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case newTabPage
     case pinnedLinksPeek
     case pinnedSeparation
+    case pinnedFoldKeepsAwake
     case splitOffDestination
     case tabPreviews
     case previewSites
@@ -136,6 +151,10 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case scoutFrame
     case bangs
     case customSearchEngines
+    case scopeLayout
+    case scopesAfterOpening
+    case scopesWhileOpen
+    case preloadTopHit
     case instantAnswers
     case indexPageText
     case eraseIndex
@@ -168,8 +187,10 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case agentFillsSaved
     case agentsEnabled
     case agentSetup
+    case agentConnect
     case agentSpaces
     case agentScripts
+    case agentsFillSaved
     case agentAdvanced
     case agentPowersProfile
     case agentPowerFrames
@@ -260,8 +281,8 @@ nonisolated extension SettingID {
                 keywords: ["github", "open source", "repository", "contribute"])
         case .usageAnalytics:
             SettingsEntry(
-                pane: .about, title: "Usage analytics", section: "Privacy",
-                keywords: ["tracking", "telemetry", "statistics", "metrics"])
+                pane: .about, title: ActiveCount.title, section: "Privacy",
+                keywords: ["usage analytics", "tracking", "telemetry", "statistics", "metrics", "active users", "ip address"])
         case .errorReportsState:
             SettingsEntry(
                 pane: .about, title: "Error reports", section: "Privacy",
@@ -285,7 +306,10 @@ nonisolated extension SettingID {
         case .acknowledgements:
             SettingsEntry(
                 pane: .about, title: "Acknowledgements", section: "Credits",
-                keywords: ["third party", "open source libraries", "notices", "attribution"])
+                keywords: [
+                    "third party", "open source libraries", "licences", "notices", "attribution", "block lists",
+                    "contributors", "thank you", "thanks", "people", "community", "pull requests",
+                ] + Contributor.all.flatMap { [$0.name, $0.login] } + Acknowledgement.all.map(\.name))
         case .website:
             SettingsEntry(
                 pane: .about, title: "Website", section: "Credits",
@@ -298,6 +322,18 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .general, title: "Swipe between pages", section: "Navigation",
                 keywords: ["gestures", "trackpad", "back", "forward", "two finger swipe"])
+        case .hapticsSpaceSwitch:
+            SettingsEntry(
+                pane: .general, title: "Haptic feedback when switching spaces", section: "Navigation",
+                keywords: ["haptics", "trackpad", "force touch", "vibration", "tap", "swipe"])
+        case .hapticsReorder:
+            SettingsEntry(
+                pane: .general, title: "Haptic feedback when reordering tabs", section: "Navigation",
+                keywords: ["haptics", "trackpad", "force touch", "vibration", "tap", "drag"])
+        case .hapticsResizeStep:
+            SettingsEntry(
+                pane: .general, title: "Haptic feedback when resizing in steps", section: "Navigation",
+                keywords: ["haptics", "trackpad", "force touch", "vibration", "tap", "width"])
         case .downloadsFolder:
             SettingsEntry(
                 pane: .general, title: "Save downloads to", section: "Downloads",
@@ -342,6 +378,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .tabs, title: "Sleep tabs after", section: "Memory",
                 keywords: ["hibernate", "memory saver", "discard tabs", "tab suspender", "ram"])
+        case .sleepingTabsLook:
+            SettingsEntry(
+                pane: .tabs, title: "Mark sleeping tabs", section: "Memory",
+                keywords: ["asleep", "dim", "moon", "unloaded", "hibernated", "suspended tabs"])
         case .autoPictureInPicture:
             SettingsEntry(
                 pane: .media, title: "Auto-enter when covered", section: "Mini-Player",
@@ -369,7 +409,7 @@ nonisolated extension SettingID {
                     + (WindowChrome.offersTop ? ["tab bar", "horizontal tabs", "tabs on top"] : []))
         case .nowPlaying:
             SettingsEntry(
-                pane: .media, title: "Now Playing", section: "Sidebar",
+                pane: .media, title: "Now playing", section: "Sidebar",
                 keywords: ["media controls", "music", "audio", "playback"])
         case .shortcuts:
             SettingsEntry(
@@ -377,6 +417,10 @@ nonisolated extension SettingID {
                 keywords: ["hotkeys", "key bindings", "keybindings", "rebind", "remap", "customise keys", "change shortcut"])
         case .resetShortcuts:
             SettingsEntry(pane: .shortcuts, title: "Reset All", keywords: ["default shortcuts", "restore keys", "undo changes"])
+        case .shortcutsTour:
+            SettingsEntry(
+                pane: .shortcuts, title: "Learn the Essentials",
+                keywords: ["tour", "walkthrough", "basics", "learn shortcuts", "tutorial", "essential shortcuts"])
         case .folderSecondLine:
             SettingsEntry(
                 pane: .sidebar, title: "Second line", section: "Folders",
@@ -397,6 +441,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .profiles, title: "Rename",
                 keywords: ["profile name", "profile icon", "change icon"])
+        case .tabProfiles:
+            SettingsEntry(
+                pane: .profiles, title: "Per-tab profiles",
+                keywords: ["change profile", "tab profile", "different profile", "other profile", "one tab"])
         case .searchEngine:
             SettingsEntry(
                 pane: .profiles, title: "Search engine", section: "Search",
@@ -408,7 +456,7 @@ nonisolated extension SettingID {
         case .archiveAfter:
             SettingsEntry(
                 pane: .profiles, title: "Archive tabs after", section: "Tabs",
-                keywords: ["auto-archive", "close old tabs", "tab cleanup"])
+                keywords: ["auto-archive", "close old tabs", "tab cleanup", "today tabs", "unpinned tabs"])
         case .translateTo:
             SettingsEntry(
                 pane: .profiles, title: "Translate pages to", section: "Translation",
@@ -487,7 +535,7 @@ nonisolated extension SettingID {
                 keywords: ["lock cards", "require authentication", "biometric"])
         case .unlockAddresses:
             SettingsEntry(
-                pane: .profiles, page: .autofill, title: "Addresses", section: "Ask for Touch ID",
+                pane: .profiles, page: .autofill, title: "Details", section: "Ask for Touch ID",
                 keywords: ["lock addresses", "require authentication", "biometric"])
         case .clearTimeRange:
             SettingsEntry(
@@ -515,8 +563,8 @@ nonisolated extension SettingID {
                 keywords: ["full text index", "page index", "search index"])
         case .clearAutofill:
             SettingsEntry(
-                pane: .profiles, page: .clearData, title: "Saved addresses and cards",
-                keywords: ["autofill", "credit cards", "form data"])
+                pane: .profiles, page: .clearData, title: "Saved details and cards",
+                keywords: ["autofill", "credit cards", "form data", "saved addresses"])
         case .clearAgentChats:
             SettingsEntry(
                 pane: .profiles, page: .clearData, title: "Agent chats",
@@ -543,12 +591,20 @@ nonisolated extension SettingID {
                 keywords: ["adblock", "ublock", "advertising", "tracking sites", "filter lists"])
         case .hideCookies:
             SettingsEntry(
-                pane: .privacy, title: "Hide Cookie Banners", section: "Content Blocking",
+                pane: .privacy, title: "Hide cookie banners", section: "Content Blocking",
                 keywords: ["cookie notices", "cookie pop-ups", "consent", "gdpr"])
         case .hideAnnoyances:
             SettingsEntry(
-                pane: .privacy, title: "Hide Page Clutter", section: "Content Blocking",
+                pane: .privacy, title: "Hide page clutter", section: "Content Blocking",
                 keywords: ["annoyances", "newsletter", "social widgets", "share buttons", "notification prompts", "fanboy"])
+        case .cleanLinks:
+            SettingsEntry(
+                pane: .privacy, title: "Clean links", section: "Content Blocking",
+                keywords: ["tracking parameters", "fbclid", "gclid", "link tracking", "strip links"])
+        case .copyCleanLinks:
+            SettingsEntry(
+                pane: .privacy, title: "Copy Clean Links with ⌘C", section: "Content Blocking",
+                keywords: ["copy link", "clipboard", "copy url", "tracking parameters", "utm"])
         case .adultHistory:
             SettingsEntry(
                 pane: .privacy, title: "Keep adult sites out of history", section: "Incognito and Your Data",
@@ -572,7 +628,7 @@ nonisolated extension SettingID {
         case .siteBlocking:
             SettingsEntry(
                 pane: .privacy, title: "Blocking by Site", section: "Blocking by Site",
-                keywords: ["site exceptions", "allow ads", "whitelist", "allowlist", "trackers on this site", "cookie banners"])
+                keywords: ["site exceptions", "allow ads", "whitelist", "allowlist", "trackers on this site", "cookie banners", "turn off blocking"])
         case .sitePermissions:
             SettingsEntry(
                 pane: .privacy, title: "Site Permissions", section: "Site Permissions",
@@ -605,6 +661,30 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .about, title: "Browsing data", section: "Privacy",
                 keywords: ["show data folder in finder", "storage location", "json files", "profile folder", "stored locally"])
+        case .favouriteRows:
+            SettingsEntry(
+                pane: .sidebar, title: "Favourites", section: "Layout",
+                keywords: ["favorites", "favourite rows", "rows of four", "even rows", "grid", "tiles"])
+        case .resizeSteps:
+            SettingsEntry(
+                pane: .sidebar, title: "Resize the sidebar in steps", section: "Resizing",
+                keywords: ["sidebar width", "snap", "shift drag", "agent panel width"])
+        case .pageBlur:
+            SettingsEntry(
+                pane: .sidebar, title: "Blur the page while it changes size", section: "Resizing",
+                keywords: ["blurred page", "resize blur", "frosted", "page jumps"])
+        case .pageBlurDrag:
+            SettingsEntry(
+                pane: .sidebar, title: "Dragging an edge", section: "Resizing",
+                keywords: ["blur the page while dragging", "resize blur"])
+        case .pageBlurSidebar:
+            SettingsEntry(
+                pane: .sidebar, title: "Hiding or showing the sidebar", section: "Resizing",
+                keywords: ["blur the page", "sidebar blur"])
+        case .pageBlurPanel:
+            SettingsEntry(
+                pane: .sidebar, title: "Opening or closing the agent panel", section: "Resizing",
+                keywords: ["blur the page", "agent panel blur"])
         case .revealDelay:
             SettingsEntry(
                 pane: .sidebar, title: "Reveal delay", section: "Reveal",
@@ -637,10 +717,14 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .tabs, title: "When separating", section: "Pinned Tabs",
                 keywords: ["split pinned tab", "pinned slot", "duplicate pinned"])
+        case .pinnedFoldKeepsAwake:
+            SettingsEntry(
+                pane: .tabs, title: "Folding hides only sleeping pins", section: "Pinned Tabs",
+                keywords: ["collapse pinned", "fold", "hide pinned tabs", "awake", "asleep", "open pins"])
         case .splitOffDestination:
             SettingsEntry(
-                pane: .tabs, title: "Split-off tab goes to", section: "Pinned Tabs",
-                keywords: ["separate tab", "today", "new tab position"])
+                pane: .tabs, title: "Separated tab goes to", section: "Pinned Tabs",
+                keywords: ["separate tab", "split-off tab", "today", "unpinned", "new tab position"])
         case .tabPreviews:
             SettingsEntry(
                 pane: .tabs, title: "Show previews", section: "Previews",
@@ -691,11 +775,11 @@ nonisolated extension SettingID {
                 keywords: ["routing", "air traffic control", "open site in space", "redirect"])
         case .describeRule:
             SettingsEntry(
-                pane: .links, title: "Describe a rule", section: "Describe a rule",
+                pane: .links, title: "Describe a Rule", section: "Describe a Rule",
                 keywords: ["ai rule", "natural language", "draft rule", "routing"])
         case .externalLinks:
             SettingsEntry(
-                pane: .links, title: "A link that matches a rule", section: "Links from other apps",
+                pane: .links, title: "A link that matches a rule", section: "Links from Other Apps",
                 keywords: ["external links", "other apps", "open in scout"])
         case .webApps:
             SettingsEntry(
@@ -716,7 +800,23 @@ nonisolated extension SettingID {
         case .instantAnswers:
             SettingsEntry(
                 pane: .search, title: "Instant answers from the web", section: "Answers",
-                keywords: ["currency", "wikipedia", "weather", "command bar answers", "exchange rates"])
+                keywords: ["currency", "wikipedia", "weather", "air quality", "flights", "places", "people", "command bar answers", "exchange rates"])
+        case .scopeLayout:
+            SettingsEntry(
+                pane: .search, title: "Scopes", section: "Shortcuts",
+                keywords: ["command bar scopes", "scope buttons", "hold command", "command options", "ring", "snug"])
+        case .scopesAfterOpening:
+            SettingsEntry(
+                pane: .search, title: "Hold ⌘ after ⌘T", section: "Shortcuts",
+                keywords: ["hold command", "command bar scopes", "scope buttons", "scope delay", "new tab"])
+        case .scopesWhileOpen:
+            SettingsEntry(
+                pane: .search, title: "Hold ⌘ in the command bar", section: "Shortcuts",
+                keywords: ["hold command", "command bar scopes", "scope buttons", "scope delay"])
+        case .preloadTopHit:
+            SettingsEntry(
+                pane: .search, title: "Preload top hit", section: "Shortcuts",
+                keywords: ["preload", "prefetch", "load faster", "command bar", "autofill", "top hit"])
         case .customSearchEngines:
             SettingsEntry(
                 pane: .search, title: "Custom search engines", section: "Shortcuts",
@@ -739,11 +839,11 @@ nonisolated extension SettingID {
                 keywords: ["add-ons", "addons", "install", "custom css", "user styles", "userscripts"])
         case .devToolsAddon:
             SettingsEntry(
-                pane: .addons, title: "Developer tools",
+                pane: .addons, title: "Developer Tools",
                 keywords: ["add-ons", "addons", "install", "web inspector", "devtools", "console", "debug"])
         case .webAppsAddon:
             SettingsEntry(
-                pane: .addons, title: "Web apps",
+                pane: .addons, title: "Web Apps",
                 keywords: ["add-ons", "addons", "install", "install as app", "pwa", "dock", "site as app"])
         case .intelligenceAddon:
             SettingsEntry(
@@ -839,91 +939,99 @@ nonisolated extension SettingID {
                 keywords: ["ai agent", "autofill", "touch id", "credit card", "login", "one-time code"])
         case .agentsEnabled:
             SettingsEntry(
-                pane: .addon(.agent), title: "Allow coding agents to use Artemis", section: "Coding Agents",
-                keywords: ["mcp", "claude code", "codex", "ai agents", "automation"])
+                pane: .addon(.agent), title: "Coding agents can use Artemis", section: "Coding Agents",
+                keywords: ["allow coding agents", "mcp", "claude code", "codex", "ai agents", "automation"])
+        case .agentConnect:
+            SettingsEntry(
+                pane: .addon(.agent), title: "Connect an Agent", section: "Connect an Agent",
+                keywords: ["claude code", "claude desktop", "codex", "cursor", "mcp config", "one click", "install mcp"])
         case .agentSetup:
             SettingsEntry(
-                pane: .addon(.agent), title: "Agent Setup", section: "Agent Setup",
-                keywords: ["mcp command", "claude code", "codex", "json config", "install mcp"])
+                pane: .addon(.agent), title: "Other agents", section: "Connect an Agent",
+                keywords: ["mcp command", "claude code", "codex", "json config", "copy mcp configuration"])
         case .agentSpaces:
             SettingsEntry(
-                pane: .addon(.agent), title: "Spaces Agents Can Reach", section: "Spaces Agents Can Reach",
-                keywords: ["agent access", "allowed spaces", "mcp spaces"])
+                pane: .addon(.agent), title: "Spaces", section: "What Agents May Do",
+                keywords: ["agent access", "allowed spaces", "mcp spaces", "spaces agents can reach"])
         case .agentScripts:
             SettingsEntry(
-                pane: .addon(.agent), title: "Let agents run scripts in pages", section: "Spaces Agents Can Reach",
-                keywords: ["javascript", "execute script", "mcp"])
+                pane: .addon(.agent), title: "Run scripts in pages", section: "What Agents May Do",
+                keywords: ["javascript", "execute script", "mcp", "agent powers", "scripts in pages"])
+        case .agentsFillSaved:
+            SettingsEntry(
+                pane: .addon(.agent), title: "Fill saved passwords and cards", section: "What Agents May Do",
+                keywords: ["mcp", "coding agents", "autofill", "touch id", "credit card", "login", "one-time code", "agent powers", "saved fill"])
         case .agentAdvanced:
             SettingsEntry(
-                pane: .addon(.agent), title: "Advanced Agent Tools", section: "Advanced Agent Tools",
-                keywords: ["mcp", "agent powers", "safest", "most capable", "slider", "agent permissions"])
+                pane: .addon(.agent), title: "Powers", section: "What Agents May Do",
+                keywords: ["mcp", "agent powers", "safest", "most capable", "slider", "agent permissions", "advanced tools", "advanced agent tools"])
         case .agentPowersProfile:
             SettingsEntry(
-                pane: .addon(.agent), title: "Profile", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Profile", section: "What Agents May Do",
                 keywords: ["agent powers", "advanced tools profile"])
         case .agentPowerFrames:
             SettingsEntry(
-                pane: .addon(.agent), title: "Other sites' frames and closed page parts", section: "Advanced Agent Tools",
-                keywords: ["iframes", "shadow dom", "cross-site frames", "agent powers"])
+                pane: .addon(.agent), title: "Other sites' frames and closed page parts", section: "What Agents May Do",
+                keywords: ["iframes", "embedded frames", "shadow dom", "cross-site frames", "agent powers"])
         case .agentPowerLogs:
             SettingsEntry(
-                pane: .addon(.agent), title: "Console and network lists", section: "Advanced Agent Tools",
-                keywords: ["console messages", "network requests", "devtools", "agent powers"])
+                pane: .addon(.agent), title: "Console and network lists", section: "What Agents May Do",
+                keywords: ["console messages", "network requests", "console and network activity", "devtools", "agent powers"])
         case .agentPowerMarkup:
             SettingsEntry(
-                pane: .addon(.agent), title: "Page HTML and search", section: "Advanced Agent Tools",
-                keywords: ["page source", "css selector", "search pages", "agent powers"])
+                pane: .addon(.agent), title: "Page HTML and search", section: "What Agents May Do",
+                keywords: ["page source", "page's code", "css selector", "search pages", "agent powers"])
         case .agentPowerCaptures:
             SettingsEntry(
-                pane: .addon(.agent), title: "PDFs and labelled screenshots", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "PDFs and labelled screenshots", section: "What Agents May Do",
                 keywords: ["pdf", "annotated screenshot", "agent powers"])
         case .agentPowerViewport:
             SettingsEntry(
-                pane: .addon(.agent), title: "Page size", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Page size", section: "What Agents May Do",
                 keywords: ["viewport", "resize page", "agent powers"])
         case .agentPowerNative:
             SettingsEntry(
-                pane: .addon(.agent), title: "Real clicks and keys", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Real clicks and keys", section: "What Agents May Do",
                 keywords: ["native input", "trusted events", "mouse", "keyboard", "agent powers"])
         case .agentPowerDialogs:
             SettingsEntry(
-                pane: .addon(.agent), title: "Answer page dialogs", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Answer page dialogs", section: "What Agents May Do",
                 keywords: ["alerts", "confirm", "prompt", "agent powers"])
         case .agentPowerDownloads:
             SettingsEntry(
-                pane: .addon(.agent), title: "Download and save files", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Download and save files", section: "What Agents May Do",
                 keywords: ["download url", "save screenshot", "agent powers"])
         case .agentPowerRepl:
             SettingsEntry(
-                pane: .addon(.agent), title: "JavaScript outside pages", section: "Advanced Agent Tools",
-                keywords: ["repl", "javascript session", "scratch", "agent powers"])
+                pane: .addon(.agent), title: "JavaScript outside pages", section: "What Agents May Do",
+                keywords: ["repl", "javascript session", "running its own scripts", "scratch", "agent powers"])
         case .agentPowerFiles:
             SettingsEntry(
-                pane: .addon(.agent), title: "Files in agent folders", section: "Advanced Agent Tools",
-                keywords: ["file access", "read files", "upload", "agent powers"])
+                pane: .addon(.agent), title: "Files in agent folders", section: "What Agents May Do",
+                keywords: ["file access", "read files", "reading and writing files", "upload", "agent powers"])
         case .agentPowerCookies:
             SettingsEntry(
-                pane: .addon(.agent), title: "Cookies of open sites", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Cookies of open sites", section: "What Agents May Do",
                 keywords: ["get cookies", "set cookies", "agent powers"])
         case .agentPowerSignedFetch:
             SettingsEntry(
-                pane: .addon(.agent), title: "Requests signed in as you", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Requests signed in as you", section: "What Agents May Do",
                 keywords: ["fetch", "signed in", "credentials", "agent powers"])
         case .agentPowerAnySite:
             SettingsEntry(
-                pane: .addon(.agent), title: "Cookies of any site", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Cookies of any site", section: "What Agents May Do",
                 keywords: ["all cookies", "other sites", "agent powers"])
         case .agentPowerHttpOnly:
             SettingsEntry(
-                pane: .addon(.agent), title: "Sign-in cookies", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Sign-in cookies", section: "What Agents May Do",
                 keywords: ["httponly", "session cookies", "agent powers"])
         case .agentFolders:
             SettingsEntry(
-                pane: .addon(.agent), title: "More folders for files", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "More folders for files", section: "What Agents May Do",
                 keywords: ["mcp", "agent folders", "repl files"])
         case .agentFiles:
             SettingsEntry(
-                pane: .addon(.agent), title: "Folder for agent files", section: "Advanced Agent Tools",
+                pane: .addon(.agent), title: "Folder for agent files", section: "What Agents May Do",
                 keywords: ["mcp", "upload", "download", "file picker"])
         case .approvedAgents:
             SettingsEntry(
@@ -950,12 +1058,13 @@ nonisolated extension SettingID {
         case .updateBlocklists: ContentBlocker.shared.isActive
         case .forgetAllSites: BrowserWindows.shared.browserScope?.currentProfile.sitePermissions.sorted.isEmpty == false
         case .previewSites: TabPreviewCard.isEnabled
+        case .pageBlurDrag, .pageBlurSidebar, .pageBlurPanel: UserDefaults.standard.bool(forKey: PageBlur.enabledKey)
         case .splitGap: UserDefaults.standard.object(forKey: SplitGap.matchesEdgeKey) as? Bool == false
-        case .boostsAddon: BoostInjection.offered
         case .easelsAddon: Addons.ID.offered.contains(.easels)
         case .boostsEnabled, .boostIndicator, .boostDark, .boosts: BoostInjection.isAvailable
         case .webApps: Addons.shared.installed.contains(.webApps)
-        case .builtInAgent, .agentFillsSaved, .agentsEnabled: Addons.shared.installed.contains(.agent)
+        case .builtInAgent, .agentFillsSaved, .agentsEnabled, .agentConnect: Addons.shared.installed.contains(.agent)
+        case .agentsFillSaved: Addons.shared.installed.contains(.agent) && AgentBridge.shared.isEnabled
         case .agentSetup, .agentSpaces, .agentScripts, .agentAdvanced, .agentFiles, .agentFolders, .approvedAgents, .connectedAgents,
             .agentPowerFrames, .agentPowerLogs, .agentPowerMarkup, .agentPowerCaptures, .agentPowerViewport, .agentPowerNative, .agentPowerDialogs, .agentPowerDownloads, .agentPowerRepl, .agentPowerFiles, .agentPowerCookies, .agentPowerSignedFetch, .agentPowerAnySite, .agentPowerHttpOnly:
             Addons.shared.installed.contains(.agent) && AgentBridge.shared.isEnabled

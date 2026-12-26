@@ -92,7 +92,7 @@ extension SelfTest {
         // the first disguised load in a new window must not race the rules joining its controller
         ChromeDisguise.set(true, for: "127.0.0.1", ephemeral: true)
         await loadRemote(tab, base + "/")
-        record("chrome disguise headers: the header rules compile", await ChromeDisguise.headerRules.value != nil)
+        record("chrome disguise headers: the header rules compile", await ChromeDisguise.rules.list.value != nil)
         await settle(.seconds(5)) {
             !head("/fetched", in: server).isEmpty && !head("/pixel.png", in: server).isEmpty && !head("/cors", in: open).isEmpty
         }

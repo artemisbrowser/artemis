@@ -193,9 +193,9 @@ private struct PeekRow: View {
         .contentShape(RoundedRectangle(cornerRadius: Self.radius, style: .continuous))
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { NSWorkspace.shared.open(file.url) }
+        .accessibilityAction { FileNotice.open(file.url) }
         .onTapGesture {
-            NSWorkspace.shared.open(file.url)
+            FileNotice.open(file.url)
         }
         .onHover { isHovering = $0 }
         .onDrag { file.dragItem }

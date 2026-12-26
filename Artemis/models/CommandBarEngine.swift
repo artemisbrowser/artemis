@@ -150,10 +150,13 @@ struct CommandBarEngine {
     var pageFeeds: [URL] = []
     /// the engine picked for this bar only
     var searchEngine: SearchEngine?
+    /// ⌥⌘N's bar: no window to act on, so no tabs, spaces, closed tabs or commands,
+    /// and every page it opens goes to a Scout window
+    var launcher = false
 
     /// an incognito window reaches only its own tabs: no spaces, no undo stack
-    private var spaces: [Space] { manager.kind == .main ? manager.spaces : [] }
-    private var closedTabs: [ClosedTab] { manager.kind == .main ? manager.reopenable : [] }
+    private var spaces: [Space] { manager.kind == .main && !launcher ? manager.spaces : [] }
+    private var closedTabs: [ClosedTab] { manager.kind == .main && !launcher ? manager.reopenable : [] }
     /// what the bar learned, for the profile on screen; nothing in incognito
     private var habits: InputHistory? { manager.kind == .incognito ? nil : manager.currentProfile.inputHistory }
     /// what the bar learns into: nothing from a space that locks either
@@ -327,7 +330,7 @@ struct CommandBarEngine {
 
     /// "@" and its prefixes offer the modes themselves
     private func scopePicker(_ input: String) -> [CommandItem]? {
-        guard input.hasPrefix("@"), !input.contains(" ") else { return nil }
+        guard !launcher, input.hasPrefix("@"), !input.contains(" ") else { return nil }
         let key = String(input.dropFirst()).lowercased()
         let modes = CommandScope.allCases.filter { key.isEmpty || $0.rawValue.hasPrefix(key) }
         guard !modes.isEmpty else { return nil }
@@ -349,7 +352,7 @@ struct CommandBarEngine {
         var out: [CommandItem] = []
 
         var openURLs: Set<String> = []
-        if scope == nil || scope == .tabs {
+        if !launcher, scope == nil || scope == .tabs {
             var scored: [CommandItem] = []
             for tab in manager.switchableTabs {
                 let address = ((tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL)?.absoluteString ?? "").lowercased()
@@ -418,7 +421,7 @@ struct CommandBarEngine {
             }
         }
 
-        if scope == nil || scope == .actions {
+        if !launcher, scope == nil || scope == .actions {
             for action in actions {
                 let title = CommandMatcher.match(needle, action.title.lowercased())
                 let keyword = action.keywords
@@ -512,6 +515,7 @@ struct CommandBarEngine {
     /// where the held modifiers send a result; ⇧ never reaches Scout from incognito,
     /// whose pages must stay on the window's own jar
     func launch(for modifiers: EventModifiers, address: Bool) -> CommandLaunch {
+        if launcher { return .normal }
         if modifiers.contains(.shift), manager.kind != .incognito { return .scout }
         if modifiers.contains(.command) { return .beside }
         if modifiers.contains(.option) || address { return .current }
@@ -549,10 +553,15 @@ struct CommandBarEngine {
             open(hit.url, launch)
         case .openURL(var url):
             // a missing file is a search
-            if url.isFileURL, let resolved = URLInput.resolve(input) { url = resolved }
+            if url.isFileURL, let resolved = URLInput.resolve(input, engine: searchEngine ?? manager.currentProfile.searchEngine) {
+                url = resolved
+            }
             // an app link the owner entered is the owner's own ask
             if ExternalSchemes.canOffer(url) {
-                if ExternalSchemes.handlerName(for: url) != nil { ExternalSchemes.open(url) }
+                if ExternalSchemes.handlerName(for: url) != nil {
+                    if launcher { QuickLaunch.previousApp = nil }
+                    ExternalSchemes.open(url)
+                }
                 break
             }
             if manager.kind != .incognito { manager.history.markTyped(url) }
@@ -562,12 +571,17 @@ struct CommandBarEngine {
             if let url { open(url, launch) }
         case .suggestion(let text), .search(let text), .recent(let text):
             learning?.recordSearch(text)
-            if let url = (searchEngine ?? .current).searchURL(for: text) { open(url, launch) }
+            if let url = (searchEngine ?? manager.currentProfile.searchEngine).searchURL(for: text) { open(url, launch) }
         case .answer(let answer):
             switch answer.action {
             case .copy(let text): Self.copy(text)
             case .open(let url):
-                if url.scheme == "https" { open(url, launch) } else { NSWorkspace.shared.open(url) }
+                if url.scheme == "https" {
+                    open(url, launch)
+                } else {
+                    if launcher { QuickLaunch.previousApp = nil }
+                    NSWorkspace.shared.open(url)
+                }
             }
         case .scope:
             break
@@ -575,6 +589,10 @@ struct CommandBarEngine {
     }
 
     private func open(_ url: URL, _ launch: CommandLaunch) {
+        if launcher {
+            ScoutWindow.open(url, returningTo: QuickLaunch.previousApp)
+            return
+        }
         // a locked space's own page is never the one loaded into
         let shown = SpaceLock.shared.unlocked(manager.selectedTab, in: manager.currentSpace)
         switch launch {
@@ -582,7 +600,7 @@ struct CommandBarEngine {
             // a blank tab takes the page rather than gaining an empty sibling
             if let tab = shown, tab.isBlank, !tab.isPinned, !tab.isEssential {
                 tab.load(url)
-            } else {
+            } else if !manager.adoptTopHit(url) {
                 manager.newTab(url: url)
             }
         case .current:
@@ -722,16 +740,16 @@ struct CommandBarEngine {
                 run: { manager.isLibraryOpen = true }),
             CommandAction(
                 id: "history", title: "History", symbol: "clock.arrow.circlepath",
-                keywords: ["visited", "trail"], run: { manager.openLibrary(.history) }),
+                keywords: ["visited", "trail"], run: { manager.openLibrary(.archive, showing: .history) }),
             CommandAction(
                 id: "archive", title: "Archive", symbol: "archivebox",
-                keywords: ["old tabs", "stale"], run: { manager.openLibrary(.archive) }),
+                keywords: ["old tabs", "stale"], run: { manager.openLibrary(.archive, showing: .tabs) }),
             CommandAction(
                 id: "downloads", title: "Downloads", symbol: "arrow.down.circle",
                 keywords: ["files", "saved"], run: { manager.openLibrary(.downloads) }),
             CommandAction(
-                id: "clear-today", title: "Clear Today’s Tabs", symbol: "sparkles",
-                keywords: ["close all", "tidy", "clean"], run: { manager.clearTodayTabs() }),
+                id: "clear-today", title: "Clear Unpinned Tabs", symbol: "sparkles",
+                keywords: ["close all", "tidy", "clean", "today"], run: { manager.clearTodayTabs() }),
             CommandAction(
                 id: "feedback", title: "Send Feedback…", symbol: "exclamationmark.bubble",
                 keywords: ["bug", "report", "problem", "issue", "crash", "suggestion", "idea"],
@@ -820,7 +838,7 @@ struct CommandBarEngine {
         }
         if manager.kind == .main, SortTabs.loose(in: manager.currentSpace).count > 1 {
             out.append(CommandAction(
-                id: "sort-tabs", title: "Tidy Tabs", symbol: "wind",
+                id: "sort-tabs", title: "Tidy Tabs", symbol: Broom.name,
                 keywords: ["sort", "organise", "organize", "group", "folders", "clean up"],
                 run: { manager.tidyTabs() }))
         }
@@ -938,8 +956,8 @@ struct CommandBarEngine {
         }
         out.append(
             CommandAction(
-                id: "pip", title: "Picture in Picture", symbol: "pip",
-                keywords: ["video", "float", "mini player"],
+                id: "pip", title: "Mini-Player", symbol: "pip",
+                keywords: ["video", "float", "mini player", "picture in picture", "pip"],
                 run: { manager.togglePictureInPicture() }))
         if tab.isOffPinnedURL {
             out.append(
@@ -964,11 +982,11 @@ struct CommandBarEngine {
         out.append(
             CommandAction(
                 id: "copy-url", title: "Copy Page Link", symbol: "link",
-                keywords: ["address", "clipboard", "url", "share"], run: { tab.copyLink() }))
+                keywords: ["address", "clipboard", "url", "share"], run: { manager.frontPage?.copyLink(shift: true) }))
         out.append(
             CommandAction(
                 id: "copy-markdown", title: "Copy Page Link as Markdown", symbol: "text.badge.plus",
-                keywords: ["clipboard", "md"], run: { tab.copyLink(asMarkdown: true) }))
+                keywords: ["clipboard", "md"], run: { manager.frontPage?.copyMarkdownLink() }))
         out.append(
             CommandAction(
                 id: "find", title: "Find on Page…", symbol: "magnifyingglass",

@@ -18,10 +18,52 @@
   // there the shim patches a stand-in of its own, never the page's objects, once per page
   if (pageWorld && api) api = Object.hasOwn(globalThis, "__artemisKept") ? null : {};
   if (!api || api.__artemisCompat) return;
-  // an extension page framed in a site runs in the site's process, where WebKit kills the
-  // page over any privileged call the shim would make: it gets WebKit's namespace as is
+  // WebKit's API prototypes are rebuilt once their last object is collected, losing any
+  // patch on them; whatever the shim patches stays reachable from here
+  const kept = [];
+  try { Object.defineProperty(globalThis, "__artemisKept", { value: kept }); } catch (e) {}
+  const keep = (object) => { kept.push(object); return object; };
+  // an extension page framed in a site runs in the site's process, where WebKit kills the page over
+  // any call to these namespaces: their methods fail there, and the rest stays as WebKit has it
   if (/-extension:$/.test(globalThis.location?.protocol || "")
-      && Array.from(globalThis.location.ancestorOrigins || []).some((origin) => !/-extension:/.test(origin))) return;
+      && Array.from(globalThis.location.ancestorOrigins || []).some((origin) => !/-extension:/.test(origin))) {
+    const harmless = new Set(["getBadgeBackgroundColor", "setBadgeBackgroundColor", "isRegexSupported"]);
+    const failing = (namespace, name) => (...args) => {
+      const error = new Error(`${namespace}.${name} is not available to an extension page framed in a website`);
+      if (name === "connect") throw error;
+      const callback = args.findLast((arg) => typeof arg === "function");
+      if (callback) queueMicrotask(() => callback());
+      // menus.create answers with the item's id at once
+      if (name === "create" && /menus$/i.test(namespace)) return args[0]?.id ?? 1;
+      return callback ? undefined : Promise.reject(error);
+    };
+    const NativeError = Error;
+    for (const global of ["chrome", "browser"]) {
+      const root = globalThis[global];
+      if (!root) continue;
+      let view = Object.create(root);
+      for (const namespace of ["action", "alarms", "browserAction", "commands", "contextMenus", "cookies",
+        "declarativeNetRequest", "menus", "pageAction", "scripting", "tabs", "webNavigation", "windows"]) {
+        const real = root[namespace];
+        if (!real) continue;
+        const proto = Object.getPrototypeOf(real), methods = {};
+        for (const name of [...Object.getOwnPropertyNames(real), ...Object.getOwnPropertyNames(proto)]) {
+          if (name === "constructor" || typeof real[name] !== "function") continue;
+          const value = harmless.has(name) ? real[name].bind(real) : failing(namespace, name);
+          methods[name] = { value, writable: true, enumerable: true, configurable: true };
+        }
+        // WebKit answers a few names itself whatever the prototype holds, so scripts read them from the view
+        if (proto !== Object.prototype) Object.defineProperties(keep(proto), methods);
+        Object.defineProperty(view, namespace, { value: Object.create(real, methods), enumerable: true, configurable: true });
+      }
+      // WebKit reads these globals to deliver events, with no script on the stack, and needs its own object
+      Object.defineProperty(globalThis, global, {
+        get: () => (String(new NativeError().stack).includes("\n") ? view : root),
+        set: (next) => { view = next; }, enumerable: true, configurable: true,
+      });
+    }
+    return;
+  }
   // never let the shim itself be the thing that breaks an extension: a
   // throw here would abort this injection before the extension's own code
   // ran. every step below is individually guarded, and the whole body is
@@ -31,12 +73,6 @@
   } catch (e) {
     try { api.__artemisCompat = 1; } catch (e2) { /* read-only api object */ }
   }
-
-  // WebKit's API prototypes are rebuilt once their last object is collected, losing any
-  // patch on them; whatever the shim patches stays reachable from here
-  const kept = [];
-  try { Object.defineProperty(globalThis, "__artemisKept", { value: kept }); } catch (e) {}
-  const keep = (object) => { kept.push(object); return object; };
 
   // WebKit delivers events through the context's own `browser` (else `chrome`) global: neither takes a foreign
   // object (an old webextension-polyfill); a page's takes `browser = chrome` and stays configurable for its later
@@ -367,14 +403,9 @@
 
   const NATIVE_ID = "app.artemis.compat";
 
-  let traceRPC = false;
   // the app turns verbose RPC tracing on only for ARTEMIS_DIAG runs;
   // errors and auth steps are always reported regardless
-  try {
-    api.runtime.sendNativeMessage(NATIVE_ID, { artemisCompat: "trace.enabled" })
-      .then((answer) => { traceRPC = !!(answer && answer.enabled); })
-      .catch(() => {});
-  } catch (e) {}
+  let traceRPC = false;
 
   // === diagnostics ======================================================
   // WebKit surfaces only a truncated prefix of an extension's console
@@ -404,7 +435,8 @@
   })();
   const describe = (value) => {
     if (!value || typeof value !== "object") return String(value);
-    if (value.stack || value.message) return String(value.stack || value.message);
+    // JSC's stack leaves out the message
+    if (value.stack || value.message) return [value.message, value.stack].filter(Boolean).join("\n");
     let json = "";
     try { json = JSON.stringify(value); } catch (e) {}
     return json && json !== "{}" ? json : Object.prototype.toString.call(value) + " " + String(value);
@@ -414,11 +446,18 @@
     try { report("error", args.map(describe).join(" ")); } catch (e) {}
     return nativeError.apply(console, args);
   };
+  // a content world hears every error the page has, a page Error cloned into this world, and its own muted
+  // ("Script error.", no file, no value): it relays only a rejection of a promise made in this world
+  const content = typeof location === "object" && !String(location.href).startsWith(api.runtime?.getURL?.("") || "\0");
+  const ownRealm = (value) => {
+    for (let proto = value; proto; proto = Object.getPrototypeOf(proto)) if (proto === Object.prototype) return true;
+    return false;
+  };
   globalThis.addEventListener?.("unhandledrejection", (event) => {
-    report("rejection", describe(event && event.reason));
+    if (event && (!content || ownRealm(event.promise))) report("rejection", describe(event.reason));
   });
-  globalThis.addEventListener?.("error", (event) => {
-    report("uncaught", (event && (event.error?.stack || event.message)) || "?");
+  if (!content) globalThis.addEventListener?.("error", (event) => {
+    report("uncaught", [event?.message, event?.error?.stack].filter(Boolean).join("\n") || "?");
   });
 
   // WebKit's storage set() refuses an items object whose prototype isn't Object's
@@ -656,6 +695,10 @@
   // @content-cut: content scripts get everything above and the closing below.
   // the rest needs sendNativeMessage, which only extension pages have
   if (!api.runtime || !api.runtime.sendNativeMessage) return;
+  try {
+    api.runtime.sendNativeMessage(NATIVE_ID, { artemisCompat: "trace.enabled" })
+      .then((answer) => { traceRPC = !!(answer && answer.enabled); }, () => {});
+  } catch (e) {}
 
   // === UA identity for extension pages =================================
   // WebKit hands extension pages a bare UA — "…AppleWebKit/605.1.15
@@ -683,8 +726,13 @@
   const manifest = (() => {
     try { return api.runtime.getManifest() || {}; } catch (e) { return {}; }
   })();
-  // required only: nothing grants an optional permission WebKit doesn't know
-  const declared = manifest.permissions || [];
+  const required = manifest.permissions || [];
+  // the optional ones only Artemis implements are built too, shown once granted (hideUngranted)
+  const bridged = /*@bridged*/[];
+  const optionalBridged = (manifest.optional_permissions || [])
+    .filter((p) => bridged.includes(p) && !required.includes(p) && p !== "proxy" && p !== "privacy");
+  const declared = required.concat(optionalBridged);
+  const granted = new Set();
 
   // a frame of a manifest sandbox page loads through Artemis's scheme, which sends the sandbox
   // policy WebKit never applies; search and hash carry over
@@ -737,16 +785,19 @@
         pollTimer = setInterval(poll, 15000);
       }
     };
+    const stopPollingIfUnheard = () => {
+      // unheard changes go unseen, so the next listener starts from active and hears a lock
+      if (pollTimer && !onStateChanged.hasListeners()) { clearInterval(pollTimer); pollTimer = null; lastState = "active"; }
+    };
     api.idle = {
       onStateChanged: {
         addListener: (fn) => { onStateChanged.addListener(fn); ensurePolling(); },
-        removeListener: (fn) => onStateChanged.removeListener(fn),
+        removeListener: (fn) => { onStateChanged.removeListener(fn); stopPollingIfUnheard(); },
         hasListener: (fn) => onStateChanged.hasListener(fn),
         hasListeners: () => onStateChanged.hasListeners(),
       },
       setDetectionInterval: (seconds) => {
         detectionInterval = Math.max(15, Number(seconds) || 60);
-        ensurePolling();
       },
       queryState: (threshold, cb) => {
         const pending = call("idle.query", {})
@@ -758,6 +809,22 @@
     };
   }
 
+  // === power — one keep-awake per extension, held natively until released or unloaded ===
+  if (declared.includes("power") && !(api.power && typeof api.power.requestKeepAwake === "function")) {
+    let sent = Promise.resolve();  // in order, so a release never overtakes its request
+    const send = (type, payload) => { sent = sent.then(() => call(type, payload)).catch(() => {}); };
+    api.power = {
+      Level: { SYSTEM: "system", DISPLAY: "display" },
+      requestKeepAwake: (level) => {
+        if (level !== "system" && level !== "display") {
+          throw new TypeError("Error in invocation of power.requestKeepAwake(power.Level level): "
+            + "Error at parameter 'level': Value must be one of display, system.");
+        }
+        send("power.requestKeepAwake", { level });
+      },
+      releaseKeepAwake: () => send("power.releaseKeepAwake"),
+    };
+  }
 
   // WebKit's importScripts drains microtasks even for an empty or missing file
   // (Chrome's doesn't), closing a worker's startup window; those never reach it
@@ -774,14 +841,7 @@
       if (live.length || !urls.length) return nativeImport.apply(this, live);
     };
   }
-  const base64 = (buffer) => {
-    const bytes = new Uint8Array(buffer);
-    let binary = "";
-    for (let i = 0; i < bytes.length; i += 0x8000) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    }
-    return btoa(binary);
-  };
+  const base64 = (buffer) => new Uint8Array(buffer).toBase64();
   const expect = (reply, failure) => {
     if (!(reply && reply.ok)) throw new Error((reply && reply.error) || failure);
   };
@@ -810,8 +870,12 @@
 
   // native → page events ride connectNative ports, one per page, opened by
   // the first listener or call that needs one; native broadcasts to all
-  const pushHandlers = new Map();
+  const pushHandlers = new Map(), heardPushes = new Set();
   let pushPort = null, pushWanted = false;
+  const inBackground = (() => {
+    if (typeof document === "undefined") return true;
+    try { return api.extension.getBackgroundPage() === globalThis; } catch (e) { return false; }
+  })();
   // `held`: opened for held rule writes only, and closed once they land
   const openPushPort = (held) => {
     pushWanted = pushWanted || !held;
@@ -820,11 +884,18 @@
       pushPort = api.runtime.connectNative(NATIVE_ID);
       pushPort.onMessage.addListener((message) => {
         const handler = message && pushHandlers.get(message.event);
-        if (handler) { try { handler(message); } catch (e) {} }
+        // a background's port may hear one event both live and from what waited for it to start
+        if (!handler || (message.seq && heardPushes.has(message.seq))) return;
+        if (message.seq) heardPushes.add(message.seq);
+        try { handler(message); } catch (e) {}
       });
       pushPort.onDisconnect.addListener(() => { pushPort = null; });
+      if (inBackground) announceBackground();
     } catch (e) { pushPort = null; }
   };
+  // WebKit hands a message posted before the port connected back to the page: it is sent again
+  const announceBackground = () => { if (pushPort) pushPort.postMessage({ event: "push.background" }); };
+  pushHandlers.set("push.background", announceBackground);
   const pushedEvent = (name, deliver) => {
     const event = makeEvent();
     const add = event.addListener;
@@ -848,6 +919,8 @@
         const id = typeof a === "string" && a ? a : "artemis-note-" + (++counter);
         const cb = typeof b === "function" ? b : c;
         const options = ((a && typeof a === "object") ? a : b) || {};
+        const buttons = (Array.isArray(options.buttons) ? options.buttons : []).slice(0, 2)
+          .map((button) => String((button && button.title) || ""));
         openPushPort();
         call("notifications.show", {
           id,
@@ -855,6 +928,7 @@
           body: options.message || "",
           context: options.contextMessage || "",
           silent: !!options.silent,
+          buttons: buttons.length ? buttons : undefined,
         }).catch(() => {});
         return finishWith(cb, id);
       },
@@ -867,7 +941,8 @@
       getPermissionLevel: (cb) => finishWith(cb, "granted"),
       onClicked: pushedEvent("notifications.clicked", (event, m) => event._fire(m.id)),
       onClosed: pushedEvent("notifications.closed", (event, m) => event._fire(m.id, true)),
-      onButtonClicked: makeEvent(),
+      onButtonClicked: pushedEvent("notifications.buttonClicked",
+        (event, m) => event._fire(m.id, m.buttonIndex)),
       onPermissionLevelChanged: makeEvent(),
       onShowSettings: makeEvent(),
     });
@@ -1308,7 +1383,7 @@
       offlineEnabled: !!manifest.offline_enabled,
       homepageUrl: manifest.homepage_url || "",
       optionsUrl: optionsPage ? api.runtime.getURL(optionsPage) : "",
-      permissions: declared.filter((p) => typeof p === "string" && !p.includes("://")),
+      permissions: required.filter((p) => typeof p === "string" && !p.includes("://")),
       hostPermissions: manifest.host_permissions || [],
       icons: [],
     });
@@ -1347,12 +1422,7 @@
     const capture = (tabId) => api.scripting
       ? api.scripting.executeScript({ target: { tabId }, func: snapshot }).then((results) => results[0].result)
       : api.tabs.executeScript(tabId, { code: `(${snapshot})()` }).then((results) => results[0]);
-    const base64 = (text) => {
-      const bytes = new TextEncoder().encode(text);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-      return btoa(binary);
-    };
+    const base64 = (text) => new TextEncoder().encode(text).toBase64();
     const mhtml = ([url, title, html]) => {
       const boundary = `----MultipartBoundary--${crypto.randomUUID()}----`;
       return new Blob([["From: <Saved by Artemis>", `Snapshot-Content-Location: ${url}`,
@@ -1458,21 +1528,21 @@
   try {
     const nativeFetch = globalThis.fetch;
     if (typeof nativeFetch === "function" && typeof Request === "function") {
-      const bridgeByHost = new Map();  // host -> {bridge, at}
+      const bridgeByHost = new Map();  // host -> {bridge: Promise<boolean>, at}, shared by fetches in flight
       globalThis.fetch = async function (input, init) {
         let refused = false;
         try {
           // from a clone: a Request built from the caller's would take its body, and the caller's fetch would then throw
           const probe = new Request(input instanceof Request ? input.clone() : input, init);
-          if (/^https?:/.test(probe.url)) {
+          if (/^https?:/.test(probe.url) && probe.credentials !== "omit") {
             const host = new URL(probe.url).host;
             let cached = bridgeByHost.get(host);
             if (!cached || Date.now() - cached.at > 10000) {
-              const answer = await call("fetch.needsBridge", { url: probe.url }).catch(() => null);
-              cached = { bridge: !!(answer && answer.bridge), at: Date.now() };
+              cached = { at: Date.now(), bridge: call("fetch.needsBridge", { url: probe.url })
+                .then((answer) => !!(answer && answer.bridge), () => false) };
               bridgeByHost.set(host, cached);
             }
-            if (cached.bridge) {
+            if (await cached.bridge) {
               const method = probe.method || "GET";
               const bodyBase64 = method !== "GET" && method !== "HEAD"
                 ? base64(await probe.clone().arrayBuffer()) : null;
@@ -1483,9 +1553,7 @@
               if (reply && reply.networkError) {
                 refused = true;
               } else if (reply && typeof reply.status === "number") {
-                const bytes = reply.bodyBase64
-                  ? Uint8Array.from(atob(reply.bodyBase64), (c) => c.charCodeAt(0))
-                  : null;
+                const bytes = reply.bodyBase64 ? Uint8Array.fromBase64(reply.bodyBase64) : null;
                 return new Response(bytes, {
                   status: reply.status,
                   statusText: reply.statusText || "",
@@ -1636,6 +1704,23 @@
       } catch (e) { return null; }
     };
     const splittable = (id) => Number.isInteger(id) && id > 0 && id < (lastBase - splitBase) / splitMost;
+    // part n of rule `id`, held last or not: under the ids above where they fit, else from keyedBase on,
+    // in rows keyed by ownKey. `part` reads one back as [rule id, n, last]
+    const keyedBase = 2 ** 32, ownKey = "artemisOwnId", lastRows = 21e8;
+    const placeable = (id) => Number.isInteger(id) && id > 0 && id < 2 ** 47;
+    // on the domains it excludes WebKit stops at such a rule, and rules of one priority run in id order, redirects in
+    // reverse where the manifest says so: a rule that excludes domains is held to run after every rule that doesn't
+    const isRedirect = (rule) => !!rule.action && rule.action.type === "redirect";
+    const excludesDomains = (rule) => ((rule.condition || {}).excludedRequestDomains || []).length > 0;
+    const heldLast = (rule) => placeable(rule.id)
+      && excludesDomains(rule) !== (isRedirect(rule) && !!manifest.artemis_later_redirects_first);
+    const piece = (id, last, n) => !placeable(id) || !last && !n && id < splitBase ? id
+      : splittable(id) ? (last ? lastBase : splitBase) + id * splitMost + n
+        : keyedBase + id * 2 * splitMost + (last ? splitMost : 0) + n;
+    const part = (at) => at >= keyedBase
+      ? [(at - keyedBase - at % (2 * splitMost)) / (2 * splitMost), at % splitMost, Math.floor(at / splitMost) % 2]
+      : at >= splitBase && at < sessionBase
+        ? [Math.floor((at - splitBase) % (lastBase - splitBase) / splitMost), at % splitMost, +(at >= lastBase)] : [at, 0, 0];
     // WebKit ignores requestDomains beside a regexFilter: a regex that matches any site
     // would then fire on every site, so such a rule is left out
     const everywhere = (condition) => {
@@ -1663,33 +1748,51 @@
         }
         const filter = condition.regexFilter;
         const spelt = typeof filter === "string" && /[|]|\\[dwsDWS]/.test(filter) ? spelledOut(filter) : null;
-        const parts = spelt && (spelt.length === 1 || splittable(rule.id)) ? spelt : null;
-        // on the domains it excludes WebKit stops at such a rule, and rules of one priority run
-        // in id order: held wholly above every other id, it stops no rule but its like
-        const base = excludes && splittable(rule.id) ? lastBase : splitBase;
-        return (parts || [filter]).map((part, n) => Object.assign({}, rule, {
-          id: n || base === lastBase ? base + rule.id * splitMost + n : rule.id,
-          condition: parts ? Object.assign({}, condition, { regexFilter: part }) : condition,
+        const parts = spelt && (spelt.length === 1 || placeable(rule.id)) ? spelt : null;
+        const last = heldLast(rule);
+        return (parts || [filter]).map((branch, n) => Object.assign({}, rule, {
+          id: piece(rule.id, last, n),
+          condition: parts ? Object.assign({}, condition, { regexFilter: branch }) : condition,
         }));
       });
-      const removeRuleIds = (options.removeRuleIds || []).flatMap((id) => splittable(id)
-        ? [id].concat([splitBase, lastBase].flatMap((base) =>
-          Array.from({ length: splitMost }, (_, n) => base + id * splitMost + n))) : [id]);
+      const removeRuleIds = (options.removeRuleIds || []).flatMap((id) => placeable(id)
+        ? Array.from({ length: 2 * splitMost }, (_, n) => piece(id, n >= splitMost, n % splitMost)) : [id]);
       return Object.assign({}, options, options.addRules && { addRules }, options.removeRuleIds && { removeRuleIds });
     };
-    const unsplit = (rules) => rules.flatMap((rule) => rule.id < splitBase ? [rule]
-      : rule.id < lastBase || rule.id % splitMost ? []
-        : [Object.assign({}, rule, { id: (rule.id - lastBase) / splitMost })]);
+    const unsplit = (rules) => rules.flatMap((rule) => {
+      const [id, n] = part(rule.id);
+      return n ? [] : [id === rule.id ? rule : Object.assign({}, rule, { id })];
+    });
     // session rules are held as dynamic rules that carry their own id under sessionKey, numbered
     // in id order from sessionBase. only ids set since the context loaded read as present; the rest
     // stay in force, so a set that repeats them compiles nothing, until the purge drops them
     const sessionBase = 2e9, sessionKey = "artemisSessionId";
-    const getDynamic = dnr.getDynamicRules, updateDynamic = dnr.updateDynamicRules;
+    const getDynamic = dnr.getDynamicRules, updateDynamic = dnr.updateDynamicRules, updateRulesets = dnr.updateEnabledRulesets;
     const held = () => Promise.resolve(getDynamic.call(dnr))
       .then((rules) => (rules || []).filter((rule) => sessionKey in rule), () => []);
-    const asSession = ({ [sessionKey]: id, ...rule }) => Object.assign(rule, { id });
-    const stored = (rules) => rules.sort((a, b) => a.id - b.id)
+    // a redirect stored for the opposite order, under the id it has in this one
+    const placed = (rule) => {
+      const [id, n, last] = part(rule.id), now = isRedirect(rule) && +heldLast(Object.assign({}, rule, { id }));
+      return now === false || now === last ? rule : Object.assign({}, rule, { id: piece(id, now, n) });
+    };
+    const asKeyed = (key) => ({ [key]: id, ...rule }) => placed(Object.assign(rule, { id })), asSession = asKeyed(sessionKey);
+    const order = (a, b) => part(a.id)[2] - part(b.id)[2] || a.id - b.id;
+    const stored = (rules) => rules.sort(order)
       .map((rule, n) => Object.assign({}, rule, { id: sessionBase + 1 + n, [sessionKey]: rule.id }));
+    // own parts from keyedBase on: held last from lastRows, the rest in splitBase rows no part numbered above takes
+    const keyed = (rules) => rules.sort(order).map((rule, n) => Object.assign({}, rule, {
+      id: part(rule.id)[2] ? lastRows + n : splitBase + n * splitMost, [ownKey]: rule.id,
+    }));
+    // WebKit's own rows as the parts they hold. a row past splitBase no part could be (a later part has a regexFilter,
+    // a held-last one excludes domains) was stored as is, by an earlier shim, for an own id that far
+    const ownRows = (rows) => rows.filter((rule) => !(sessionKey in rule));
+    const pieces = (rows) => ownRows(rows).map((rule) => {
+      if (ownKey in rule) return asKeyed(ownKey)(rule);
+      const [id, n, last] = part(rule.id), condition = rule.condition || {};
+      const regex = typeof condition.regexFilter === "string";
+      return rule.id < splitBase || id > 0 && (last ? (excludesDomains(rule) || isRedirect(rule)) && (!n || regex) : n && regex)
+        ? placed(rule) : Object.assign({}, rule, { id: piece(rule.id, heldLast(rule), 0) });
+    });
     // the ids set since load, after applying `change`; null where native can't say, and all count
     const sessionLive = (change) => call("sessionRules.live", change || {})
       .then((reply) => reply && Array.isArray(reply.live) ? new Set(reply.live) : null, () => null);
@@ -1697,15 +1800,19 @@
     const queued = (run) => (sessionQueue = sessionQueue.then(run, run));
     // a background holds its dynamic writes in its first 5 s, each resolving once the app counts it; they
     // land as one write 500 ms after the last, by 3 s after the first; its other pages wait for that
-    const holdRules = /*@holdRules*/false, background = (() => {
-      if (typeof document === "undefined") return true;
-      try { return api.extension.getBackgroundPage() === globalThis; } catch (e) { return false; }
-    })();
+    const holdRules = /*@holdRules*/false, background = inBackground;
     let holdUntil = holdRules && background ? Date.now() + 5000 : 0;
     // a background starting holds nothing yet, whatever one before it left counted
     if (holdUntil) call("rules.held", { fresh: true }).catch(() => {});
     const landed = holdRules && !background ? () => call("rules.settled").catch(() => {}) : () => {};
     let waiting = null;
+    let journalKeys = 0;
+    // what a cut write would lose, kept by the app: as `target`, the own rows the store held after the last answered
+    // write; by key, each dynamic call and each of the background's rulesets calls not yet answered. the reply, or null
+    const journal = (change) => !holdRules ? Promise.resolve(null) : call("rules.journal", change).then((reply) => {
+      if (reply && reply.full) report("dnr", "rule journal past its cap and emptied: a cut now loses what it cuts");
+      return reply || null;
+    }, () => null);
     // WebKit answers every rule whatever the filter; Chrome only those under filter.ruleIds
     dnr.getDynamicRules = (filter, callback) => {
       if (typeof filter === "function") { callback = filter; filter = {}; }
@@ -1733,10 +1840,10 @@
       });
     });
     if (typeof setTimeout === "function") setTimeout(() => queued(() => inTurn(() => Promise.all([sessionLive(), held()])
-      .then(([live, rules]) => live && rules.some((rule) => !live.has(rule[sessionKey])) && updateDynamic.call(dnr, {
+      .then(([live, rules]) => live && rules.map(asSession).some((rule) => !live.has(rule.id)) && updateDynamic.call(dnr, {
         removeRuleIds: rules.map((rule) => rule.id),
         addRules: stored(rules.map(asSession).filter((rule) => live.has(rule.id))),
-      })))
+      })).then(read).then((rules) => rules.some(isRedirect) && commit([])))
       .catch((error) => { if (!stuck && stuckBy(error)) stuck = Date.now(); })), 20000);
     // resend without the rule WebKit named, a partial write beating none, unless `kept` holds it; settles to how it went
     const attempt = (send, options, kept = () => false, dropped = 0) => {
@@ -1764,15 +1871,17 @@
     let burst = null;
     // `ops` over WebKit's `rules` in order: the dynamic and session rules they leave, and the ops refused
     const merge = (rules, ops) => {
-      const own = new Map(rules.filter((rule) => !(sessionKey in rule)).map((rule) => [rule.id, rule]));
+      const own = new Map(pieces(rules).map((rule) => [rule.id, rule]));
       const session = new Map(rules.filter((rule) => sessionKey in rule).map(asSession).map((rule) => [rule.id, rule]));
       const refused = [];
       for (const op of ops) {
         const into = op.session ? session : own, added = (op.options.addRules || []).filter(Boolean);
-        const removed = new Set(op.options.removeRuleIds || []), ids = added.map((rule) => rule.id);
+        const removed = new Set(op.options.removeRuleIds || []);
+        const ids = added.map((rule) => part(rule.id)).filter(([, n]) => !n).map(([id]) => id);
         // as in Chrome, a dynamic write adding an id still held is refused whole and changes nothing
-        const clash = op.session ? undefined
-          : ids.find((id, n) => ids.indexOf(id) !== n || (into.has(id) && !removed.has(id)));
+        const kept = op.session || !ids.length ? new Set() : new Set([...into.keys()]
+          .filter((at) => !removed.has(at)).map(part).filter(([, n]) => !n).map(([id]) => id));
+        const clash = op.session ? undefined : ids.find((id, n) => ids.indexOf(id) !== n || kept.has(id));
         if (clash !== undefined) {
           refused.push([op, new Error("Rule with id " + clash + " does not have a unique ID.")]);
           continue;
@@ -1781,6 +1890,11 @@
         added.forEach((rule) => into.set(rule.id, rule));
       }
       return { own, session, refused };
+    };
+    // the rows WebKit stores for what `merge` leaves
+    const rows = (own, session) => {
+      const mine = [...own.values()], far = (rule) => rule.id >= keyedBase;
+      return mine.filter((rule) => !far(rule)).concat(keyed(mine.filter(far)), stored([...session.values()]));
     };
     // a write WebKit's store refuses past its savepoint leaves the store open on it, and what lands after is
     // lost when it closes; a write emptying the store closes it, so a stuck store is rewritten whole
@@ -1801,9 +1915,16 @@
     // answering whether the store had changed
     const restore = (base) => read().then((now) => !same(now, base)
       && whole(now, base).then((back) => { stuck = back.error ? stuck || Date.now() : 0; return true; }));
+    // `ops` over `rules`, their calls marked sent in this turn; a journal without a target gets `rules` as one
+    const marked = (rules, ops) => {
+      const keyed = ops.filter((op) => op.key);
+      return Promise.all(keyed.map((op) => op.journaled)).then((replies) => keyed.length && journal({
+        sent: keyed.map((op) => op.key), ...(replies.some((reply) => reply && reply.ok && !reply.target) ? { put: { target: ownRows(rules) } } : {}),
+      })).then(() => merge(rules, ops));
+    };
     // `ops` over a stuck store in one whole write, tried while refused until 2 s after it stuck
-    const cure = (ops) => read().then((rules) => {
-      const { own, session, refused } = merge(rules, ops), to = [...own.values()].concat(stored([...session.values()]));
+    const cure = (ops) => read().then((rules) => marked(rules, ops).then(({ own, session, refused }) => {
+      const to = rows(own, session);
       if (!rules.length && !to.length) return { outcome: { dropped: 0 }, refused };
       const known = new Set(rules.map(({ id, ...rule }) => canon(rule)));
       // an empty store has nothing to remove: the rules land in it first, and the rewrite removes what that left,
@@ -1818,7 +1939,7 @@
         if (!outcome.error && outcome.sent.removeRuleIds.length && now.length === outcome.sent.addRules.length
           && outcome.sent.addRules.every((rule) => ids.has(rule.id))) {
           stuck = 0;
-          return { outcome, refused };
+          return { outcome, refused, now };
         }
         const failed = outcome.error ? outcome : { dropped: outcome.dropped, error: "WebKit's store kept none of it" };
         if (!same(now, rules)) return restore(rules).then(() => ({ outcome: failed, refused }));
@@ -1826,36 +1947,42 @@
           ? new Promise((next) => setTimeout(next, 100)).then(() => cure(ops))
           : { outcome: failed, refused };
       }));
-    });
-    const commit = (ops) => (stuck ? cure(ops) : read().then((rules) => {
+    }));
+    const commit = (ops) => (stuck ? cure(ops) : read().then((rules) => marked(rules, ops).then(({ own, session, refused }) => {
       const before = new Map(rules.map((rule) => [rule.id, rule]));
-      const { own, session, refused } = merge(rules, ops);
-      const after = new Map([...own].concat(stored([...session.values()]).map((rule) => [rule.id, rule])));
-      const removeRuleIds = [...before.keys()].filter((id) => !after.has(id) || canon(after.get(id)) !== canon(before.get(id)));
-      const addRules = [...after.values()].filter((rule) => !before.has(rule.id) || canon(rule) !== canon(before.get(rule.id)));
+      const after = new Map(rows(own, session).map((rule) => [rule.id, rule]));
+      // an untouched dynamic rule comes back as the very object read; session, keyed and split rows are copies
+      const changed = (a, b) => a !== b && canon(a) !== canon(b);
+      const removeRuleIds = [...before.keys()].filter((id) => !after.has(id) || changed(after.get(id), before.get(id)));
+      const addRules = [...after.values()].filter((rule) => !before.has(rule.id) || changed(rule, before.get(rule.id)));
       const sent = removeRuleIds.length || addRules.length
         ? attempt(updateDynamic, { removeRuleIds, addRules }) : Promise.resolve({ dropped: 0 });
       // WebKit reports a write whose rules fail to compile as landed, its store left open on it and reading as before
       const rolledBack = (now, sent) => {
-        const read = new Map(now.map((rule) => [rule.id, canon(rule)]));
-        return sent.addRules.some((rule) => !read.has(rule.id) || read.get(rule.id) === canon(before.get(rule.id)))
+        const read = new Map(now.map((rule) => [rule.id, rule]));
+        return sent.addRules.some((rule) => !read.has(rule.id) || canon(read.get(rule.id)) === canon(before.get(rule.id)))
           || removeRuleIds.some((id) => !after.has(id) && read.has(id));
       };
       return sent.then((outcome) => !outcome.error ? outcome.sent
-        ? read().then((now) => rolledBack(now, outcome.sent) ? (stuck = Date.now(), cure(ops)) : { outcome, refused })
+        ? read().then((now) => rolledBack(now, outcome.sent) ? (stuck = Date.now(), cure(ops)) : { outcome, refused, now })
         : { outcome, refused }
         : (rules.length && removeRuleIds.length === rules.length ? restore(rules) : Promise.resolve(false))
           .then((changed) => changed || !stuckBy(outcome.error) && !unloaded(outcome.error) ? { outcome, refused }
             : (stuck = Date.now(), cure(ops))));
-    })).then(({ outcome, refused }) => {
+    }))).then(({ outcome, refused, now }) => {
       const merged = ops.filter((op) => !refused.some(([each]) => each === op));
       // a merged write WebKit refuses, but for a stuck store, is retried call by call, refused calls too: each
       // gets its own outcome, and a session call's ids read as set only once its write lands
-      return outcome.error && !(stuck && stuckBy(outcome.error)) && ops.length > 1
+      const retried = outcome.error && !(stuck && stuckBy(outcome.error)) && ops.length > 1;
+      const keys = retried ? [] : ops.map((op) => op.key).filter(Boolean);
+      // the calls leave the journal answered, and what landed becomes the target
+      const journaled = keys.length && journal({ remove: keys, ...(now && !outcome.error ? { put: { target: ownRows(now) } } : {}) });
+      return retried
         ? ops.reduce((chain, op) => chain.then(() => commit([op])).catch((error) => {
+          if (op.key) journal({ remove: [op.key] });
           if (!op.settled) { told(op.name, { dropped: 0, error }); op.settle(); }
         }), Promise.resolve())
-        : (outcome.error ? Promise.resolve() : merged.reduce((chain, op) => op.session ? chain.then(() => sessionLive({
+        : Promise.resolve(journaled).then(() => outcome.error ? null : merged.reduce((chain, op) => op.session ? chain.then(() => sessionLive({
           remove: op.options.removeRuleIds || [], add: (op.options.addRules || []).filter(Boolean).map((rule) => rule.id),
         })) : chain, Promise.resolve())).then(() => {
           if (merged.length) told(merged.map((op) => op.name).join(" + "), outcome);
@@ -1863,8 +1990,12 @@
           refused.forEach(([op, error]) => { told(op.name, { dropped: 0, error }); op.settle(); });
         });
     });
-    const run = (ops) => inTurn(() => commit(ops)).catch((error) => ops.filter((each) => !each.settled)
-      .forEach((each) => { told(each.name, { dropped: 0, error }); each.settle(); }));
+    // a call told it failed leaves the journal
+    const run = (ops) => inTurn(() => commit(ops)).catch((error) => {
+      const keys = ops.map((op) => op.key).filter(Boolean);
+      if (keys.length) journal({ remove: keys });
+      ops.filter((each) => !each.settled).forEach((each) => { told(each.name, { dropped: 0, error }); each.settle(); });
+    });
     const settling = (op, resolve) => Object.assign(op, { settle: () => { op.settled = true; resolve(); } });
     const enqueue = (op) => new Promise((resolve) => {
       if (!burst) {
@@ -1899,12 +2030,49 @@
         return call("rules.held", { landing: -1 }).catch(() => {});
       });
     };
+    // asked before the extension's code runs, a module's top level too, and replayed first in the queue: a cut journal
+    // puts the store back as the target held it, but for the rules a page wrote since, and lays its calls over that,
+    // one write; pages wait until it is replayed. a write that landed before the cut is undone and redone
+    const started = holdUntil && call("rules.journal", { start: true });
+    if (started) queued(() => started.then((reply) => {
+      const { target, ...asked } = reply && reply.entries || {}, seq = (key) => key.split(".").map(Number);
+      const keys = Object.keys(asked).sort((a, b) => seq(a)[0] - seq(b)[0] || seq(a)[1] - seq(b)[1]);
+      if (!target && !keys.length) return;
+      call("rules.held", { landing: 1 }).catch(() => {});
+      return inTurn(() => read().then((rules) => {
+        const own = new Map(pieces(rules).map((rule) => [rule.id, canon(rule)]));
+        const want = new Map(pieces(target || []).map((rule) => [rule.id, rule]));
+        const later = new Set(reply.later || []), back = target ? {
+          removeRuleIds: [...own.keys()].filter((id) => !later.has(part(id)[0]) && (!want.has(id) || canon(want.get(id)) !== own.get(id))),
+          addRules: [...want.values()].filter((rule) => !later.has(part(rule.id)[0]) && own.get(rule.id) !== canon(rule)),
+        } : {};
+        return commit([{ name: "replay", options: back }].concat(keys.filter((key) => !asked[key].rulesets).map((key) => ({
+          name: "updateDynamicRules", options: split(asked[key].options) || {},
+        }))).map((op) => settling(op, () => {})));
+      })).then(() => keys.filter((key) => asked[key].rulesets).reduce((chain, key) => chain
+        .then(() => attempt(updateRulesets, asked[key].options)).then((outcome) => told("updateEnabledRulesets", outcome)), Promise.resolve()))
+        .catch((error) => report("dnr", "rule journal replay failed: " + error)).then(() => journal({ replayed: true }))
+        .finally(() => call("rules.held", { landing: -1 }).catch(() => {}));
+    }).catch(() => {}));
     // native lands them before it unloads the background or quits; writes after that go straight
     if (holdUntil) pushHandlers.set("rules.land", () => { holdUntil = 0; land(); });
     if (holdRules && api.runtime && typeof api.runtime.reload === "function") {
       const reload = api.runtime.reload, flushed = () => background ? Promise.all([land(), queued(() => {})]) : landed();
       api.runtime.reload = (...args) => { holdUntil = 0; flushed().then(() => reload.apply(api.runtime, args)); };
     }
+    // native drops a page's write count 30 s without word, so this page speaks for its unfinished writes every 10 s
+    let writing = 0, speaking = null;
+    const writer = Math.random().toString(36).slice(2) + Date.now().toString(36);
+    const counted = (add) => {
+      writing += add;
+      call("rules.writing", { add, writer }).catch(() => {});
+      if (writing > 0 && !speaking && typeof setInterval === "function") {
+        speaking = setInterval(() => call("rules.writing", { add: 0, writer }).catch(() => {}), 10000);
+      } else if (!writing && speaking) {
+        clearInterval(speaking);
+        speaking = null;
+      }
+    };
     for (const name of ["updateEnabledRulesets", "updateDynamicRules", "updateSessionRules"]) {
       const original = dnr[name];
       if (typeof original !== "function") continue;
@@ -1914,16 +2082,23 @@
         // a held write counts as unfinished through rules.held
         const dynamic = name === "updateDynamicRules", early = dynamic && Date.now() < holdUntil;
         const held = early || dynamic && waiting;
+        const rulesets = name === "updateEnabledRulesets";
+        const key = (dynamic || rulesets && background) && holdRules
+          ? Math.floor(performance.timeOrigin + performance.now()) + "." + journalKeys++ + "." + Math.random().toString(36).slice(2) : undefined;
+        const journaled = key && journal({ put: { [key]: { rulesets, options: args[0] } }, ...(background ? {} : { page: true }) });
         // a session write joins the held ones and lands them now: one write, in the order asked
         const joins = !held && name === "updateSessionRules" && waiting;
-        if (!held) call("rules.writing", { add: 1 }).catch(() => {});
-        const lands = name === "updateEnabledRulesets"
-          ? attempt(original, options).then((outcome) => { told(name, outcome); })
-          : (held || joins ? hold : enqueue)({ name, session: name === "updateSessionRules", options });
-        // told stored once native counts it held, so whatever unloads the background lands it first
-        const known = early && waiting.known.then((reply) => reply && reply.ok ? undefined : lands, () => lands);
+        if (!held) counted(1);
+        // a rulesets call goes after a cut journal's replay, as dynamic writes do
+        const lands = rulesets
+          ? queued(() => Promise.resolve(landed()).then(() => journaled).then(() => attempt(original, options)))
+            .then((outcome) => { told(name, outcome); return key && journal({ remove: [key] }); }).then(() => {})
+          : (held || joins ? hold : enqueue)({ name, session: name === "updateSessionRules", options, key, journaled });
+        // told stored once native counts it held and has it journalled, so an unload lands it or the next background does
+        const known = early && Promise.all([waiting.known, journaled])
+          .then(([reply, kept]) => reply && reply.ok && kept && kept.ok ? undefined : lands, () => lands);
         if (joins) land();
-        if (!held) lands.finally(() => call("rules.writing", { add: -1 }).catch(() => {}));
+        if (!held) lands.finally(() => counted(-1));
         // a refused write is reported, and still resolves
         return (early ? known : lands).then(() => { if (callback) { try { callback(); } catch (e) {} } });
       };
@@ -1982,14 +2157,25 @@
     } catch (e) {}
   }
 
-  // a permission WebKit has never heard of is one this extension doesn't hold
+  // a permission only Artemis implements is answered by Artemis, the rest by WebKit; one WebKit has
+  // never heard of is one this extension doesn't hold
   if (api.permissions) {
-    for (const name of ["contains", "request"]) {
+    for (const name of ["contains", "request", "remove"]) {
       const original = api.permissions[name];
       if (typeof original !== "function") continue;
       api.permissions[name] = (permissions, cb) => {
         const answer = (async () => {
-          try { return await original(permissions); } catch (error) {
+          const asked = (permissions && permissions.permissions) || [];
+          const ours = asked.filter((p) => bridged.includes(p));
+          const rest = Object.assign({}, permissions, { permissions: asked.filter((p) => !ours.includes(p)) });
+          if (ours.length) {
+            const reply = await call("permissions." + name, { names: ours });
+            if (reply && reply.error) throw new Error(reply.error);
+            if (!(reply && reply.ok)) return false;
+            for (const p of ours) name === "remove" ? granted.delete(p) : granted.add(p);
+            if (!rest.permissions.length && !(rest.origins && rest.origins.length)) return true;
+          }
+          try { return await original(rest); } catch (error) {
             if (/not a valid permission/.test(String(error && error.message))) return false;
             throw error;
           }
@@ -2205,12 +2391,20 @@
         if (again) { again = false; refresh(); }
       });
     };
+    // a page load changes dozens of cookies, one event each: the jar is read once they pause for
+    // 500 ms, and at least every 2 s while they run on
+    let pending = null, since = 0;
+    const soon = () => {
+      if (pending === null) since = Date.now();
+      clearTimeout(pending);
+      pending = setTimeout(() => { pending = null; refresh(); }, Math.max(0, Math.min(500, since + 2000 - Date.now())));
+    };
     hookEvents("cookies", (name, event) => {
       if (name !== "onChanged" || typeof event.addListener !== "function") return null;
       const nativeAdd = event.addListener;
       return {
         addListener: (fn) => {
-          if (!watching) { watching = true; nativeAdd.call(event, refresh); refresh(); }
+          if (!watching) { watching = true; nativeAdd.call(event, soon); refresh(); }
           changed.addListener(fn);
         },
         removeListener: changed.removeListener, hasListener: changed.hasListener,
@@ -2610,7 +2804,7 @@
           } else if (message.socket === "message") {
             let data = message.text;
             if (typeof data !== "string") {
-              data = Uint8Array.from(atob(message.base64), (c) => c.charCodeAt(0)).buffer;
+              data = Uint8Array.fromBase64(message.base64).buffer;
               if (this.binaryType === "blob") data = new Blob([data]);
             }
             emit(new MessageEvent("message", { data, origin: parsed.origin }));
@@ -2658,20 +2852,17 @@
   }
 
   // === userScripts — a content world of the extension's own ===============
-  // a USER_SCRIPT-world script's code is written into the package and run natively in a
-  // world where `chrome` is only the messaging configureWorld allows; a MAIN-world one
-  // is registered as a content script. globs are checked in the file
-  if (!api.userScripts && declared.includes("userScripts") && api.scripting
-    && typeof api.scripting.registerContentScripts === "function") {
-    const PREFIX = "artemis-user:", VERSION = 2;
+  // a script's code is written into the package and run natively: in the page's world for a
+  // MAIN-world one, else where `chrome` is only the messaging configureWorld allows. globs are
+  // checked in the file
+  if (!api.userScripts && declared.includes("userScripts") && api.scripting) {
+    const VERSION = 2;
     let registry = null;  // { scripts: id -> script with its files, world: { messaging } }
-    // Chrome applies each call whole, in call order; here one spans many awaits
-    let turn = Promise.resolve();
-    const serial = (work) => {
-      const run = turn.then(work);
-      turn = run.catch(() => {});
-      return run;
-    };
+    // Chrome applies each call whole, in call order; here one spans many awaits, so a call waits for
+    // those of every page and the background, then reads what they left. a page framed in an http
+    // site has no locks
+    const serial = async (work) => (navigator.locks
+      ? navigator.locks.request("artemis-user-scripts", () => { registry = null; return work(); }) : work());
     // WebKit keeps serving a content-script path's first contents: changed code needs a new name
     const digest = (text) => {
       let hash = 0x811c9dc5;
@@ -2703,21 +2894,6 @@
       return registry;
     };
     const fileNames = (paths) => paths.map((path) => path.split("/").pop().replace(/\.js$/, ""));
-    const asContentScript = (script) => ({
-      id: PREFIX + script.id, matches: script.matches || [], excludeMatches: script.excludeMatches,
-      js: script.files, allFrames: !!script.allFrames, runAt: script.runAt || "document_idle",
-      world: "MAIN", persistAcrossSessions: true,
-    });
-    const registered = async () => (await api.scripting.getRegisteredContentScripts())
-      .map((script) => script.id).filter((id) => id.startsWith(PREFIX));
-    // only a MAIN-world script is a content script; whatever WebKit holds under its id goes first
-    const place = async (scripts) => {
-      const ids = scripts.map((script) => PREFIX + script.id);
-      const stale = (await registered()).filter((id) => ids.includes(id));
-      if (stale.length) await api.scripting.unregisterContentScripts({ ids: stale });
-      const main = scripts.filter((script) => script.world === "MAIN");
-      if (main.length) await api.scripting.registerContentScripts(main.map(asContentScript));
-    };
     const visible = ({ files, ...script }) => script;
     // names a document the same in every world of its frame; native reads this same expression
     const frameKey = () => [performance.timeOrigin, (performance.getEntriesByType("navigation")[0] || {}).name, document.referrer].join("|");
@@ -2727,11 +2903,7 @@
         for (const script of scripts) {
           if (known[script.id]) throw new Error("Duplicate script ID '" + script.id + "'");
         }
-        const added = [];
-        for (const script of scripts) {
-          added.push(known[script.id] = Object.assign({}, script, { files: await write(script) }));
-        }
-        await place(added);
+        for (const script of scripts) known[script.id] = Object.assign({}, script, { files: await write(script) });
         await save();
       })),
       update: (scripts, cb) => settle(cb, serial(async () => {
@@ -2743,7 +2915,6 @@
           replaced.push(...(known[update.id].files || []));
           changed.push(known[script.id] = Object.assign(script, { files: await write(script) }));
         }
-        await place(changed);
         await save();
         const kept = changed.flatMap((script) => script.files);
         await call("userScripts.delete", { names: fileNames(replaced.filter((file) => !kept.includes(file))) });
@@ -2753,7 +2924,6 @@
         const wanted = filter && typeof filter === "object" && filter.ids;
         const ids = Object.keys(known).filter((id) => !wanted || wanted.includes(id));
         if (!ids.length) return;
-        await place(ids.map((id) => ({ id })));
         await call("userScripts.delete", { names: ids.flatMap((id) => fileNames(known[id].files || [])) });
         ids.forEach((id) => delete known[id]);
         await save();
@@ -2890,16 +3060,20 @@
       };
     }
 
-    // a MAIN-world registration WebKit didn't keep across a relaunch is put back, and any
-    // other under the prefix is taken off
-    load().then(async (state) => {
-      const live = await registered();
-      const main = Object.values(state.scripts).filter((script) => script.world === "MAIN");
-      const missing = main.filter((script) => !live.includes(PREFIX + script.id));
-      if (missing.length) await api.scripting.registerContentScripts(missing.map(asContentScript));
-      const stray = live.filter((id) => !main.some((script) => PREFIX + script.id === id));
-      if (stray.length) await api.scripting.unregisterContentScripts({ ids: stray });
-    }).catch(() => {});
+    // registrations WebKit keeps from shims that ran MAIN-world scripts through it
+    (async () => {
+      const ids = (await api.scripting.getRegisteredContentScripts()).map((script) => script.id)
+        .filter((id) => id.startsWith("artemis-user:"));
+      if (ids.length) await api.scripting.unregisterContentScripts({ ids });
+    })().catch(() => {});
+    // the permission can come and go from Settings, another page or another profile
+    if (optionalBridged.includes("userScripts") && api.permissions) {
+      for (const [event, change] of [["onAdded", "add"], ["onRemoved", "delete"]]) {
+        api.permissions[event].addListener((changed) => {
+          if ((changed.permissions || []).includes("userScripts")) granted[change]("userScripts");
+        });
+      }
+    }
   }
 
   // Chrome's UrlFilter: every key in one filter must hold, any filter may match
@@ -3135,9 +3309,9 @@
   }
 
   // === system.cpu, system.memory — this Mac's ============================
-  if (!api.system && (declared.includes("system.cpu") || declared.includes("system.memory"))) {
+  if (declared.includes("system.cpu") || declared.includes("system.memory")) {
     const info = () => call("system.info").then((reply) => reply || {});
-    api.system = {};
+    api.system = api.system || {};
     if (declared.includes("system.cpu")) {
       api.system.cpu = { getInfo: (cb) => settle(cb, info().then((mac) => ({
         numOfProcessors: mac.cores || navigator.hardwareConcurrency, modelName: mac.model || "",
@@ -3218,6 +3392,21 @@
       query: disabled, get: disabled, create: disabled, update: disabled, remove: disabled, move: disabled,
       onCreated: inertEvent(), onUpdated: inertEvent(), onRemoved: inertEvent(),
     };
+  }
+
+  // an optional permission's namespace is undefined until the user grants it, as in Chrome
+  if (optionalBridged.length) {
+    const built = {};
+    const namespace = (p) => p.split(".")[0];
+    for (const ns of new Set(optionalBridged.map(namespace))) {
+      if (!(ns in api) || required.some((p) => namespace(p) === ns)) continue;
+      built[ns] = api[ns];
+      Object.defineProperty(api, ns, { configurable: true, enumerable: true,
+        get: () => optionalBridged.some((p) => namespace(p) === ns && granted.has(p)) ? built[ns] : undefined });
+    }
+    for (const p of optionalBridged) {
+      call("permissions.contains", { names: [p] }).then((reply) => { if (reply && reply.ok) granted.add(p); }, () => {});
+    }
   }
 
   if ((api.proxy && api.proxy.settings)
@@ -3305,9 +3494,10 @@
       if (key === applied) return;
       applied = key;
       if (!value) return call("setting.clear", { name: "proxy" }).catch(() => {});
+      // the bridge takes a login only from the extension whose proxy is on
+      await call("setting.set", { name: "proxy", value }).catch(() => {});
       const credentials = credentialsOf(info);
       if (credentials) await call("proxy.credentials", credentials).catch(() => {});
-      await call("setting.set", { name: "proxy", value }).catch(() => {});
     };
     api.proxy.onRequest = {
       addListener: (fn) => {

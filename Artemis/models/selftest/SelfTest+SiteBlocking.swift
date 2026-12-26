@@ -126,7 +126,9 @@ extension SelfTest {
 
         let flow = AuthFlow(
             url: URL(string: here)!, redirectHost: "redirect.invalid", title: "", dataStore: tab.webView.configuration.websiteDataStore)
-        _ = await flow.run(interactive: false)
+        // run() ends the page with its answer: loaded without it, the flow still decides what the page may do
+        flow.webView.load(URLRequest(url: URL(string: here)!))
+        await Self.settle(.seconds(8)) { flow.webView.url != nil && !flow.webView.isLoading }
         let signIn = await measured(flow.webView)
         record(
             "siteblocking: an extension's sign-in window keeps each site's choices to that site",
@@ -174,6 +176,17 @@ extension SelfTest {
             folder != nil && swept && spared && liveIntact,
             "\(folder?.path ?? "no store folder"): stale gone \(swept), recent kept \(spared), live \(kept.count) intact \(liveIntact)")
         if let fresh { try? FileManager.default.removeItem(at: fresh) }
+
+        blocker.forgetSite("example.org")
+        for _ in 0..<100_000 where !blocker.isUpdating { await Task.yield() }
+        let isInstalling = blocker.isUpdating
+        blocker.setBlocks(.cookies, true, on: "example.org", ephemeral: false)
+        await settle()
+        let recorded = (UserDefaults.standard.stringArray(forKey: "contentBlockingCompiledIDs") ?? []).contains { $0.hasPrefix("artemis-block-cookies-") }
+        let backOn = await state(there)
+        record(
+            "siteblocking: a kind switched back on while the change before it installs is installed, and recorded for the next launch",
+            isInstalling && recorded && backOn == all, "installing \(isInstalling), recorded \(recorded), example.org \(backOn)")
     }
 
     /// ask a live page to request each url and report whether it was blocked. a blocked

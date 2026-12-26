@@ -124,7 +124,7 @@ extension SelfTest {
             try? await Task.sleep(for: .milliseconds(700))
             return offers().isEmpty
         }
-        // level with a "Today" heading and past its right end, and in no New Tab row, once the sidebar settles
+        // level with an "Unpinned" heading and past its right end, and in no New Tab row, once the sidebar settles
         func onRule() async -> (Bool, String) {
             var seen = "no offer"
             for _ in 0..<30 {
@@ -135,7 +135,7 @@ extension SelfTest {
                     continue
                 }
                 let tidy = axFrame(found[0]), centre = CGPoint(x: tidy.midX, y: tidy.midY)
-                let rules = labelled({ $0 == "Today" }, in: content).map(axFrame)
+                let rules = labelled({ $0 == "Unpinned" }, in: content).map(axFrame)
                 let rows = labelled({ $0.contains("New Tab") }, in: content).map(axFrame)
                 seen = "tidy \(tidy.integral) · rules \(rules.map(\.integral)) · rows \(rows.map(\.integral))"
                 let level = rules.contains { abs($0.midY - tidy.midY) <= 2 && tidy.minX >= $0.maxX - 1 }
@@ -148,6 +148,11 @@ extension SelfTest {
         record(
             "tidy offer: at six loose tabs and nothing pinned, a rule over Today carries Tidy, and the New Tab row carries none",
             bare && space.pinnedTabs.isEmpty && space.looseTodayCount == TabManager.sortOfferCount, "\(space.looseTodayCount) loose · \(bareSaid)")
+        let row = CommandBarEngine(manager: manager).action("sort-tabs")?.symbol
+        let item = NSMenu(entries: [.button("Tidy Tabs", Broom.name) {}]).items.first?.image
+        record(
+            "tidy offer: the ⌘T row and the menus draw the broom, a template that takes the ink around it",
+            row == Broom.name && item === Broom.image && Broom.image.isTemplate, "row \(row ?? "none")")
 
         UserDefaults.standard.set(SpaceHeaderStyle.line.rawValue, forKey: SpaceHeaderStyle.storageKey)
         var lined: [NSObject] = [], header: [CGRect] = [], inHeader = false
@@ -177,6 +182,49 @@ extension SelfTest {
             five && space.looseTodayCount == TabManager.sortOfferCount - 1, "\(space.looseTodayCount) loose · \(offers().count) offers")
 
         await testTidyOfferElsewhere()
+    }
+
+    /// the rule's Tidy, light and dark, into the bench directory's `tidyshots`
+    static func stageTidyShots(manager: TabManager) async {
+        let home = manager.currentSpace, hadAppearance = NSApp.appearance
+        let space = sortScratch(manager, (1...TabManager.sortOfferCount).map { ("https://notes.example/\($0)", "Notes \($0)") })
+        defer {
+            NSApp.appearance = hadAppearance
+            dropScratch(space, from: manager, home: home)
+        }
+        guard let window = BrowserWindows.shared.window(of: manager), let content = window.contentView else {
+            return record("tidy shots: the window is up", false)
+        }
+        typealias CreateImage = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        let createImage = dlsym(dlopen(nil, RTLD_NOW), "CGWindowListCreateImage").map { unsafeBitCast($0, to: CreateImage.self) }
+        let out = URL(fileURLWithPath: ProcessInfo.processInfo.environment["ARTEMIS_BENCH_DIR"] ?? "/private/tmp/artemis-perf")
+            .appending(path: "tidyshots")
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        var saved = 0
+        for (name, appearance, dark) in [
+            ("light", SpaceAppearance.solid(RGBA(0.93, 0.93, 0.92)), false), ("dark", .solid(RGBA(0.12, 0.12, 0.14)), true),
+        ] {
+            NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            space.appearance = appearance
+            manager.selectSpace(space, animatePosition: false)
+            var tidy: NSObject?
+            await settle(.seconds(6)) {
+                tidy = labelled({ $0 == "Tidy Tabs" }, in: content).first { axFrame($0).width < 200 }
+                return tidy != nil
+            }
+            try? await Task.sleep(for: .seconds(1))
+            guard let tidy, let image = createImage?(.null, 1 << 3, CGWindowID(window.windowNumber), 1 | 1 << 3)?.takeRetainedValue()
+            else { continue }
+            // 196 × 44 pt ending just past the rule's right end
+            let frame = axFrame(tidy), scale = CGFloat(image.width) / window.frame.width
+            let crop = CGRect(x: frame.maxX - window.frame.minX - 190, y: window.frame.maxY - frame.midY - 22, width: 196, height: 44)
+            guard let piece = image.cropping(to: crop.applying(.init(scaleX: scale, y: scale)).integral) else { continue }
+            try? NSBitmapImageRep(cgImage: piece).representation(using: .png, properties: [:])?.write(to: out.appending(path: "\(name).png"))
+            saved += 1
+        }
+        record("tidy shots: the rule, light and dark", saved == 2, out.path)
     }
 
     /// a Scout window and an incognito one, each holding six loose tabs, offer no Tidy

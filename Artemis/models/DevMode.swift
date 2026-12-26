@@ -262,7 +262,6 @@ final class DevMode: NSObject, WKScriptMessageHandler {
               json = JSON.stringify, later = setTimeout;
           function flush(){
             timer = 0;
-            full = 0;
             var batch = queue;
             queue = [];
             send.call(doc, new Ev('\(relayEvent)', { detail: json(batch) }));
@@ -270,7 +269,8 @@ final class DevMode: NSObject, WKScriptMessageHandler {
           function add(level, text, source){
             if (queue.length >= 100) return void (full = 1);
             queue.push([level, String(text).slice(0, 4000), source || '']);
-            if (!timer) timer = later(flush, full ? 250 : 50);
+            // a batch that overflowed holds the next one back 250 ms
+            if (!timer) timer = later(flush, full ? 250 : 50), full = 0;
           }
           function show(v){
             if (typeof v === 'string') return v;

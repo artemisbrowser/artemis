@@ -103,6 +103,32 @@ extension SelfTest {
             "ink: the accent reads backdropPosition, not the springy page position",
             same(atA, a.accent) && same(atB, b.accent) && same(between, expected),
             "ends \(same(atA, a.accent))/\(same(atB, b.accent)) mid \(same(between, expected))")
+
+        /// whether `change` told a view that had read the ink
+        func tells(_ change: () -> Void) -> Bool {
+            let told = OSAllocatedUnfairLock(initialState: false)
+            withObservationTracking { _ = manager.blendedInk } onChange: { told.withLock { $0 = true } }
+            change()
+            return told.withLock { $0 }
+        }
+        let (first, second) = (manager.spaces[0], manager.spaces[1])
+        defer { (first.appearance, second.appearance) = (a, b) }
+        manager.backdropPosition = 0
+        (first.appearance, second.appearance) = (dark, dark)
+        let kept = (1...4).filter { step in tells { manager.backdropPosition = Double(step) / 4 } }
+        manager.backdropPosition = 0
+        let edited = tells {
+            manager.backdropPosition = 1
+            second.appearance = light
+        }
+        let shown = manager.blendedInk
+        let turned = (0...3).reversed().filter { step in tells { manager.backdropPosition = Double(step) / 4 } }
+        record(
+            "ink: the steps between two dark spaces tell no view, those between a light and a dark one each do",
+            kept.isEmpty && turned == [3, 2, 1, 0], "told at quarters \(kept) between dark, \(turned) from light to dark")
+        record(
+            "ink: a view last told at one space hears when the space it is over now turns light",
+            edited && shown == light.chromeInk, "told \(edited), right ink \(shown == light.chromeInk)")
     }
 }
 #endif

@@ -198,8 +198,17 @@ extension SelfTest {
         let leftBehind = exports().subtracting(unpackedBefore)
         record(
             "apple passwords zip: caps count the bytes and members on disk, and the unpacked folder goes on success and failure",
-            lyingRefused == .tooLarge && crowdRefused == .tooLarge && leftBehind.isEmpty,
+            lyingRefused == .tooLarge && crowdRefused == .unrecognised && leftBehind.isEmpty,
             "lying=\(String(describing: lyingRefused)) crowd=\(String(describing: crowdRefused)) left=\(leftBehind.count)")
+
+        var attachments = [String: Data](uniqueKeysWithValues: (0..<300).map { ("\($0).bin", Data([0])) })
+        attachments["Passwords.csv"] = Data(zipCSV.utf8)
+        let attached = zipped(attachments, in: work, name: "attached")
+        let brought: Int? = await {
+            guard let attached else { return nil }
+            return (try? await ApplePasswordsImport.read(attached, into: profile))?.logins.count
+        }()
+        record("apple passwords zip: an export with hundreds of small files beside its logins still reads", brought == 1, "\(String(describing: brought))")
 
         // hostile numbers, depth, sizes and bounds
         let deep = Data(("{\"items\":" + String(repeating: "[", count: 100_000) + String(repeating: "]", count: 100_000) + "}").utf8)

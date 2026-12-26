@@ -6,6 +6,11 @@ import JavaScriptCore
 import Network
 import os
 
+extension String {
+    /// a control character, NUL among them, is in it: the file system would take a shorter name than the one checked
+    nonisolated var hasControlCharacter: Bool { unicodeScalars.contains { $0.properties.generalCategory == .control } }
+}
+
 /// places no agent file access reaches, compared lowercased after every link is followed
 nonisolated enum CredentialPaths {
     private static let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path.lowercased()
@@ -68,7 +73,9 @@ nonisolated final class AgentRepl: @unchecked Sendable {
     private var images: [(data: String, mime: String)] = []
     private var timers: [Int: DispatchWorkItem] = [:]
     private var lastTimer = 0
-    private var tasks: [Task<Void, Never>] = []
+    /// this run's calls and fetches still going, by a number of their own
+    private var tasks: [Int: Task<Void, Never>] = [:]
+    private var lastTask = 0
     /// calls and fetches not yet settled, and characters logged, this run
     private var pending = 0, logged = 0
     private var finish: ((Bool, String) -> Void)?
@@ -184,8 +191,8 @@ nonisolated final class AgentRepl: @unchecked Sendable {
         run += 1
         for timer in timers.values { timer.cancel() }
         timers = [:]
-        for task in tasks { task.cancel() }
-        tasks = []
+        for task in tasks.values { task.cancel() }
+        tasks = [:]
         finish?(ok, text)
         finish = nil
     }
@@ -251,20 +258,26 @@ nonisolated final class AgentRepl: @unchecked Sendable {
             return
         }
         pending += 1
-        let current = run
-        tasks.append(Task { [weak self] in
+        lastTask += 1
+        let current = run, id = lastTask
+        tasks[id] = Task { [weak self] in
             let result: Result<String, Error>
             do { result = .success(try await work()) } catch { result = .failure(error) }
             self?.queue.async {
                 guard let self, self.run == current, !self.overrun() else { return }
                 self.pending -= 1
+                self.tasks[id] = nil
                 switch result {
                 case .success(let value): resolve.call(withArguments: [value])
                 case .failure(let error): reject.call(withArguments: [(error as? AgentFailure)?.message ?? "\(error)"])
                 }
             }
-        })
+        }
     }
+
+    #if ARTEMIS_LAB
+        var held: Int { queue.sync { tasks.count } }
+    #endif
 
     // MARK: - fetch
 
@@ -285,18 +298,20 @@ nonisolated final class AgentRepl: @unchecked Sendable {
             hops.hidden.withLock { $0 += signed.hidden }
         }
         if let body = options["body"] as? String { request.httpBody = Data(body.utf8) }
-        if let body = options["bodyBase64"] as? String { request.httpBody = Data(base64Encoded: body) }
+        if let body = options["bodyBase64"] as? String {
+            guard let decoded = Data(base64Encoded: body) else { throw AgentFailure("bodyBase64 isn't valid base64.") }
+            request.httpBody = decoded
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
         configuration.httpCookieAcceptPolicy = .never
         configuration.proxyConfigurations = await proxy(tab)
         let session = URLSession(configuration: configuration, delegate: hops, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (bytes, response) = try await session.bytes(for: request)
-        var data = Data()
-        for try await byte in bytes {
-            data.append(byte)
-            guard data.count <= cap else { throw AgentFailure("The response is over 16 MB.") }
+        var data: Data
+        let response: URLResponse
+        do { (data, response) = try await session.data(for: request, cap: cap) } catch is URLSession.OverCap {
+            throw AgentFailure("The response is over 16 MB.")
         }
         let http = response as? HTTPURLResponse
         // an httpOnly value sent is never handed back, wherever the reply echoes it
@@ -355,7 +370,7 @@ nonisolated final class AgentRepl: @unchecked Sendable {
 
     // MARK: - files
 
-    /// `raw` as a folder's real path and plain names below it: relative paths are in scratch, and no name is empty or starts with "."
+    /// `raw` as a folder's real path and plain names below it: relative paths are in scratch, and no name is empty, starts with "." or holds a control character
     private func place(_ raw: String, in roots: [URL]? = nil) throws -> (root: String, parts: [String]) {
         let expanded = NSString(string: raw).expandingTildeInPath
         for root in roots ?? [scratch] + files {
@@ -365,7 +380,7 @@ nonisolated final class AgentRepl: @unchecked Sendable {
             let rest = expanded.hasPrefix("/") ? [root.path, base].first { expanded == $0 || expanded.hasPrefix($0 + "/") }.map { expanded.dropFirst($0.count) } : Substring(expanded)
             guard let rest else { continue }
             let parts = rest.split(separator: "/").map(String.init)
-            guard !parts.contains(where: { $0.hasPrefix(".") }), !CredentialPaths.refuses(Self.url(base, parts))
+            guard !parts.contains(where: { $0.hasPrefix(".") || $0.hasControlCharacter }), !CredentialPaths.refuses(Self.url(base, parts))
             else { break }
             return (base, parts)
         }

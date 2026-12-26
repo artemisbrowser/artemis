@@ -45,7 +45,7 @@ import SwiftUI
     public static var panel: Animation { .spring(panelSpring) }
 
     /// space carousel snapping to rest after a swipe release. a `Spring` so a
-    /// chained swipe can ask where the strip is mid-settle
+    /// layer can settle with the same physics
     public static var carouselSpring: Spring { movingSpring(0.45, 0.22) }
 
     /// the mini-player panel springing in, settling into a corner, or reshaping
@@ -112,10 +112,12 @@ import SwiftUI
 
 public extension CALayer {
     /// runs `keyPath` from `gap` off its model value back to it, in the render server. additive:
-    /// the caller has already set the model, and a retarget mid-flight sums with slides still running
+    /// the caller has already set the model, and a retarget mid-flight sums with slides still running;
+    /// a frame shown before the render server starts the slide holds it at `gap`
     func addSlide(_ keyPath: String, gap: CGFloat, curve: CABasicAnimation, key: String) {
         curve.keyPath = keyPath
         curve.isAdditive = true
+        curve.fillMode = .backwards
         curve.fromValue = gap
         curve.toValue = 0
         add(curve, forKey: key)

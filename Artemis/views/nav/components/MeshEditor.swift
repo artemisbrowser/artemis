@@ -56,6 +56,11 @@ struct MeshEditor: View {
                     .onEnded { addPoint(at: $0.location, in: size) }
             )
             .coordinateSpace(name: space)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Gradient colours")
+            .accessibilityAction(named: "Add Colour") {
+                addPoint(at: CGPoint(x: size.width / 2, y: size.height / 2), in: size)
+            }
         }
         .frame(height: canvasHeight)
         .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
@@ -68,6 +73,29 @@ struct MeshEditor: View {
     private func ring(for point: MeshPoint, in size: CGSize) -> some View {
         let isSelected = point.id == selectedID
         return ColorPickerPanel.knob(point.color.color)
+            .accessibilityElement()
+            .accessibilityLabel("Colour \((draft.firstIndex { $0.id == point.id } ?? 0) + 1) of \(draft.count)")
+            .accessibilityValue(
+                "\(NSColor(point.color.color).accessibilityName), \(Int((point.x * 100).rounded())) percent across, "
+                    + "\(Int((point.y * 100).rounded())) percent down")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction {
+                selectedID = point.id
+                pickerID = point.id
+            }
+            .accessibilityActions {
+                ForEach(Self.nudges, id: \.name) { nudge in
+                    Button(nudge.name) {
+                        move(point, to: CGPoint(x: (point.x + nudge.x) * size.width, y: (point.y + nudge.y) * size.height), in: size)
+                    }
+                }
+                if draft.count > 1 {
+                    Button("Delete") {
+                        selectedID = point.id
+                        _ = deleteSelected()
+                    }
+                }
+            }
             .scaleEffect(isSelected ? 1.3 : 1)
             .position(x: point.x * size.width, y: point.y * size.height)
             .animation(Motion.pop, value: isSelected)
@@ -110,6 +138,11 @@ struct MeshEditor: View {
                 }
             }
     }
+
+    /// VoiceOver's moves, a tenth of the canvas each
+    private static let nudges: [(name: String, x: Double, y: Double)] = [
+        ("Move Left", -0.1, 0), ("Move Right", 0.1, 0), ("Move Up", 0, -0.1), ("Move Down", 0, 0.1),
+    ]
 
     // MARK: Draft ↔ appearance
 

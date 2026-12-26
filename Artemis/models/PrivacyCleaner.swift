@@ -22,6 +22,17 @@ struct ClearTargets: OptionSet {
 
     /// what belongs to every profile at once
     static let shared: ClearTargets = [.downloads, .zoom]
+
+    /// the targets in words, in the order Settings lists them
+    var names: [String] {
+        let all: [(ClearTargets, String)] = [
+            (.history, "history"), (.siteData, "cookies"), (.cache, "caches"), (.archive, "archived tabs"),
+            (.pageText, "page text"), (.autofill, "saved details and cards"), (.agentChats, "agent chats"),
+            (.downloads, "the downloads list"), (.zoom, "zoom levels"),
+            (.permissions, "site permissions"),
+        ]
+        return all.filter { contains($0.0) }.map(\.1)
+    }
 }
 
 /// how far back a clear reaches
@@ -62,6 +73,8 @@ enum PrivacyCleaner {
         WKWebsiteDataTypeIndexedDBDatabases,
         WKWebsiteDataTypeWebSQLDatabases,
         WKWebsiteDataTypeServiceWorkerRegistrations,
+        WKWebsiteDataTypeFileSystem,
+        WKWebsiteDataTypeMediaKeys,
     ]
 
     /// the "make it re-download" half, safe to clear without signing you out
@@ -73,17 +86,47 @@ enum PrivacyCleaner {
     ]
 
     /// the line under Clear once a clear that left `failed` behind has run
-    static func outcome(of failed: ClearTargets, at date: Date) -> String {
-        failed.isEmpty ? "Cleared \(date.formatted(date: .omitted, time: .shortened))." : "Couldn't clear page text. Try again."
+    static func outcome(of failed: ClearTargets, at date: Date, keepsCopy: Bool) -> String {
+        guard failed.isEmpty else {
+            let others = failed.subtracting(.pageText)
+            var lines = others.isEmpty
+                ? [] : ["Couldn't clear \(others.names.formatted(.list(type: .and))) yet. Artemis will keep trying until you quit."]
+            if failed.contains(.pageText) {
+                lines.append(others.isEmpty ? "Couldn't clear page text yet. It's" : "Page text is")
+                lines.append("still on this Mac, hidden from search. Artemis will try again next time it opens.")
+            }
+            return lines.joined(separator: " ")
+        }
+        let time = date.formatted(date: .omitted, time: .shortened)
+        return keepsCopy ? "Cleared \(time), except in the copy kept of a damaged file." : "Cleared \(time)."
     }
 
-    /// the targets that couldn't be cleared
+    /// the files a clear of each of `targets` in `profile` rewrites; the archive holds tabs closed by hand, which are history
+    private static func files(of targets: ClearTargets, range: ClearRange, in profile: Profile) -> [(target: ClearTargets, files: [URL])] {
+        let trust = profile.certificateTrust
+        return [
+            (.history, [profile.history.fileURL, profile.inputHistory.fileURL, profile.archive.fileURL]
+                + (range == .all ? [TabNameStore.shared.file] : [])),
+            (.archive, [profile.archive.fileURL]), (.zoom, [ZoomStore.shared.fileURL]),
+            (.permissions, [profile.sitePermissions.fileURL, trust.fileURL, trust.strictURL, ExternalSchemes.file]),
+            (.autofill, [AutofillStore.shared.file]),
+        ].filter { targets.contains($0.0) }
+    }
+
+    /// whether a damaged copy that a clear of `targets` can't look into is still on disk
+    static func keepsCopy(of targets: ClearTargets, range: ClearRange, in profile: Profile) -> Bool {
+        files(of: targets, range: range, in: profile).flatMap(\.files).contains {
+            AppStorageLocation.hasUnreadable(of: $0) || AppStorageLocation.hasUnreadable(of: $0.appendingPathExtension("bak"))
+        }
+    }
+
+    /// the targets that couldn't be cleared, each tried again until it is
     @discardableResult
     static func clear(
         _ targets: ClearTargets, range: ClearRange, in profile: Profile, manager: TabManager
     ) async -> ClearTargets {
         let since = range.since
-        var failed: ClearTargets = []
+        var failed: ClearTargets = [], kept: [(target: ClearTargets, files: [URL])] = []
         SpotlightIndex.forget(.profile(profile.id))
         LiveSource.forget(profile.id)
 
@@ -95,22 +138,25 @@ enum PrivacyCleaner {
                 closedAt >= since && (manager.spaces.first { $0.id == space }?.profileID ?? profile.id) == profile.id
             }
             manager.forgetClosed(where: isCleared)
+            profile.archive.forgetClosedByHand(since: since)
             // the empty command bar lists recent searches word for word; they carry no time, so any clear takes them
-            profile.inputHistory.searches.forEach(profile.inputHistory.forgetSearch)
+            profile.inputHistory.forgetSearches()
             // the command bar's learned inputs, each tab's back/forward list, the model's tab
             // names and what ⌘Z holds are history too, but untimestamped: only a full clear takes them
             if range == .all {
                 manager.clearAllUndo()
                 profile.inputHistory.clear()
-                TabNameStore.shared.clearAllGenerated()
+                TabNameStore.shared.eraseGenerated()
                 for tab in profile.essentials + manager.spaces.filter({ $0.profileID == profile.id }).flatMap(\.tabs) {
                     tab.forgetSessionHistory()
-                    TabStateStore.remove(tab.id, immediately: true)
+                    if let file = TabStateStore.remove(tab.id, immediately: true) { kept.append((.history, [file])) }
                 }
             }
         }
         // an icon on disk names a site visited, and is only a cache
-        if !targets.isDisjoint(with: [.history, .cache]) { FaviconStore.shared.removeIcons(since: since) }
+        if !targets.isDisjoint(with: [.history, .cache]) {
+            kept.append((targets.intersection([.history, .cache]), FaviconStore.shared.removeIcons(since: since)))
+        }
         if targets.contains(.archive) { profile.archive.clear(since: since) }
         // the downloads list, zoom and the per-site consents aren't timestamped: any range
         // clears them all
@@ -122,13 +168,26 @@ enum PrivacyCleaner {
         }
         // the page text is what those visits said, and the command bar lists it as history
         if !targets.isDisjoint(with: [.history, .pageText]), await !profile.pageIndex.clear(since: since) { failed.insert(.pageText) }
-        if targets.contains(.autofill) { AutofillStore.shared.deleteAll(in: profile.id, since: since) }
+        if targets.contains(.autofill) {
+            AutofillStore.shared.deleteAll(in: profile.id, since: since)
+            // an unreadable file can't be split by profile, so it goes only when it is all this one's
+            if range == .all, manager.profiles.count == 1 { AutofillStore.shared.eraseUnreadable() }
+        }
         if targets.contains(.agentChats) { AgentChats.shared.delete(since: since, in: profile) }
+
+        let again = kept.flatMap(\.files)
+        AppStorageLocation.removeDurable { again }
+        let unsaved = AppStorageLocation.unsavedClears(), chats = AgentChats.folder(profile).path + "/"
+        for (target, files) in files(of: targets, range: range, in: profile) + kept where !unsaved.isDisjoint(with: files) {
+            failed.formUnion(target)
+        }
+        if targets.contains(.agentChats), unsaved.contains(where: { $0.path.hasPrefix(chats) }) { failed.insert(.agentChats) }
 
         var types: Set<String> = []
         if targets.contains(.siteData) { types.formUnion(storageTypes) }
         if targets.contains(.cache) { types.formUnion(cacheTypes) }
-        guard !types.isEmpty else { return failed }
+        // deleted while the rest cleared: its jar goes whole, and opening it now would keep it
+        guard !types.isEmpty, !ProfileStore.isDeleted(profile.id) else { return failed }
 
         await profile.dataStore.removeData(ofTypes: types, modifiedSince: since)
         debugLog("privacy: cleared \(types.count) data types since \(since) in \(profile.name)")
@@ -138,6 +197,7 @@ enum PrivacyCleaner {
     /// how many sites hold data in a profile's jar. a count, not a size: WebKit
     /// reports byte sizes for only some record types
     static func siteRecordCount(in profile: Profile) async -> Int {
+        guard !ProfileStore.isDeleted(profile.id) else { return 0 }
         let records = await profile.dataStore.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
         return Set(records.map(\.displayName)).count
     }

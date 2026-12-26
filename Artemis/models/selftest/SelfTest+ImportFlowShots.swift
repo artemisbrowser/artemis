@@ -90,9 +90,6 @@ extension SelfTest {
                 .enumerated().map { profile($1, isDefault: $0 == 0, spaces: [space($1, 4 + $0)]) })
         let dia = browser("Dia", "company.thebrowser.dia", .dia, [profile("Default", isDefault: true, locked: [.spaces, .favourites])])
         let hollow = browser("Chromium", "org.chromium.Chromium", .chromium, [profile("Default", isDefault: true, logins: nil, history: 0, cookies: 0)])
-        func yab(_ wall: Wall) -> ImportedBrowser {
-            browser("Yab", "dev.serafim.fast", .yab, [profile("Yab", isDefault: true, logins: nil, history: 0)], wall: wall)
-        }
 
         let states: [(String, ImportModel)] = [
             ("01-empty", chosen([])),
@@ -106,10 +103,6 @@ extension SelfTest {
             ("09-sealed", chosen([dia])),
             ("10-nothing-to-import", chosen([hollow])),
             ("11-wall-full-disk-access", chosen([safari])),
-            ("12-wall-not-running", chosen([yab(.notRunning)])),
-            ("13-wall-automation-denied", chosen([yab(.automationDenied)])),
-            ("14-wall-no-window", chosen([yab(.noWindow)])),
-            ("15-wall-no-reply", chosen([yab(.noReply)])),
             ("16-working-keychain", chosen([chrome]) { $0.phase = .working("Waiting for the keychain…") }),
             ("17-working-cookies", chosen(many) {
                 $0.landed = [.ok("Work and Home are new profiles")]

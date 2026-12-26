@@ -53,8 +53,9 @@ enum AutofillPage {
         "tel-local-suffix", "email", "cc-name", "cc-given-name", "cc-family-name", "cc-number", "cc-exp", "cc-exp-month",
         "cc-exp-year", "cc-csc", "cc-type"]);
       const foreign = /^(username|new-password|current-password|one-time-code|honorific-(prefix|suffix)|nickname|organization-title|address-level[34]|cc-additional-name|transaction-(currency|amount)|language|bday(-day|-month|-year)?|sex|url|photo|impp|tel-extension)$/;
+      \#(SecretText.page)
       function token(el) {
-        const parts = (el.getAttribute("autocomplete") || "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+        const parts = autocomplete(el).trim().split(/\s+/).filter(Boolean);
         if (parts.at(-1) === "webauthn") parts.pop();
         const name = parts.pop();
         if (!name || name === "on" || name === "off") return null;
@@ -439,6 +440,10 @@ enum AutofillPage {
       for (const type of ["input", "change"]) {
         addEventListener(type, e => { if (e.isTrusted && !filling && e.target instanceof Element) typed.add(e.target); }, true);
       }
+      addEventListener("input", e => {
+        const el = e.composedPath()[0];
+        if (el instanceof HTMLInputElement && !isOut(el) && classify(el)?.type === "cc-csc") keepOut(el);
+      }, true);
       // typing narrows the open list; native closes it once nothing matches
       addEventListener("input", e => {
         if (e.isTrusted && !filling && open && e.target === field) post({ type: "filter", text: field.value });
@@ -577,24 +582,36 @@ enum AutofillPage {
       }, true);
 
       \#(PasswordPage.sends)
+      \#(PasswordPage.pass)
+      // the field the person picked from and its section's fields, held with the mark; a fill reaches no other section
+      let aim = { field: null, els: new Set() };
 
       Object.defineProperty(globalThis, "__artemisAutofill", { value: Object.freeze({
-        // this frame's field kinds as of now, also reported
-        rescan: () => report(),
-        // `values` into one section of `kind`: the one the person picked from, else the first live one.
-        // Returns how many fields took a value
-        // a `home` fill writes only into forms posting to that site
-        fill(origin, values, kind, home) {
-          if (window.origin !== origin) return 0;
+        // aims at the section of `kind` the person picked from, else the first live one
+        expectFill(mark, origin, kind) {
+          if (!expectFill(mark, origin)) return false;
           scan();
           const picked = field?.isConnected && meta.get(field)?.section;
           const s = picked?.kind === kind && picked.live ? picked : sections.find(s => s.kind === kind && s.live);
+          aim = { field, els: new Set(s?.fields.map(f => f.el)) };
+          return true;
+        },
+        // this frame's field kinds as of now, also reported
+        rescan: () => report(),
+        // `values` into the section `expectFill` aimed at. Returns how many fields took a value
+        // a `home` fill writes only into forms posting to that site
+        fill(mark, until, origin, values, kind, home) {
+          if (!takes(mark, until) || window.origin !== origin) return 0;
+          scan();
+          const aimed = aim;
+          aim = { field: null, els: new Set() };
+          const s = sections.find(s => s.kind === kind && s.live && s.fields.some(f => aimed.els.has(f.el)));
           if (!s || (home != null && sends(s.fields.map(f => f.el), home))) return 0;
           let count = 0;
           filling = true;
           try {
             for (const { el, type } of s.fields) {
-              if ((type === "cc-csc" && !values.csc) || !visible(el) || (el !== field && !untouched(el))) continue;
+              if ((type === "cc-csc" && !values.csc) || !visible(el) || (el !== aimed.field && !untouched(el))) continue;
               if (isSelect(el)) {
                 const i = option(el, type, values);
                 if (i < 0 || i === el.selectedIndex) continue;

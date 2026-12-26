@@ -147,7 +147,7 @@ extension SelfTest {
         manager.deleteSpace(created)
         record(
             "creator: deleting a space drops its tabs' saved page state",
-            !doomed.isEmpty && doomed.allSatisfy { TabStateStore.load($0) == nil })
+            !doomed.isEmpty && doomed.allSatisfy { TabStateStore.read($0) == nil })
         manager.selectSpace(home)
         // the new space's tab opened the command bar, which a space switch leaves open
         manager.isCommandBarVisible = false

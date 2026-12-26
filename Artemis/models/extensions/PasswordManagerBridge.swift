@@ -62,7 +62,7 @@ enum PasswordManagerBridge {
                 ? Data(blob.utf8) : (Data(base64Encoded: blob) ?? Data(blob.utf8))
             guard let url = destination(fileName) else { return [:] }
             do {
-                try data.write(to: url)
+                try data.write(to: url, options: .atomic)
                 DownloadItem.quarantine(url, from: nil)
             } catch {
                 debugLog("bitwarden bridge: vault export not saved — \(error.localizedDescription)")

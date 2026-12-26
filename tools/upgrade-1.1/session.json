@@ -1,0 +1,266 @@
+{
+ "version": 1,
+ "profiles": [
+  {
+   "id": "A27E0000-0000-4000-8000-000000000001",
+   "name": "Default",
+   "icon": "person.crop.circle.fill",
+   "favourites": [
+    {
+     "id": "B2000000-0000-4000-8000-000000000008",
+     "url": "https://favourite.upgrade.example/",
+     "isPinned": true,
+     "lastAccessed": "@-7200",
+     "keepsLoaded": false,
+     "pinnedURL": "https://favourite.upgrade.example/"
+    }
+   ],
+   "essentialURLs": [
+    "https://favourite.upgrade.example/"
+   ],
+   "essentialNames": [
+    null
+   ]
+  },
+  {
+   "id": "B1000000-0000-4000-8000-000000000002",
+   "name": "Work",
+   "icon": "briefcase.fill",
+   "favourites": [],
+   "essentialURLs": [],
+   "essentialNames": [],
+   "searchSuggestions": false
+  }
+ ],
+ "spaces": [
+  {
+   "id": "B2000000-0000-4000-8000-000000000030",
+   "name": "Home",
+   "icon": "house.fill",
+   "appearance": {
+    "fill": "gradient",
+    "colors": [
+     {
+      "r": 0.18,
+      "g": 0.14,
+      "b": 0.4,
+      "a": 1
+     },
+     {
+      "r": 0.3,
+      "g": 0.18,
+      "b": 0.48,
+      "a": 1
+     }
+    ],
+    "angle": 135,
+    "grain": 0,
+    "glassBlur": 0.6,
+    "sidebarFrost": 0.6,
+    "glassBrightness": 1,
+    "meshPoints": [],
+    "meshSharpness": 4
+   },
+   "tabs": [
+    {
+     "id": "B2000000-0000-4000-8000-000000000001",
+     "url": "https://pinned.upgrade.example/now",
+     "isPinned": true,
+     "lastAccessed": "@-7200",
+     "keepsLoaded": false,
+     "pinnedURL": "https://pinned.upgrade.example/",
+     "name": "Renamed pin"
+    },
+    {
+     "id": "B2000000-0000-4000-8000-000000000002",
+     "url": "https://infolder.upgrade.example/",
+     "isPinned": true,
+     "lastAccessed": "@-7200",
+     "keepsLoaded": false,
+     "pinnedURL": "https://infolder.upgrade.example/"
+    },
+    {
+     "id": "B2000000-0000-4000-8000-000000000003",
+     "url": "https://left.upgrade.example/",
+     "isPinned": false,
+     "lastAccessed": "@-600",
+     "keepsLoaded": false
+    },
+    {
+     "id": "B2000000-0000-4000-8000-000000000004",
+     "url": "https://right.upgrade.example/",
+     "isPinned": false,
+     "lastAccessed": "@-600",
+     "keepsLoaded": false
+    },
+    {
+     "id": "B2000000-0000-4000-8000-000000000005",
+     "url": "https://today.upgrade.example/",
+     "isPinned": false,
+     "lastAccessed": "@-300",
+     "keepsLoaded": false
+    }
+   ],
+   "selectedTabID": "B2000000-0000-4000-8000-000000000005",
+   "pinnedURLs": [
+    "https://pinned.upgrade.example/now",
+    "https://infolder.upgrade.example/"
+   ],
+   "pinnedAnchorURLs": [
+    "https://pinned.upgrade.example/",
+    "https://infolder.upgrade.example/"
+   ],
+   "todayURLs": [
+    "https://left.upgrade.example/",
+    "https://right.upgrade.example/",
+    "https://today.upgrade.example/"
+   ],
+   "todayLastAccessed": [
+    "@-600",
+    "@-600",
+    "@-300"
+   ],
+   "selectedIndex": 4,
+   "profileID": "A27E0000-0000-4000-8000-000000000001",
+   "splitGroups": [
+    {
+     "id": "B2000000-0000-4000-8000-000000000020",
+     "tree": {
+      "split": {
+       "axis": "columns",
+       "children": [
+        {
+         "node": {
+          "leaf": {
+           "tabID": "B2000000-0000-4000-8000-000000000003",
+           "tabIndex": 2
+          }
+         },
+         "ratio": 0.5
+        },
+        {
+         "node": {
+          "leaf": {
+           "tabID": "B2000000-0000-4000-8000-000000000004",
+           "tabIndex": 3
+          }
+         },
+         "ratio": 0.5
+        }
+       ]
+      }
+     },
+     "tabIDs": [
+      "B2000000-0000-4000-8000-000000000003",
+      "B2000000-0000-4000-8000-000000000004"
+     ],
+     "tabIndices": [
+      2,
+      3
+     ],
+     "orientation": "columns",
+     "ratios": [
+      0.5,
+      0.5
+     ]
+    }
+   ],
+   "pinnedEntries": [
+    {
+     "kind": "tab",
+     "id": "B2000000-0000-4000-8000-000000000001"
+    },
+    {
+     "kind": "folder",
+     "id": "B2000000-0000-4000-8000-000000000010",
+     "name": "Kept folder",
+     "expanded": true,
+     "children": [
+      {
+       "kind": "tab",
+       "id": "B2000000-0000-4000-8000-000000000002"
+      }
+     ]
+    }
+   ],
+   "todayEntries": [
+    {
+     "kind": "tab",
+     "id": "B2000000-0000-4000-8000-000000000003"
+    },
+    {
+     "kind": "tab",
+     "id": "B2000000-0000-4000-8000-000000000004"
+    },
+    {
+     "kind": "tab",
+     "id": "B2000000-0000-4000-8000-000000000005"
+    }
+   ]
+  },
+  {
+   "id": "B2000000-0000-4000-8000-000000000031",
+   "name": "Office",
+   "icon": "briefcase.fill",
+   "appearance": {
+    "fill": "gradient",
+    "colors": [
+     {
+      "r": 0.18,
+      "g": 0.14,
+      "b": 0.4,
+      "a": 1
+     },
+     {
+      "r": 0.3,
+      "g": 0.18,
+      "b": 0.48,
+      "a": 1
+     }
+    ],
+    "angle": 135,
+    "grain": 0,
+    "glassBlur": 0.6,
+    "sidebarFrost": 0.6,
+    "glassBrightness": 1,
+    "meshPoints": [],
+    "meshSharpness": 4
+   },
+   "tabs": [
+    {
+     "id": "B2000000-0000-4000-8000-000000000006",
+     "url": "https://office.upgrade.example/",
+     "isPinned": false,
+     "lastAccessed": "@-300",
+     "keepsLoaded": false
+    }
+   ],
+   "selectedTabID": "B2000000-0000-4000-8000-000000000006",
+   "pinnedURLs": [],
+   "pinnedAnchorURLs": [],
+   "todayURLs": [
+    "https://office.upgrade.example/"
+   ],
+   "todayLastAccessed": [
+    "@-300"
+   ],
+   "selectedIndex": 0,
+   "profileID": "B1000000-0000-4000-8000-000000000002",
+   "containerMode": "isolated",
+   "containerID": "B1000000-0000-4000-8000-000000000002",
+   "splitGroups": [],
+   "pinnedEntries": [],
+   "todayEntries": [
+    {
+     "kind": "tab",
+     "id": "B2000000-0000-4000-8000-000000000006"
+    }
+   ]
+  }
+ ],
+ "essentialURLs": [
+  "https://favourite.upgrade.example/"
+ ],
+ "selectedSpaceID": "B2000000-0000-4000-8000-000000000030",
+ "namesOnTabs": true
+}

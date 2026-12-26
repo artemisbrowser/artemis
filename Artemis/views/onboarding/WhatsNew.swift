@@ -63,7 +63,7 @@ enum WhatsNew {
 
     /// the colour of an update that names none: fixed by its build, and the next icon colour for the next nightly
     static func accent(for build: String) -> AppIconChoice {
-        let all = AppIconChoice.allCases.filter { $0 != .home }
+        let all = AppIconChoice.allCases.filter { $0 != .home && $0 != .christmas }
         return all[build.unicodeScalars.reduce(0) { $0 + Int($1.value) } % all.count]
     }
 
@@ -113,7 +113,7 @@ struct WhatsNewOverlay: View {
                 if replays { WhatsNew.replay.target = nil }
                 WhatsNew.isDue = false
                 isShowing = false
-                if tabManager.selectedTab?.url == nil { tabManager.openNewTabBar() }
+                if !ActiveCount.ask(in: tabManager) { tabManager.openNewTabBarIfBlank() }
             }
             // the launch's blank tab opens ⌘T, which would sit over the card
             .onChange(of: tabManager.isCommandBarVisible, initial: true) { _, shown in
@@ -212,6 +212,7 @@ struct WhatsNewView: View {
     }
 
     private func leave() {
+        guard isUp else { return }
         withAnimation(.easeIn(duration: 0.35)) { isUp = false } completion: { finish() }
     }
 }

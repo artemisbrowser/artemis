@@ -46,7 +46,8 @@ extension SelfTest {
         let config = folder.appending(path: "mcp.json")
         let launched = [
             "-p", "--restricted", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
-            "--strict-mcp-config", "--mcp-config", config.path, "--tools", "", "--allowedTools", AgentTask.unasked,
+            "--strict-mcp-config", "--mcp-config", config.path, "--settings", #"{"allowedMcpServers":[{"serverName":"artemis"}]}"#, "--tools", "",
+            "--allowedTools", AgentTask.unasked,
             "--permission-mode", "default", "--permission-prompt-tool", "stdio",
             "--no-session-persistence", "--disable-slash-commands", "--model", AgentModel.stored.rawValue,
             "--effort", AgentEffort.stored.rawValue, "--system-prompt",

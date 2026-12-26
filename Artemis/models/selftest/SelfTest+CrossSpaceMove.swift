@@ -23,7 +23,7 @@ import WebKit
 
 extension SelfTest {
     static func testCrossSpaceMove(manager: TabManager) {
-        // a swipe released onto a locked space shows none of it while the slide settles
+        // a locked space shows none of its pages and loads none
         let vault = Space(name: "Vault", icon: "lock.fill")
         let secret = BrowserTab(restoring: URL(string: "https://selftest.example.com/vault")!, pinned: false)
         vault.tabs = [secret]
@@ -31,15 +31,14 @@ extension SelfTest {
         vault.selectedTabID = secret.id
         vault.requiresUnlock = true
         manager.spaces.append(vault)
-        let shown = manager.displayedContentTab
-        manager.beginContentSwitch(toSpaceAt: manager.spaces.count - 1)
+        let home = manager.currentSpace
+        manager.selectSpace(vault, animatePosition: false)
         record(
             "spaces: a swipe onto a locked space keeps its page off screen and unloaded",
-            manager.displayedContentTab === shown && secret.pendingURL != nil)
-        manager.endContentSwitch()
+            manager.unlockedContentTab == nil && secret.pendingURL != nil)
+        manager.selectSpace(home, animatePosition: false)
         manager.deleteSpace(vault)
 
-        let home = manager.currentSpace
         let scratch = manager.spaces.count < 2
             ? manager.createSpace(
                 name: "SelfTest Move", icon: "star.fill",

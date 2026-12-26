@@ -95,6 +95,9 @@ actor IconSearch {
             .filter { $0.isEmoji == emoji && seen.insert($0.id).inserted }.map(\.id)
     }
 
+    /// emoji with a well-known rude meaning, found by search but never suggested
+    private static let unsuggested: Set<Character> = ["💦", "🍆", "🍑", "🖕"]
+
     /// icons for a space called `name`: its strongest matches, then turns through
     /// the model's `ideas`; one per base shape, symbols and emoji alternating
     func suggestions(for name: String, ideas: [String] = []) -> [String] {
@@ -102,7 +105,7 @@ actor IconSearch {
         let direct = ranked(name, floor: 0.55)
         var bases = Set<String>()
         let unique = (direct.prefix(4) + roundRobin(ideas) + direct.dropFirst(4))
-            .filter { bases.insert(Self.base(of: $0)).inserted }
+            .filter { !Self.unsuggested.contains($0.id.first ?? " ") && bases.insert(Self.base(of: $0)).inserted }
         let symbols = unique.filter { !$0.isEmoji }, emoji = unique.filter(\.isEmoji)
         let mixed = (0..<max(symbols.count, emoji.count)).flatMap { i in
             [i < symbols.count ? symbols[i].id : nil, i < emoji.count ? emoji[i].id : nil].compactMap { $0 }

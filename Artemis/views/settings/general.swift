@@ -20,8 +20,24 @@ enum DefaultBrowser {
 
     /// macOS asks the user to confirm before it changes the browser
     static func makeArtemis() async {
-        try? await NSWorkspace.shared.setDefaultApplication(
-            at: Bundle.main.bundleURL, toOpenURLsWithScheme: "http")
+        do {
+            try await NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: "http")
+        } catch {
+            guard !isArtemis, !isDeclined(error) else { return }
+            let alert = NSAlert()
+            alert.messageText = "Artemis couldn't become the default browser."
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
+    /// the person kept their browser when macOS asked: a cancel, given as such or beneath a general file error
+    static func isDeclined(_ error: any Error) -> Bool {
+        let error = error as NSError
+        return ([error] + error.underlyingErrors.map { $0 as NSError }).contains {
+            $0.domain == NSCocoaErrorDomain && $0.code == NSUserCancelledError
+                || $0.domain == NSOSStatusErrorDomain && $0.code == userCanceledErr
+        }
     }
 }
 
@@ -31,6 +47,9 @@ struct GeneralSettings: View {
     @AppStorage(DownloadManager.asksEachTimeKey) private var downloadsAsk = false
     @AppStorage(TabManager.swipeNavigationKey) private var swipeNavigation = true
     @AppStorage(DevMode.enabledKey) private var developerBar = true
+    @AppStorage(Haptics.reorderKey) private var hapticsReorder = true
+    @AppStorage(Haptics.spaceSwitchKey) private var hapticsSpaceSwitch = true
+    @AppStorage(Haptics.resizeStepKey) private var hapticsResizeStep = true
     /// bumped after the default-browser prompt, so the section reads the new answer
     @State private var defaultBrowserCheck = 0
     @AppStorage(AppIconChoice.storageKey) private var iconRaw = AppIconChoice.bundled.rawValue
@@ -116,6 +135,21 @@ struct GeneralSettings: View {
                         }
                     ).undoable("Swipe Navigation"))
                 .settingsAnchor(.swipeNavigation)
+                SettingsToggle(
+                    title: "Haptic feedback when switching spaces",
+                    info: "The trackpad taps once when a swipe has gone far enough to switch space.",
+                    isOn: $hapticsSpaceSwitch.undoable("Space Switch Haptics"))
+                .settingsAnchor(.hapticsSpaceSwitch)
+                SettingsToggle(
+                    title: "Haptic feedback when reordering tabs",
+                    info: "The trackpad taps each time a dragged tab's landing spot moves.",
+                    isOn: $hapticsReorder.undoable("Reorder Haptics"))
+                .settingsAnchor(.hapticsReorder)
+                SettingsToggle(
+                    title: "Haptic feedback when resizing in steps",
+                    info: "The trackpad taps at each step while you resize the sidebar or the agent panel.",
+                    isOn: $hapticsResizeStep.undoable("Resize Haptics"))
+                .settingsAnchor(.hapticsResizeStep)
                 SettingsToggle(
                     title: "Developer Mode on local sites",
                     info: "On localhost and other local dev servers, the toolbar shows the full address, console errors, "

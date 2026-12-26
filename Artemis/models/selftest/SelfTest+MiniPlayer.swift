@@ -137,7 +137,7 @@ extension SelfTest {
                 panel.childWindows?.isEmpty != false && menu?.isVisible == false)
             let tips = manager.tooltipState
             let close = TooltipState.Active(
-                id: UUID(), text: "Close mini player", keys: [], anchor: .zero, cursor: .zero, style: .cursor,
+                id: UUID(), text: "Close Mini-Player", keys: [], anchor: .zero, cursor: .zero, style: .cursor,
                 windowNumber: panel.windowNumber)
             tips.show(close)
             let shown = tips.active == close
@@ -240,7 +240,7 @@ extension SelfTest {
         await testMiniPlayerHostileState(manager: manager)
     }
 
-    /// a page that replaces `__artemisPip` with absurd numbers gets a bounded clock and an unchanged panel shape
+    /// a page that replaces `__artemisPip` with absurd numbers gets a bounded clock and volume and an unchanged panel shape
     static func testMiniPlayerHostileState(manager: TabManager) async {
         let player = manager.miniPlayer
         let tab = manager.newTab(url: nil, select: false)
@@ -248,7 +248,8 @@ extension SelfTest {
             <html><body><video></video><script>
             window.__artemisPip = { apply: () => true, remove() {}, pause() {}, buttons: () => [],
               caption: () => '', ccList: () => [], setCaptionRender() {},
-              state: () => ({ playing: true, duration: 1e300, current: 1e300, w: 1e308, h: 1e-308 }) };
+              seek() {}, state: () => ({ playing: true, duration: window.long ?? 1e300, current: 1e300,
+                volume: window.loud ?? 1e300, w: 1e308, h: 1e-308 }) };
             </script></body></html>
             """)
         player.toggle(tab)
@@ -257,6 +258,30 @@ extension SelfTest {
             "mini-player: a page's absurd duration and size stay bounded",
             player.isActive && player.duration.isFinite && player.duration <= 1e7 && player.currentTime <= 1e7,
             "active \(player.isActive) duration \(player.duration) current \(player.currentTime)")
+        var volumes: [Double] = []
+        for (loud, bounded) in [("1e300", 1.0), ("-1e300", 0), ("0.5", 0.5), ("NaN", 0.5), ("-Infinity", 0.5)] {
+            _ = try? await tab.webView.evaluateJavaScript("window.loud = \(loud); 0")
+            await settle(.seconds(3)) { player.volume == bounded }
+            // two more readings, at four a second
+            try? await Task.sleep(for: .milliseconds(600))
+            volumes.append(player.volume)
+        }
+        record("mini-player: a page's absurd volume stays between silent and full", volumes == [1, 0, 0.5, 0.5, 0.5], "\(volumes)")
+        let symbols = [10, 90, 10.5, -10, 1e300, -1e300, .infinity, .nan].map { MiniPlayerChrome.skipSymbol(forward: true, seconds: $0) }
+        record(
+            "mini-player: skip buttons spell the intervals that have a symbol, and any other number is a plain arrow",
+            symbols == ["goforward.10", "goforward.90"] + Array(repeating: "goforward", count: 6), symbols.joined(separator: " "))
+        // no length, as in a live stream, so nothing but the interval bounds the jump
+        _ = try? await tab.webView.evaluateJavaScript("window.long = 0; 0")
+        await settle(.seconds(3)) { player.duration == 0 }
+        let interval = UserDefaults.standard.object(forKey: MiniPlayer.skipSecondsKey)
+        UserDefaults.standard.set(1e300, forKey: MiniPlayer.skipSecondsKey)
+        player.skip(1)
+        let jumped = player.currentTime
+        UserDefaults.standard.set(interval, forKey: MiniPlayer.skipSecondsKey)
+        record(
+            "mini-player: a stored skip interval past any video's length still jumps a bounded time",
+            player.duration == 0 && jumped <= 2e7, "\(jumped)")
         player.dismiss()
         manager.close(tab)
     }

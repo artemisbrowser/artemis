@@ -9,6 +9,7 @@ import SQLite3
 nonisolated enum SafariImport {
     private static let bundleID = "com.apple.Safari"
     private static let passwordsHint = "In the Passwords app, choose File > Export All Passwords to File."
+    private static let passkeys = "passkeys (the Passwords app keeps them)"
     /// SafariTabs.db folders that are never a tab group
     private static let specials: Set<String> = ["pinned", "privatePinned", "recentlyClosed", "TopScopedBookmarkList"]
 
@@ -34,7 +35,10 @@ nonisolated enum SafariImport {
             Importers.read(safari.appending(path: "Bookmarks.plist"), as: "bookmarks", unread: &unread) {
                 try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
             } ?? [:])
-        let tabs = SQLiteCopy.withDatabase(at: container.appending(path: "\(folder)/SafariTabs.db"), read) ?? Tabs()
+        let groups = container.appending(path: "\(folder)/SafariTabs.db")
+        let found = SQLiteCopy.withDatabase(at: groups, read) ?? nil
+        if found == nil, files.fileExists(atPath: groups.path) { unread.append("tab groups") }
+        let tabs = found ?? Tabs()
 
         let rows = tabs.rows
         let byID = Dictionary(rows.map { ($0.id, $0) }) { first, _ in first }
@@ -140,7 +144,8 @@ nonisolated enum SafariImport {
                 history: hasHistory ? .safari(history) : nil, cookies: jar.map { [.binary($0)] } ?? [],
                 logins: .csvOnly(hint: passwordsHint),
                 historyCount: hasHistory ? SQLiteCopy.count(history, "SELECT count(*) FROM history_items;") : 0,
-                cookieCount: jar.map(BinaryCookies.count) ?? 0, unreadable: at == 0 || ownFavourites != nil ? unread : [])
+                cookieCount: jar.map(BinaryCookies.count) ?? 0, unreadable: at == 0 || ownFavourites != nil ? unread : [],
+                notImported: [passkeys])
         }
         return [browser]
     }
@@ -202,17 +207,24 @@ nonisolated enum SafariImport {
     @concurrent static func readExport(_ file: URL) async -> ImportedBrowser? {
         var root = file.deletingLastPathComponent()
         var files = [file]
+        var unread: [String] = []
         if file.pathExtension.lowercased() == "zip" {
             let destination = exports.appending(path: UUID().uuidString)
-            _ = await ZipArchive.extract(file, to: destination)
+            if await ZipArchive.extract(file, to: destination, maxBytes: 512 << 20, maxEntries: 512) != .unpacked {
+                unread.append("all of \(file.lastPathComponent)")
+            }
             root = destination
-            let unpacked = FileManager.default.enumerator(at: destination, includingPropertiesForKeys: nil)?.allObjects
-            files = (unpacked as? [URL] ?? []).sorted { $0.path < $1.path }
+            let unpacked = FileManager.default.enumerator(at: destination, includingPropertiesForKeys: [.isSymbolicLinkKey])?.allObjects
+            // a link leads out of the export, so none is read
+            let (links, members) = (unpacked as? [URL] ?? []).reduce(into: ([URL](), [URL]())) { sorted, url in
+                if (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true { sorted.0.append(url) } else { sorted.1.append(url) }
+            }
+            unread += links.map(\.lastPathComponent).sorted()
+            files = members.sorted { $0.path < $1.path }
         }
         // file names are in the Mac's language, so each file is known by its kind of content
         var found: [String: URL] = [:]
         var histories: [URL] = []
-        var unread: [String] = []
         // a zip Finder made carries ._ resource-fork files
         for url in files where !url.lastPathComponent.hasPrefix(".") {
             switch url.pathExtension.lowercased() {
@@ -252,7 +264,8 @@ nonisolated enum SafariImport {
             bookmarks: (loose.isEmpty ? [] : [.folder(name: "Bookmarks", expanded: false, loose)]) + folders,
             history: visits.first.flatMap { $0 > 0 ? .safariExport(histories[0]) : nil },
             logins: passwords.map { .csv($0) } ?? .csvOnly(hint: passwordsHint), cards: cards,
-            historyCount: visits.first ?? 0, loginCount: passwords.map(csvRows) ?? 0, cardCount: cards.count, unreadable: unread)
+            historyCount: visits.first ?? 0, loginCount: passwords.map(csvRows) ?? 0, cardCount: cards.count, unreadable: unread,
+            notImported: [passkeys])
         let first = histories.first?.deletingPathExtension().lastPathComponent ?? ""
         let others = zip(histories, visits).dropFirst().filter { $0.1 > 0 }.map { url, count in
             let stem = url.deletingPathExtension().lastPathComponent
@@ -308,13 +321,15 @@ nonisolated enum SafariImport {
         var unnamed: [String: String] = [:]
     }
 
-    private static func read(_ db: OpaquePointer) -> Tabs {
+    /// nil when it holds no table of tabs, as a damaged file doesn't
+    private static func read(_ db: OpaquePointer) -> Tabs? {
         var tabs = Tabs()
         let fields = [
             "id", "parent", "type", "subtype", "title", "url", "external_uuid", "server_id", "special_id", "hidden",
             "extra_attributes", "local_attributes",
         ]
         let columns = SQLiteCopy.columns(db, "bookmarks")
+        guard !columns.isEmpty else { return nil }
         let live = columns.contains("deleted") ? " WHERE deleted IS NOT 1" : ""
         let order = columns.contains("order_index") ? "order_index, id" : "id"
         SQLiteCopy.rows(db, "SELECT \(select(fields, columns)) FROM bookmarks\(live) ORDER BY \(order);") { row in

@@ -206,7 +206,7 @@ nonisolated enum NumberAnswer {
             return row(written(wholes[0]), Answer.number(values[0]))
         case "factors" where wholes.count == 1 && values.count == 1:
             let small = (1...Int(Double(wholes[0]).squareRoot())).filter { wholes[0] % $0 == 0 }
-            let all = small + small.reversed().map { wholes[0] / $0 }.filter { $0 * $0 != wholes[0] }
+            let all = small + small.reversed().filter { $0 * $0 != wholes[0] }.map { wholes[0] / $0 }
             // past a hundred the list is no row's worth: the count leads and the primes say the rest
             guard all.count <= 100 else { return row("\(all.count) factors", written(wholes[0])) }
             return row(all.map { String($0) }.joined(separator: ", "), all.count == 2 ? "Prime" : "\(all.count) factors")
@@ -299,16 +299,15 @@ nonisolated enum NumberAnswer {
     /// `unix 1700000000` (seconds, or milliseconds from 12 digits), `unix time`, `4 july 2030 in unix`
     static func stamp(_ text: String, now: Date, zone: TimeZone) -> Answer? {
         guard ["unix", "epoch", "timestamp"].contains(where: text.contains) else { return nil }
+        let calendar = Answer.calendar(in: zone)
         func shown(_ date: Date) -> String {
-            date.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: Answer.locale, timeZone: zone))
+            date.formatted(Date.FormatStyle(date: .abbreviated, time: .standard, locale: Answer.locale, calendar: calendar, timeZone: zone))
         }
         func seconds(_ date: Date) -> Answer {
             let title = String(Int(date.timeIntervalSince1970))
             return Answer(id: "timestamp", title: title, caption: shown(date), art: .symbol("clock"), action: .copy(title))
         }
         if nows.contains(text) { return seconds(now) }
-        var calendar = Calendar.current
-        calendar.timeZone = zone
         for tail in [" in unix time", " to unix time", " in unix", " to unix", " to timestamp"] where text.hasSuffix(tail) {
             var answer = DateAnswer.date(String(text.dropLast(tail.count)), today: calendar.startOfDay(for: now), calendar: calendar, future: false)
                 .map(seconds)

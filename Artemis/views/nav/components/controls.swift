@@ -5,19 +5,16 @@ import SwiftUI
 import WebKit
 
 /// main navigation controls: `back`, `forward` and `refresh`/`stop`
-///
-/// in compact mode (narrow sidebar) the reload button becomes a … menu
-/// holding both reload and the sidebar toggle
 struct NavigationControls: View {
     @Environment(TabManager.self) private var tabManager
-    var isCompact = false
-    var onToggleSidebar: (() -> Void)? = nil
+    /// false where the row has no room for it
+    var showsForward = true
     @State private var backMenu = HistoryMenu(forward: false)
     @State private var forwardMenu = HistoryMenu(forward: true)
 
     var body: some View {
         let tab = tabManager.unlockedContentTab
-        let canGoForward = tab?.canGoForward == true
+        let canGoForward = showsForward && tab?.canGoForward == true
 
         // back and forward share one capsule; forward only exists while there
         // is somewhere to go, and grows out of back rather than popping in
@@ -29,6 +26,7 @@ struct NavigationControls: View {
                     .scaleEffect(canGoForward ? 1 : 0.4)
                     .frame(width: canGoForward ? SidebarMetrics.glassSide : 0)
             }
+            .sharesGlass(canGoForward)
             .clipShape(.capsule)
             .chromeGlass(in: .capsule, interactive: true)
             .animation(Motion.pop, value: canGoForward)
@@ -60,32 +58,27 @@ struct NavigationControls: View {
 
     @ViewBuilder
     private func trailing(_ tab: BrowserTab?) -> some View {
-        if isCompact {
-            // not a SwiftUI Menu, which swallows the pointer tracking hover and the tooltip need
-            HoverIconButton("ellipsis", standalone: true) {
-                NativeMenu.popUp([
-                    (tab?.isLoading == true ? "Stop" : "Reload Page", tab?.url == nil ? nil : { reloadOrStop(tab) }),
-                    (tabManager.sidebarToggleTitle, { onToggleSidebar?() }),
-                ])
-            }
-            .tooltip("More")
-        } else if let tab, tab.isDevPage {
+        if let tab, tab.isDevPage {
             HStack(spacing: 0) {
                 reloadButton(tab, standalone: false)
+                    // the arrow's box is wider than its slot; where the two overlap, Reload is pointed at and pressed
+                    .zIndex(1)
                 HoverIconButton("chevron.down", size: 9, weight: .heavy, boxSize: SidebarMetrics.glassSide) {
                     NativeMenu.popUp([
                         ("Reload", { tab.reload() }),
-                        ("Reload From Origin", { tab.reloadFromOrigin() }),
+                        ("Reload from Origin", { tab.reloadFromOrigin() }),
                         ("Clear Site Data and Reload", {
                             Task { await SiteSettingsPanel.clear(WKWebsiteDataStore.allWebsiteDataTypes(), of: tab) }
                         }),
                     ])
                 }
                 .frame(width: SidebarMetrics.glassSide / 2)
+                .sharesGlass(width: SidebarMetrics.glassSide / 2)
                 .tooltip("Reload Options")
                 .accessibilityLabel("Reload Options")
             }
             .padding(.trailing, 4)
+            .sharesGlass()
             .clipShape(.capsule)
             .chromeGlass(in: .capsule, interactive: true)
         } else {
@@ -97,10 +90,11 @@ struct NavigationControls: View {
     private func reloadButton(_ tab: BrowserTab?, standalone: Bool) -> some View {
         let loading = tab?.isLoading == true
         return HoverIconButton(
-            loading ? "xmark" : "arrow.clockwise", size: loading ? 12 : 14,
-            boxSize: standalone ? 28 : SidebarMetrics.glassSide, enabled: tab?.url != nil, standalone: standalone
+            size: 14, boxSize: standalone ? 28 : SidebarMetrics.glassSide, enabled: tab?.url != nil, standalone: standalone
         ) {
             reloadOrStop(tab)
+        } icon: {
+            ReloadGlyph(isLoading: loading)
         }
         .tooltip(loading ? "Stop loading" : "Reload", keys: loading ? [] : ["⌘", "R"])
     }
@@ -110,6 +104,104 @@ struct NavigationControls: View {
             tab?.stopLoading()
         } else {
             tab?.reload()
+        }
+    }
+}
+
+/// the reload arrow, which turns once as it blurs into a spinning wheel and once more on the way back;
+/// a pointer that comes onto the wheel makes it a cross, as a click stops the load.
+/// under Reduce Motion the two cross-fade and nothing turns
+private struct ReloadGlyph: View {
+    @Environment(\.chromeInk) private var ink
+    @Environment(\.chromeGlyphOpacity) private var glyphOpacity
+    @Environment(\.isChromeHovered) private var isHovered
+    let isLoading: Bool
+    @State private var showsStop = false
+    @State private var angle = 0.0
+
+    var body: some View {
+        ZStack {
+            if isLoading, showsStop {
+                Image(systemName: "xmark").font(.system(size: 12, weight: .bold)).transition(morph)
+            } else if isLoading {
+                SpokeWheel(color: ink.opacity(glyphOpacity)).transition(morph)
+            } else {
+                Image(systemName: "arrow.clockwise").transition(morph)
+            }
+        }
+        .frame(width: SpokeWheel.side, height: SpokeWheel.side)
+        .animation(Motion.reduceMotion ? Motion.fade : .easeInOut(duration: 0.32), value: isLoading)
+        .animation(isLoading ? Motion.fade : nil, value: showsStop)
+        .rotationEffect(.degrees(angle))
+        .onChange(of: isHovered) { showsStop = isHovered && isLoading }
+        .onChange(of: isLoading) {
+            showsStop = false
+            guard !Motion.reduceMotion else { return }
+            withAnimation(.spring(duration: 0.5, bounce: 0)) { angle += 360 }
+        }
+    }
+
+    private var morph: AnyTransition {
+        Motion.reduceMotion
+            ? .opacity : .opacity.combined(with: .modifier(active: Softened(amount: 1), identity: Softened(amount: 0)))
+    }
+
+    private struct Softened: ViewModifier {
+        let amount: Double
+
+        func body(content: Content) -> some View {
+            content.scaleEffect(1 - 0.18 * amount).blur(radius: 3.5 * amount)
+        }
+    }
+}
+
+/// eight spokes turned by the render server, still under Reduce Motion
+private struct SpokeWheel: NSViewRepresentable {
+    static let side: CGFloat = 20
+    let color: Color
+
+    func makeNSView(context: Context) -> WheelView { WheelView() }
+
+    func updateNSView(_ view: WheelView, context: Context) {
+        view.spokes.fillColor = NSColor(color).cgColor
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: WheelView, context: Context) -> CGSize? {
+        CGSize(width: Self.side, height: Self.side)
+    }
+
+    final class WheelView: NSView {
+        let spokes = CAShapeLayer()
+
+        init() {
+            super.init(frame: CGRect(x: 0, y: 0, width: side, height: side))
+            wantsLayer = true
+            let path = CGMutablePath()
+            let spoke = CGPath(
+                roundedRect: CGRect(x: -0.95, y: 5.75, width: 1.9, height: 4.25), cornerWidth: 0.95, cornerHeight: 0.95,
+                transform: nil)
+            for turn in 0 ..< 8 { path.addPath(spoke, transform: CGAffineTransform(rotationAngle: CGFloat(turn) * .pi / 4)) }
+            spokes.path = path
+            spokes.position = CGPoint(x: side / 2, y: side / 2)
+            layer?.addSublayer(spokes)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        // a layer drops its animations when its view leaves the window
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            spokes.contentsScale = window.backingScaleFactor
+            guard !Motion.reduceMotion else { return }
+            let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+            spin.byValue = -2 * CGFloat.pi
+            spin.duration = 0.75
+            spin.repeatCount = .infinity
+            spokes.add(spin, forKey: "spin")
         }
     }
 }
@@ -173,9 +265,8 @@ struct HoverIconButton<Icon: View>: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
-        .onHover { hovering in
-            isHovering = hovering && enabled
-        }
+        // SwiftUI can keep this past the button's life: it may not hold the action
+        .onHover { [hover = $isHovering, enabled] in hover.wrappedValue = $0 && enabled }
     }
 }
 

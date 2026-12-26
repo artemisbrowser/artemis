@@ -81,6 +81,10 @@ extension SelfTest {
             await held.settle()
             await load(held, html: "<p id=w>artemis</p>", at: "https://scout.selftest.example/")
             _ = try? await held.webView.evaluateJavaScript("getSelection().selectAllChildren(document.getElementById('w')); 0")
+            // WebKit learns of a selection made by script only once the page has drawn it
+            await settle {
+                held.webView.validRequestor(forSendType: NSPasteboard.PasteboardType("NSStringPboardType"), returnType: nil) != nil
+            }
             let front = BrowserWindows.shared.browserScope
             let before: Set<BrowserTab.ID> = Set(front?.allTabs.map(\.id) ?? [])
             // a test engine, so the opened tab loads nothing off the machine

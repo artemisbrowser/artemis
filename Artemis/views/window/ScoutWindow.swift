@@ -19,15 +19,18 @@ enum ScoutWindow {
 
     static func window(showing app: UUID) -> NSWindow? { open.first { apps[ObjectIdentifier($0)] == app } }
 
-    /// a link, opened for a look; from a page, in its `opener` space's profile
+    /// a link, opened for a look; from a page, in `profile`, else its `opener` space's; closing it
+    /// hands the focus to `returningTo`
     @discardableResult
-    static func open(_ url: URL, like opener: Space? = nil) -> NSWindow {
+    static func open(
+        _ url: URL, like opener: Space? = nil, as profile: Profile.ID? = nil, returningTo app: NSRunningApplication? = nil
+    ) -> NSWindow {
         // a link from another app lands after the activation it came with
         let from =
-            NSApp.isActive && NSAppleEventManager.shared().currentAppleEvent?.eventID == AEEventID(kAEGetURL)
-            ? takeActivation() : nil
+            app ?? (NSApp.isActive && NSAppleEventManager.shared().currentAppleEvent?.eventID == AEEventID(kAEGetURL)
+            ? takeActivation() : nil)
         let manager = TabManager(kind: .scout)
-        manager.openScoutSpace(on: url, like: opener)
+        manager.openScoutSpace(on: url, like: opener, as: profile)
         let window = present(manager, size: glanceSize(), centred: true, activates: true)
         returnTo[ObjectIdentifier(window)] = from
         return window
@@ -108,6 +111,9 @@ enum ScoutWindow {
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
         }
         PanelMotion.appear(window)
+        #if ARTEMIS_LAB
+            if Bench.isLaunchRequested, self.open.isEmpty, !BrowserWindows.shared.hasMainWindow { Task { await Bench.reportLaunch() } }
+        #endif
 
         self.open.append(window)
         return window
@@ -198,6 +204,7 @@ enum ScoutWindow {
         /// a Scout a link brought forward hands the focus back to the link's app first, so
         /// AppKit never promotes a browser window in its place
         func windowShouldClose(_ window: NSWindow) -> Bool {
+            guard BrowserWindows.shared.manager(for: window)?.mayClose(window) != false else { return false }
             guard leaving.insert(ObjectIdentifier(window)).inserted else { return false }
             if let app = ScoutWindow.returnTo.removeValue(forKey: ObjectIdentifier(window)), !app.isTerminated {
                 app.activate(from: .current, options: [])

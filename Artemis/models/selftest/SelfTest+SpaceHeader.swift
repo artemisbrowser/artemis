@@ -105,7 +105,7 @@ extension SelfTest {
             visit(host, 0)
             return found
         }
-        let sections = ["Favourites", "SH pinned", "Today", "SH today"]
+        let sections = ["Favourites", "SH pinned", "Unpinned", "SH today"]
         func layout(_ style: SpaceHeaderStyle) async -> [String: CGRect] {
             defaults.set(style.rawValue, forKey: SpaceHeaderStyle.storageKey)
             var shown: [String: CGRect] = [:]

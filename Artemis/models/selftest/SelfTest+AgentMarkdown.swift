@@ -21,6 +21,13 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WebKit
 
+private final class LayoutCount: NSObject, NSLayoutManagerDelegate {
+    var done = 0
+    func layoutManager(_ layoutManager: NSLayoutManager, didCompleteLayoutFor textContainer: NSTextContainer?, atEnd: Bool) {
+        if atEnd { done += 1 }
+    }
+}
+
 extension SelfTest {
     /// agent answers as markdown: what is shown, what is never loaded, and where a link may lead
     static func testAgentMarkdown(manager: TabManager) async {
@@ -107,6 +114,36 @@ extension SelfTest {
         record(
             "\(name): a link is live only when it leads to an http or https address; any other is plain text",
             refused.isEmpty && allowed.isEmpty, "live \(refused), dead \(allowed)")
+
+        let resized = MarkdownTextView.make(), layouts = LayoutCount()
+        resized.show((0..<20).map { "Paragraph \($0) of an answer long enough to wrap in a narrow panel.\n\n```\nlet x = \($0)\n```\n" }.joined())
+        resized.layoutManager?.delegate = layouts
+        var heights: [CGFloat] = [], drawn: [CGFloat] = [], stray = 0
+        for width in [380, 200, 300, 560, 200] as [CGFloat] {
+            heights.append(resized.height(width: width))
+            resized.setFrameSize(NSSize(width: width, height: heights.last ?? 0))
+            resized.layoutSubtreeIfNeeded()
+            if let container = resized.textContainer { drawn.append(ceil(resized.layoutManager?.usedRect(for: container).height ?? 0)) }
+            if resized.subviews.count != 20 || resized.subviews.contains(where: { $0.frame.minX != width - 25 }) { stray += 1 }
+        }
+        let laidOut = layouts.done
+        let long = resized.height(width: 200)
+        resized.show("One short line.")
+        let short = resized.height(width: 200)
+        resized.setFrameSize(NSSize(width: 200, height: short))
+        resized.layoutSubtreeIfNeeded()
+        let shortDrawn = resized.textContainer.map { ceil(resized.layoutManager?.usedRect(for: $0).height ?? 0) }
+        _ = resized.height(width: 480)
+        resized.layoutSubtreeIfNeeded()
+        record(
+            "\(name): a new width lays the text out once, at the height it is then drawn at, and a probe leaves the drawn width alone",
+            laidOut == 5 && heights == drawn && Set(heights).count > 1 && stray == 0 && resized.textContainer?.size.width == 200,
+            "\(laidOut) layouts for 5 widths, heights \(heights), drawn \(drawn), \(stray) with stray buttons, \(resized.textContainer?.size.width ?? 0)")
+
+        record(
+            "\(name): other text at the same width gets its own height, and the code blocks that left take their copy buttons",
+            short == shortDrawn && short > 0 && short < long && resized.subviews.isEmpty,
+            "\(long) then \(short), drawn \(shortDrawn ?? 0), \(resized.subviews.count) buttons")
 
         let script = fakeClaude(first: "claude-fable-5-2", later: "claude-fable-5-2", saying: "See [the guide](http://127.0.0.1:1/guide) **now**")
         let program = AgentTask.program

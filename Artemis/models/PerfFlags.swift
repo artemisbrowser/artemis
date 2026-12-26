@@ -26,6 +26,12 @@ enum PerfFlags {
     /// a new window's first frame builds only the shown space's panel, its neighbours once it is on screen
     static var buildsShownPanelFirst: Bool { on("shown-panel-first") }
 
+    /// a press's glide to a space whose panel is built is handed to the render server ahead of the switch's own work
+    static var startsGlideFirst: Bool { on("click-first") }
+
+    /// ink and dots, first drawn after the switch's work, fade as if begun with that glide
+    static var joinsInkToGlide: Bool { on("ink-joins") }
+
     /// hide (rather than merely make transparent) a mounted page nobody is
     /// looking at, so WebKit stops rendering it
     static var hidesOffscreenPages: Bool { on("hide-offscreen") }
@@ -53,6 +59,12 @@ enum PerfFlags {
 
     /// launch makes the restored page's web view once the window is visible, while its rule lists load
     static var startsLaunchPageEarly: Bool { on("early-page") }
+
+    /// launch asks the store for the compiled rule lists before the window is built
+    static var looksUpRulesEarly: Bool { on("early-rules") }
+
+    /// launch starts the restored page's web content process before the window is built
+    static var startsLaunchProcessEarly: Bool { on("early-process") }
 
     /// a memory warning sleeps the background tabs past the newest few, not only a critical one
     static var sleepsOnWarning: Bool { on("sleep-warning") }
@@ -88,4 +100,16 @@ enum PerfFlags {
 
     /// the space pager slides as one Core Animation layer outside the sidebar's graph
     static var slidesPagerInLayer: Bool { on("pager-layer") }
+
+    /// each space's panel has a hosting view of its own, built at rest and kept
+    static var hostsPanelsApart: Bool { slidesPagerInLayer && on("panel-hosts") }
+
+    /// a trackpad swipe moves the pager's and the backdrop's layers itself, with no SwiftUI update per event
+    static var followsSwipeInLayer: Bool { on("swipe-follow") }
+
+    /// the sidebar pill's address dissolves as a picture in a layer
+    static var fadesAddressInLayer: Bool { on("address-layer") }
+
+    /// the strip goes on at the finger's speed while the switch a swipe makes holds the main thread
+    static var runsSwipeAhead: Bool { on("swipe-ahead") }
 }

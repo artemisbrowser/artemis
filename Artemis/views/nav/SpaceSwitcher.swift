@@ -81,6 +81,9 @@ struct SpaceSwitcher: View {
         // a slot the cursor leaves diagonally can miss its own exit event
         .onHover { if !$0 { hovered = nil } }
         .onAppear {
+            #if ARTEMIS_LAB
+                SpaceDotsProbe.drags.setObject(drag, forKey: tabManager)
+            #endif
             guard tabManager.kind == .main, flagsMonitor == nil else { return }
             flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
                 [tabManager] event in
@@ -110,13 +113,33 @@ struct SpaceSwitcher: View {
                 )
                 // outranks the dot's button only once the cursor has moved, so a click still switches
                 .highPriorityGesture(reorderGesture(space))
+                .simultaneousGesture(pressGesture(space))
             }
         }
     }
 
+    /// how far a pressed dot moves before it drags instead of clicking
+    private static let dragStart: CGFloat = 4
+
+    /// a press on a dot shows WebKit the space's pages, so they paint before the click lands; sliding off ends it
+    private func pressGesture(_ space: Space) -> some Gesture {
+        DragGesture(minimumDistance: 0)
+            .onChanged { value in
+                guard space.id != tabManager.selectedSpaceID else { return }
+                let held = hypot(value.translation.width, value.translation.height) < Self.dragStart
+                tabManager.peek(at: held ? space : nil)
+            }
+            .onEnded { _ in
+                // a click that lands has switched by now, and the switch ends the peek
+                Task { @MainActor in
+                    if tabManager.selectedSpaceID != space.id { tabManager.peek(at: nil) }
+                }
+            }
+    }
+
     /// a dot dragged onto a neighbour's slot takes it; the release commits the order
     private func reorderGesture(_ space: Space) -> some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .named(SidebarDragState.contentSpace))
+        DragGesture(minimumDistance: Self.dragStart, coordinateSpace: .named(SidebarDragState.contentSpace))
             .onChanged { value in
                 DragCursor.hold()
                 dragged = space.id
@@ -139,6 +162,13 @@ struct SpaceSwitcher: View {
             }
     }
 }
+
+#if ARTEMIS_LAB
+    /// each window's sidebar drag, by that window's tab manager
+    @MainActor enum SpaceDotsProbe {
+        static let drags = NSMapTable<TabManager, SidebarDragState>.weakToWeakObjects()
+    }
+#endif
 
 private struct SpaceIcon: View {
     @Environment(TabManager.self) private var tabManager
@@ -185,11 +215,14 @@ private struct SpaceIcon: View {
             ZStack {
                 SpaceGlyph(icon: space.icon, size: 13, weight: .medium)
                     .foregroundStyle(iconColor)
+                    // even at opacity 0, an animated colour lays the whole sidebar out every frame
+                    .transaction(value: selectedness) { if !isExpanded { $0.animation = nil } }
                     .opacity(isExpanded ? 1 : 0)
                     .scaleEffect(isExpanded ? 1 : 0.5)
-                Circle()
-                    .fill(iconColor)
-                    .frame(width: 5, height: 5)
+                SpaceDot(color: iconColor)
+                    .frame(width: SpaceDot.side, height: SpaceDot.side)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                     .opacity(isExpanded || showsNumber ? 0 : 1)
                     .scaleEffect(isExpanded ? 2.2 : 1)
                 if showsNumber, !isExpanded {
@@ -225,12 +258,9 @@ private struct SpaceIcon: View {
             drag.spaceDropFrames[space.id] = frame
         }
         .onDisappear { drag.spaceDropFrames[space.id] = nil }
-        .onHover { hovering in
-            if hovering {
-                hovered = space.id
-            } else if isHovering {
-                hovered = nil
-            }
+        // SwiftUI can keep this past the dot's life: it may not hold the space
+        .onHover { [id = space.id, hovered = $hovered] inside in
+            if inside { hovered.wrappedValue = id } else if hovered.wrappedValue == id { hovered.wrappedValue = nil }
         }
         // with several profiles, the tip says which one the space browses as
         .tooltip(
@@ -256,18 +286,57 @@ private struct SpaceIcon: View {
     }
 }
 
+/// a space's dot, its colour fading in Core Animation in step with the backdrop
+private struct SpaceDot: NSViewRepresentable {
+    static let side: CGFloat = 5
+    let color: Color
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.cornerRadius = Self.side / 2
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        let target = color.resolve(in: context.environment).cgColor
+        guard let layer = view.layer, layer.backgroundColor != target else { return }
+        let from = layer.presentation()?.backgroundColor ?? layer.backgroundColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.backgroundColor = target
+        layer.removeAnimation(forKey: "fade")
+        if let from, let animation = context.transaction.animation {
+            let joined = animation.base as? JoinedFade
+            let fade = CABasicAnimation.spaceFade("backgroundColor", under: joined?.base ?? animation)
+            fade.fromValue = from
+            fade.toValue = target
+            if let joined { fade.beginTime = layer.convertTime(CACurrentMediaTime() - joined.lead, from: nil) }
+            layer.add(fade, forKey: "fade")
+        }
+        CATransaction.commit()
+    }
+}
+
 /// a delete takes every tab, pin and folder with the space, so it is confirmed;
 /// a locked space has the owner open it before its tab count shows
 private func confirmDeleting(_ space: Space, in tabManager: TabManager) async {
     guard await SpaceLock.shared.unlock(space, to: "delete the \u{201C}\(space.name)\u{201D} space") else { return }
-    let tabs = space.tabs.count
-    let detail = tabs == 0 ? "" : tabs == 1 ? "Its 1 tab goes with it. " : "Its \(tabs) tabs go with it. "
-    guard confirmDelete("Delete \u{201C}\(space.name)\u{201D}?", detail + "You can undo this.") else { return }
+    guard confirmDelete("Delete \u{201C}\(space.name)\u{201D}?", deletionDetail(of: space)) else { return }
     tabManager.deleteSpace(space)
 }
 
-/// name / icon / appearance editor shown in a popover from the space header
-struct SpaceEditor: View {
+/// what goes with a deleted space, and what stays
+func deletionDetail(of space: Space) -> String {
+    let tabs = space.tabs.count
+    let stay = [EaselPages.hides(with: space) ? "easels" : nil, CaptureSpaces.hides(with: space) ? "captures" : nil].compactMap { $0 }
+    return (tabs == 0 ? "" : tabs == 1 ? "Its 1 tab goes with it. " : "Its \(tabs) tabs go with it. ")
+        + (stay.isEmpty ? "" : "Its \(stay.joined(separator: " and ")) stay in the Library, without the lock. ") + "You can undo this."
+}
+
+/// name / icon / appearance editor shown in a popover from the space header. equal for one space,
+/// so the popover re-sending it whenever its anchor's host re-renders skips its body
+struct SpaceEditor: View, Equatable {
     @Environment(TabManager.self) private var tabManager
     let space: Space
     @State private var name = ""
@@ -277,14 +346,21 @@ struct SpaceEditor: View {
     @State private var original = SpaceAppearance()
     @State private var grainPct = 0  // mirror of grain×100, animated for the rolling label
     @State private var contentHeight: CGFloat = 0
+    /// a per-Mac choice: both pickers write the same mesh points
+    @AppStorage("guidedSpaceColours") private var guided = false
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.space === rhs.space }
 
     var body: some View {
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("SpaceEditor")
+        #endif
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     IconRow(
                         icon: Binding(get: { space.icon }, set: { tabManager.updateSpace(space, icon: $0) }),
-                        name: name
+                        name: name, tint: appearance.accent
                     ) {
                         TextField("Space name", text: $name)
                             .textFieldStyle(.plain)
@@ -333,8 +409,8 @@ struct SpaceEditor: View {
                 .animation(Motion.fade, value: appearance.fill)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
             }
-            // the popover is as tall as the fill's controls, and scrolls past 480
-            .frame(height: min(contentHeight, 480))
+            // the popover is as tall as the fill's controls, and scrolls past 600
+            .frame(height: min(contentHeight, 600))
 
             Divider()
             HStack {
@@ -377,7 +453,7 @@ struct SpaceEditor: View {
         }
         .onChange(of: appearance) { _, worn in tabManager.wearTheme(worn, on: space) }
         // a ⌘Z step changes the space under the editor
-        .onChange(of: space.appearance) { _, worn in if worn != appearance { appearance = worn } }
+        .onChange(of: tabManager.themeReplays) { appearance = space.appearance }
         .onDisappear {
             commitName()
             tabManager.revertTheme()
@@ -396,7 +472,12 @@ struct SpaceEditor: View {
                 ColorSwatchPicker(color: colorBinding(0))
             }
         case .gradient:
-            MeshEditor(appearance: $appearance, canvasHeight: 124)
+            GlassSegments(title: "Colour picker", selection: $guided, options: [(false, "Free"), (true, "Guided")])
+            if guided {
+                HarmonyPicker(appearance: $appearance) { tabManager.wearTheme($0, on: space) }
+            } else {
+                MeshEditor(appearance: $appearance, canvasHeight: 124)
+            }
         case .glass:
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
                 frostRow("Sidebar", $appearance.sidebarFrost)
@@ -495,72 +576,34 @@ private func section<Content: View>(_ title: String, @ViewBuilder content: () ->
     }
 }
 
-/// a space's icon beside its name field, over a strip of icons its name suggests.
-/// the icon opens the icon browser in a second popover
+/// a space's icon beside its name field. the icon opens the icon browser in a second popover,
+/// whose Suggested section leads with icons for the name
 private struct IconRow<Field: View>: View {
     @Binding var icon: String
     let name: String
+    let tint: Color
     @ViewBuilder var field: Field
     @State private var showingPicker = false
-    @State private var suggested: [String] = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    showingPicker.toggle()
-                } label: {
-                    SpaceGlyph(icon: icon, size: 15)
-                        .foregroundStyle(.primary.opacity(0.85))
-                        .frame(width: GlassControl.height, height: GlassControl.height)
-                        .background(.primary.opacity(0.06), in: .circle)
-                        .contentShape(.rect)
-                }
-                .buttonStyle(.plain)
-                .tooltip("Choose Icon")
-                .popover(isPresented: $showingPicker, arrowEdge: .trailing) {
-                    IconPicker(icon: $icon, name: name)
-                }
-                field
+        HStack(spacing: 8) {
+            Button {
+                showingPicker.toggle()
+            } label: {
+                SpaceGlyph(icon: icon, size: 15)
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .frame(width: GlassControl.height, height: GlassControl.height)
+                    .background(.primary.opacity(0.06), in: .circle)
+                    .contentShape(.rect)
             }
-            if !suggested.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(suggested.prefix(7), id: \.self) { glyph in
-                        SpaceGlyph(icon: glyph, size: 14)
-                            .foregroundStyle(.primary.opacity(0.8))
-                            .frame(width: 28, height: 28)
-                            .background(
-                                .primary.opacity(glyph == icon ? 0.18 : 0),
-                                in: .rect(cornerRadius: Radius.field, style: .continuous)
-                            )
-                            .contentShape(.rect)
-                            .onTapGesture { withAnimation(Motion.hover) { icon = glyph } }
-                            .accessibilityElement()
-                            .accessibilityLabel(glyph.isEmojiIcon ? glyph : glyph.replacingOccurrences(of: ".", with: " "))
-                            .accessibilityAddTraits(glyph == icon ? [.isButton, .isSelected] : .isButton)
-                            .accessibilityAction { icon = glyph }
-                    }
-                }
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("Suggested icons")
-                .transition(.opacity)
+            .buttonStyle(.plain)
+            .tooltip("Choose Icon")
+            .popover(isPresented: $showingPicker, arrowEdge: .trailing) {
+                IconPicker(icon: $icon, name: name, tint: tint)
             }
+            field
         }
-        .animation(Motion.fade, value: suggested.isEmpty)
-        .task(id: name) { await suggestIcons(for: name) { suggested = $0 } }
     }
-}
-
-/// icons for `name` from its words at once, then again with the model's ideas
-/// when Intelligence is on. debounced for typing
-private func suggestIcons(for name: String, _ deliver: ([String]) -> Void) async {
-    try? await Task.sleep(for: .milliseconds(250))
-    guard !Task.isCancelled else { return }
-    deliver(await IconSearch.shared.suggestions(for: name))
-    guard Addons.canRun(IntelligenceKeys.iconIdeas), let ideas = await Addons.intelligence?.iconIdeas(for: name),
-        !Task.isCancelled
-    else { return }
-    deliver(await IconSearch.shared.suggestions(for: name, ideas: ideas))
 }
 
 /// a plain text field's chrome in the editors: the faint ink fill, no system border
@@ -570,159 +613,6 @@ struct EditorField: ViewModifier {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .background(.primary.opacity(0.06), in: .rect(cornerRadius: Radius.field, style: .continuous))
-    }
-}
-
-/// the icon browser shown as a second popover from an ICON row (a space's or a
-/// profile's). a kind toggle (Icons / Emoji) and a search field sit above a large
-/// scrollable grid; cells use the same selected/idle ink fills as a sidebar tab row
-struct IconPicker: View {
-    @Binding var icon: String
-    /// what the icon is for (a space's or profile's name), for the Suggested section
-    var name = ""
-
-    private enum Kind: String, CaseIterable { case icons = "Icons", emoji = "Emoji" }
-    @State private var kind: Kind
-    @State private var query = ""
-    @State private var results: [String] = []
-    @State private var suggested: [String] = []
-    @State private var askingModel = false
-
-    init(icon: Binding<String>, name: String = "") {
-        _icon = icon
-        self.name = name
-        // open on whichever kind the current icon already is
-        _kind = State(initialValue: icon.wrappedValue.isEmojiIcon ? .emoji : .icons)
-    }
-
-    /// both tabs browse as macOS-style categories; a search collapses to a flat
-    /// result grid
-    private var showsCategories: Bool { query.isEmpty }
-
-    /// the category sections for the current tab, normalised to (title, glyphs),
-    /// under the name's suggestions
-    private var sections: [(String, [String])] {
-        let mine = suggested.filter { $0.isEmojiIcon == (kind == .emoji) }
-        return (mine.isEmpty ? [] : [("Suggested", mine)])
-            + (kind == .emoji
-                ? Emojis.categories.map { ($0.name, $0.emoji.map(\.glyph)) }
-                : SFSymbols.categories.map { ($0.name, $0.symbols) })
-    }
-
-    // emoji read larger so they get roomier cells; symbols pack denser
-    private var cellSize: CGFloat { kind == .emoji ? 40 : 36 }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            GlassSegments(title: "Kind", selection: $kind, options: Kind.allCases.map { ($0, $0.rawValue) })
-            .onChange(of: kind) { query = "" }
-
-            TextField("Search, or describe it", text: $query)
-                .textFieldStyle(.plain)
-                .font(.body)
-                .modifier(EditorField())
-                .overlay(alignment: .trailing) {
-                    if askingModel {
-                        ProgressView().controlSize(.mini).padding(.trailing, 10)
-                    }
-                }
-
-            ScrollView {
-                // one lazy grid whose Section headers span all columns; the
-                // selection is read once for the whole pass
-                let current = icon
-                LazyVGrid(
-                    columns: columns, spacing: 6,
-                    pinnedViews: showsCategories ? [.sectionHeaders] : []
-                ) {
-                    if showsCategories {
-                        ForEach(sections, id: \.0) { title, glyphs in
-                            Section {
-                                ForEach(glyphs, id: \.self) { cell($0, selected: $0 == current) }
-                            } header: {
-                                sectionHeader(title)
-                            }
-                        }
-                    } else {
-                        ForEach(results, id: \.self) { cell($0, selected: $0 == current) }
-                    }
-                }
-                .padding(.vertical, 2)
-            }
-            .frame(height: 300)
-        }
-        .padding(14)
-        .frame(width: 320)
-        .task(id: name) { await suggestIcons(for: name) { suggested = $0 } }
-        .task(id: "\(kind.rawValue)\n\(query)") { await search(query, emoji: kind == .emoji) }
-    }
-
-    /// matches by meaning at once; a phrase, or a word that found little, then asks
-    /// the model what it brings to mind
-    private func search(_ query: String, emoji: Bool) async {
-        guard !query.isEmpty else { return }
-        results = await IconSearch.shared.search(query, emoji: emoji)
-        guard Addons.canRun(IntelligenceKeys.iconIdeas), query.contains(" ") || results.count < 8 else { return }
-        try? await Task.sleep(for: .milliseconds(400))
-        guard !Task.isCancelled else { return }
-        askingModel = true
-        defer { askingModel = false }
-        guard let ideas = await Addons.intelligence?.iconIdeas(for: query), !Task.isCancelled else { return }
-        results = await IconSearch.shared.search(query, emoji: emoji, ideas: ideas)
-    }
-
-    private static let emojiFont = Font.title
-    private static let symbolFont = Font.system(size: 16)
-
-    private var columns: [GridItem] { [GridItem(.adaptive(minimum: cellSize), spacing: 6)] }
-
-    // a bare glyph and tap: no Button, no tooltip tracking area, and only the
-    // selected cell draws a background
-    private func cell(_ icon: String, selected: Bool) -> some View {
-        glyph(icon)
-            .frame(width: cellSize, height: cellSize)
-            .background {
-                if selected {
-                    RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
-                        .fill(.primary.opacity(0.18))
-                }
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { self.icon = icon }
-            // the glyph's own name is the only thing distinguishing one cell from
-            // the next; without it the grid is 250 unnamed shapes
-            .accessibilityElement()
-            .accessibilityLabel(kind == .emoji ? icon : icon.replacingOccurrences(of: ".", with: " "))
-            .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-            .accessibilityAction { self.icon = icon }
-    }
-
-    @ViewBuilder
-    private func glyph(_ icon: String) -> some View {
-        if kind == .emoji {
-            // verbatim: skip the LocalizedStringKey lookup Text(_:) would run on
-            // every emoji string while scrolling
-            Text(verbatim: icon).font(Self.emojiFont)
-        } else {
-            Image(systemName: icon).font(Self.symbolFont).foregroundStyle(.primary.opacity(0.8))
-        }
-    }
-
-    /// pinned category label in the sidebar's muted-ink vocabulary, riding a
-    /// liquid-glass capsule that hugs just the title — glyphs scrolling past the
-    /// rest of the row stay visible, and the glass refracts them softly under it
-    private func sectionHeader(_ title: String) -> some View {
-        HStack(spacing: 0) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary.opacity(0.6))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .glassEffect(.regular, in: .capsule)
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-        }
-        .padding(.vertical, 2)
     }
 }
 
@@ -919,7 +809,7 @@ struct SpaceCreator: View {
             Text("New Space")
                 .font(.system(size: 15, weight: .semibold))
 
-            IconRow(icon: $icon, name: name) {
+            IconRow(icon: $icon, name: name, tint: appearance.accent) {
                 TextField("Name your space", text: $name)
                     .textFieldStyle(.plain)
                     .modifier(EditorField())

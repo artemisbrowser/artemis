@@ -45,13 +45,17 @@ extension SelfTest {
         }
     }
 
+    /// `ext`'s rules database in the default profile's WebKit store
+    static func rulesFile(of ext: InstalledExtension) -> String {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent(
+            "WebKit/\(Bundle.main.bundleIdentifier ?? "")/WebExtensions/Default/\(ext.id)/DeclarativeNetRequestRules.db").path
+    }
+
     /// `ext`'s dynamic rules in the default profile's WebKit store, as stored, in id order
     static func storedRules(of ext: InstalledExtension, where filter: String = "1") -> [String] {
         var db: OpaquePointer?, statement: OpaquePointer?, rows: [String] = []
         defer { sqlite3_finalize(statement); sqlite3_close(db) }
-        let path = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent(
-            "WebKit/\(Bundle.main.bundleIdentifier ?? "")/WebExtensions/Default/\(ext.id)/DeclarativeNetRequestRules.db").path
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, sqlite3_prepare_v2(db,
+        guard sqlite3_open_v2(rulesFile(of: ext), &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, sqlite3_prepare_v2(db,
             "SELECT CAST(rule AS TEXT) FROM dynamic_rules WHERE \(filter) ORDER BY id", -1, &statement, nil) == SQLITE_OK
         else { return ["unreadable"] }
         while sqlite3_step(statement) == SQLITE_ROW { rows.append(String(cString: sqlite3_column_text(statement, 0))) }
@@ -213,6 +217,13 @@ extension SelfTest {
                 await settle(.seconds(40)) { !context.isLoaded }
                 let cut = !context.isLoaded
                 SelfTest.cutsRuleWait = false
+                // the cut write resolves while the context stays unloaded: WebKit rolls it back whole
+                var free = 0
+                for _ in 0..<600 where free < 10 {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    free = locked(fresh) ? 0 : free + 1
+                }
+                let rolled = storedRules(of: fresh).count
                 ExtensionLab.shimStarts = [:]
                 manager.setEnabled(fresh, true, in: Profile.defaultID)
                 for _ in 0..<600 where held(fresh).count < installed { try? await Task.sleep(for: .milliseconds(100)) }
@@ -232,10 +243,10 @@ extension SelfTest {
                     (againRan, againStored) = (starts(again), held(again).count)
                     againState = await state(again)
                 }
-                record("diskwrites: uBlock Origin Lite turned off mid-write, the wait cut short, has its rules on again and reinstalled",
-                    writing && early < installed && cut && ran > 0 && stored == installed && back == before && reloaded == before
+                record("diskwrites: uBlock Origin Lite turned off mid-write, the wait cut short and the write rolled back, has its rules on again and reinstalled",
+                    writing && early < installed && cut && free == 10 && rolled == 0 && ran > 0 && stored == installed && back == before && reloaded == before
                         && againRan > 0 && againStored == installed && againState == before,
-                    "\(early) held and a write holding the database \(writing) when turned off, unloaded \(cut); back on: shim ran \(ran), "
+                    "\(early) held and a write holding the database \(writing) when turned off, unloaded \(cut), \(rolled) rows once free; back on: shim ran \(ran), "
                         + "\(stored) held, \(back); reloaded: \(reloadedHeld) held, \(reloaded); reinstalled: shim ran \(againRan), \(againStored) held, \(againState); "
                         + "settled install \(installed) held, \(before); refused: "
                         + ExtensionProxyBridge.shared.consoleLog.filter { $0.contains(" failed") }.suffix(3).joined(separator: " | "))
@@ -287,6 +298,8 @@ extension SelfTest {
         await quiet()
         let installed = held(probe)
         let runs = [await relaunch(probe), await relaunch(probe)]
+        // the purge of a session row not set since load runs 20 s after the background starts
+        for _ in 0..<600 where held(probe).count > 1 { try? await Task.sleep(for: .milliseconds(100)) }
         let expected = (Array(1...20) + (0..<10).map { 10_000_000 + $0 }).map(String.init).joined(separator: ",")
         let all = reports()
         let clean = all.count == 3 && all.allSatisfy { report in
@@ -632,7 +645,7 @@ extension SelfTest {
         let toldUnheld = told()
         let unheld = await measure { _ = await ask(prelude + #"""
             await dnr.updateDynamicRules({ addRules: [{ id: 999000003, priority: 1, action: { type: "block" },
-                condition: { regexFilter: "^https?://(.+?\\.)?(a|b)\\.selftest\\.invalid/" } }] });
+                condition: { regexFilter: "^https?://(.+?\\.)?(a|b)+\\.selftest\\.invalid/" } }] });
             return "";
             """#) }
         record("dnrprofiles: a write whose only rule WebKit refuses is dropped and compiles nothing",
@@ -781,11 +794,14 @@ extension SelfTest {
         let context = probe.context(in: Profile.defaultID)
         let list = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent(
             "WebKit/\(Bundle.main.bundleIdentifier ?? "")/WebExtensions/Default/\(probe.id)/DeclarativeNetRequestContentRuleList.data").path
-        // each compile replaces the list file with a new inode
-        final class Compiles { var inode: Int?, at: [ContinuousClock.Instant] = [] }
+        // each compile replaces the list file with a new inode; `lands` holds each instant a held batch starts landing
+        final class Compiles { var inode: Int?, at: [ContinuousClock.Instant] = [], landing = false, lands: [ContinuousClock.Instant] = [] }
         let compiles = Compiles()
         let watch = Task { @MainActor in
             while !Task.isCancelled {
+                let landing = ExtensionAPIBridge.shared.lands(context)
+                if landing, !compiles.landing { compiles.lands.append(.now) }
+                compiles.landing = landing
                 if let inode = (try? FileManager.default.attributesOfItem(atPath: list))?[.systemFileNumber] as? Int,
                     inode != compiles.inode {
                     compiles.inode = inode
@@ -809,10 +825,10 @@ extension SelfTest {
         let relaunch = { () async -> (on: ContinuousClock.Instant, before: Int, report: [String: Any]) in
             let count = reports().count
             manager.setEnabled(probe, false, in: Profile.defaultID)
-            await settle(.seconds(10)) { !context.isLoaded }
+            await settle(.seconds(70)) { !context.isLoaded }
             let before = compiles.at.count, on = ContinuousClock.now
             manager.setEnabled(probe, true, in: Profile.defaultID)
-            await settle(.seconds(20)) { reports().count > count }
+            await settle(.seconds(60)) { reports().count > count }
             return (on, before, reports().last ?? [:])
         }
         let measure = { (work: () async -> Void) async -> (compiles: Int, megabytes: UInt64) in
@@ -880,25 +896,28 @@ extension SelfTest {
         _ = await relaunch()
         let pending = ExtensionAPIBridge.shared.writesRules(context)
         manager.setEnabled(probe, false, in: Profile.defaultID)
-        await settle(.seconds(15)) { !context.isLoaded }
+        let turnedOff = ContinuousClock.now
+        // the unload waits up to 60 s for a held write to land
+        await settle(.seconds(70)) { !context.isLoaded }
+        let offAfter = context.isLoaded ? -1 : Int((ContinuousClock.now - turnedOff) / .milliseconds(1))
         let kept = storedRules(of: probe).count
         _ = await measure { _ = await relaunch() }
         record("dnrhold: turned off while a load's writes are held, the extension keeps the rules it last set",
-            pending && kept == 116, "writing when turned off \(pending), \(kept) rules stored once off")
+            pending && offAfter >= 0 && kept == 116, "writing when turned off \(pending), off after \(offAfter) ms, \(kept) rules stored once off")
 
         _ = await inBackground(#"await chrome.storage.local.set({ extra: 3 });"#)
         _ = await relaunch()
         let holding = ExtensionAPIBridge.shared.writesRules(context)
         manager.isMasterEnabled = false
-        await settle(.seconds(15)) { !context.isLoaded }
-        let stayed = storedRules(of: probe).count
+        await settle(.seconds(70)) { !context.isLoaded }
+        let switchedOff = !context.isLoaded, stayed = storedRules(of: probe).count
         let back = reports().count
         manager.isMasterEnabled = true
         await settle(.seconds(20)) { reports().count > back }
         _ = await measure { _ = await relaunch() }
         if holding {
             record("dnrhold: extensions switched off while a load's writes are held, the extension keeps the rules it last set",
-                stayed == 117, "\(stayed) rules stored once off")
+                switchedOff && stayed == 117, "unloaded \(switchedOff), \(stayed) rules stored once off")
         } else {
             record("dnrhold: a load's writes are still held when extensions are switched off", false)
         }
@@ -981,19 +1000,28 @@ extension SelfTest {
             "page open \(opened) ms after load, \(fromBackground.compiled) compiled by the background's answer, page read \(seen), "
                 + "stored \(landed.map { $0.contains("page.selftest") ? "page's" : "other" }), \(clashes() - clashed) clashes")
 
+        // ms from `since` to the last landing before the first compile after it: a wake's batch that changes nothing
+        // and lands before the write arrives compiles nothing
+        let landedAfter = { (since: ContinuousClock.Instant) in
+            let compiled = compiles.at.first { $0 > since } ?? .now
+            return compiles.lands.last { $0 > since && $0 < compiled }.map { Int(($0 - since) / .milliseconds(1)) } ?? -1
+        }
         _ = await relaunch()
+        let loneAt = ContinuousClock.now
         let lone = await timed("await dnr.updateDynamicRules({ addRules: [rule(902)] });")
         _ = await relaunch()
+        let runAt = ContinuousClock.now
         let run = await timed("""
             (async () => { for (let n = 0; n < 16; n++) {
               await dnr.updateDynamicRules({ addRules: [rule(910 + n)] });
               await new Promise((done) => setTimeout(done, 250)); } })();
             """)
         let again = await timed("await dnr.updateDynamicRules({ removeRuleIds: ids(30).map((n) => 899 + n) });")
-        let compile = (reset + again) / 2
-        record("dnrhold: a lone held write lands 500 ms after it and a run of them 3 s after the first, each plus a compile",
-            (400...1500).contains(lone - compile) && (2500...3800).contains(run - compile),
-            "to the first compile: lone \(lone) ms, run \(run) ms, unheld writes \(reset) and \(again) ms")
+        let (loneLands, runLands) = (landedAfter(loneAt), landedAfter(runAt))
+        record("dnrhold: a lone held write lands 500 ms after it and a run of them 3 s after the first",
+            (400...1500).contains(loneLands) && (2500...3800).contains(runLands),
+            "to its landing: lone \(loneLands) ms, run \(runLands) ms; to the first compile: lone \(lone) ms, run \(run) ms, "
+                + "unheld writes \(reset) and \(again) ms")
 
         _ = await relaunch()
         let session = await inBackground(#"await dnr.updateSessionRules({ addRules: [rule(1, "session")] });"#)
@@ -1031,14 +1059,17 @@ extension SelfTest {
 
         _ = await relaunch()
         let before = Set(tabs.allTabs.map(ObjectIdentifier.init))
+        let since = { (on: ContinuousClock.Instant) in Int((ContinuousClock.now - on) / .milliseconds(1)) }
         // the background, and the pages sharing its process, stay busy 1.5 s after each held write: 960's
         // tabs.create reaches the gate while the write is held, 961's page call while it lands
         let stall = "setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 0);"
         let held = { (sent: (answer: Any?, compiled: Int)) in sent.compiled == 0 && ExtensionAPIBridge.shared.writesRules(context) }
+        let asked960 = ContinuousClock.now
         let held960 = held(await inBackground(block(960) + #"chrome.tabs.create({ url: "\#(url("held960"))" });"# + stall))
         let appeared = { tabs.allTabs.first { !before.contains(ObjectIdentifier($0)) } }
-        for _ in 0..<80 where appeared() == nil { try? await Task.sleep(for: .milliseconds(100)) }
-        let created = appeared()
+        // the tab waits while its background can still land the write, up to 60 s
+        for _ in 0..<650 where appeared() == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        let created = appeared(), opened960 = since(asked960)
         var createdShows = true
         if let created {
             await loads(created)
@@ -1046,17 +1077,32 @@ extension SelfTest {
             tabs.close(created)
         }
 
-        _ = await relaunch()
-        let sender = tabs.newTab(url: context.baseURL.appendingPathComponent("options.html"), configuration: context.pageConfiguration)
-        await loads(sender)
-        let held961 = held(await inBackground(block(961) + stall))
+        // a relaunch and `count` of its options pages, opened again if loading them spent 3 s of the hold's first 5
+        let optionsAfterRelaunch = { (count: Int) async -> (pages: [BrowserTab], on: ContinuousClock.Instant) in
+            var opened: (pages: [BrowserTab], on: ContinuousClock.Instant) = ([], .now)
+            for _ in 0..<3 {
+                for page in opened.pages { tabs.close(page) }
+                opened.on = await relaunch().on
+                opened.pages = (0..<count).map { _ in
+                    tabs.newTab(url: context.baseURL.appendingPathComponent("options.html"), configuration: context.pageConfiguration)
+                }
+                for page in opened.pages { await loads(page) }
+                if ContinuousClock.now - opened.on < .seconds(3) { break }
+            }
+            return opened
+        }
+        let single = await optionsAfterRelaunch(1)
+        let sender = single.pages[0], late961 = since(single.on)
+        let sent961 = await inBackground(block(961) + stall)
+        let held961 = held(sent961)
         let send = { (tab: BrowserTab, name: String) async in
             _ = try? await tab.webView.callAsyncJavaScript(
                 #"await chrome.tabs.update((await chrome.tabs.getCurrent()).id, { url: "\#(url(name))" });"#, contentWorld: .page)
             await loads(tab)
         }
+        let asked961 = ContinuousClock.now
         await send(sender, "held961")
-        let sentShows = await shows(sender)
+        let sentShows = await shows(sender), loaded961 = since(asked961)
         tabs.close(sender)
         let unruled = tabs.newTab(url: context.baseURL.appendingPathComponent("options.html"), configuration: context.pageConfiguration)
         await loads(unruled)
@@ -1067,25 +1113,24 @@ extension SelfTest {
             record("dnrhold: a tab the extension opens or sends somewhere right after a held write loads under that write's rule",
                 control && sentControl && created != nil && !createdShows && !sentShows,
                 "unruled page shown \(control), sent there \(sentControl); created by the background \(created != nil), "
-                    + "shown \(createdShows); sent by its page, shown \(sentShows)")
+                    + "shown \(createdShows) after \(opened960) ms; sent by its page, shown \(sentShows) after \(loaded961) ms")
         } else {
             record("dnrhold: a write right after a load is still held when the extension's tab call runs", false,
-                "960 \(held960), 961 \(held961)")
+                "960 \(held960), 961 \(held961) \(late961) ms after its background came on, \(sent961.compiled) compiled")
         }
 
-        _ = await relaunch()
-        let targets = (0..<2).map { _ in
-            tabs.newTab(url: context.baseURL.appendingPathComponent("options.html"), configuration: context.pageConfiguration)
-        }
-        for target in targets { await loads(target) }
+        let second = await optionsAfterRelaunch(2)
+        let targets = second.pages
         var targetIDs: [Int] = []
         for target in targets {
             targetIDs.append((try? await target.webView.callAsyncJavaScript(
                 "return (await chrome.tabs.getCurrent()).id", contentWorld: .page)) as? Int ?? -1)
         }
         // both reloads wait on the held write; the first tab closes meanwhile
-        let closing = held(await inBackground(block(962) + #"globalThis.reloaded = Promise.all(\#(targetIDs)"#
-            + #".map((id) => chrome.tabs.reload(id).then(() => "done", () => "refused")));"# + stall))
+        let late962 = since(second.on)
+        let sent962 = await inBackground(block(962) + #"globalThis.reloaded = Promise.all(\#(targetIDs)"#
+            + #".map((id) => chrome.tabs.reload(id).then(() => "done", () => "refused")));"# + stall)
+        let closing = held(sent962)
         tabs.close(targets[0])
         let reloads = await inBackground("return (await globalThis.reloaded).join(',');").answer as? String
         tabs.close(targets[1])
@@ -1094,7 +1139,7 @@ extension SelfTest {
                 reloads == "refused,done", reloads ?? "no answer")
         } else {
             record("dnrhold: a write right after a load is still held when the extension reloads its tabs", false,
-                "held \(closing), tabs \(targetIDs)")
+                "held \(closing) \(late962) ms after its background came on, \(sent962.compiled) compiled, tabs \(targetIDs)")
         }
 
         let home = tabs.currentSpace
@@ -1169,6 +1214,12 @@ extension SelfTest {
         record("blockerwrites: a session with its lists in compiles nothing and writes under 10 MB",
             reused && compiled == 0 && fresh.isEmpty && megabytes < 10,
             "reused \(reused), \(compiled) compiles, new in store \(fresh.keys.sorted()), \(megabytes) MB written")
+
+        await settle()
+        let again = await blocker.reinstallsLikeLaunchForTesting()
+        record("blockerwrites: a later launch installs the lists it asked for before the window, asking the store once",
+            again.reused && again.prefetched && again.lookUps == 1,
+            "reused \(again.reused), asked early \(again.prefetched), \(again.lookUps) lookups")
     }
 
     /// a durable save of a history-sized file writes it once: the `.bak` keeps the replaced file without copying it

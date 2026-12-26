@@ -10,15 +10,18 @@ import SwiftUI
 final class SidebarDragState {
     /// the shared coordinate space the gesture, frames and overlay all use
     static let contentSpace = "sidebarContent"
+    /// `contentSpace` as a panel sees it with its space shown, wherever the strip stands:
+    /// a space switch or slide changes no frame in it
+    static let panelSpace = "sidebarPanel"
 
     /// the item being dragged, or nil at rest
-    var tab: BrowserTab?
+    var tab: BrowserTab? { didSet { tellManager() } }
     /// when dragging a whole split as a unit, the group being moved (`tab` holds a
     /// representative pane for the ghost). nil for ordinary single-tab drags
-    var group: SplitGroup?
+    var group: SplitGroup? { didSet { tellManager() } }
     /// when dragging a folder, the folder itself — it carries no tab, so every
     /// path that assumes one has to ask for this first
-    var folder: TabFolder?
+    var folder: TabFolder? { didSet { tellManager() } }
     /// whether it was picked up from the favourites grid (vs the tab list)
     var fromEssentials = false
     /// the cursor in `contentSpace`
@@ -53,6 +56,12 @@ final class SidebarDragState {
     @ObservationIgnored var spaceDropFrames: [UUID: CGRect] = [:]
 
     var isDragging: Bool { tab != nil || folder != nil }
+
+    /// the window whose panels hear of the drag, told at once: its last window may have closed mid-drag
+    @ObservationIgnored weak var manager: TabManager? { didSet { tellManager() } }
+    private func tellManager() {
+        manager?.sidebarDrag = isDragging ? PanelDrag(tab: tab?.id, folder: folder?.id, group: group?.id) : nil
+    }
 
     /// the space icon under the cursor mid-drag, or nil. Stored, so the icons
     /// redraw when the cursor crosses onto or off one, not on every move
@@ -114,23 +123,34 @@ final class SidebarDragState {
     }
 }
 
+/// what a sidebar drag carries, for the rows it dims
+struct PanelDrag: Equatable {
+    var tab: BrowserTab.ID?
+    var folder: TabFolder.ID?
+    var group: SplitGroup.ID?
+}
+
 /// the favourites grid's balanced-row geometry, computed rather than read back
 /// from the reflowing tile frames: one source for the layout and the drag math
 struct EssentialsGridMath {
-    /// at most this many favourites share a row
-    private static let maxPerRow = 5
+    /// rows of four that fill up from the first, in place of up to five shared out evenly
+    static let inFoursKey = "favouritesInFours"
 
     var width: CGFloat
     var origin: CGPoint
     var spacing: CGFloat
     var tileHeight: CGFloat
     var minTileWidth: CGFloat
+    var inFours: Bool
 
     /// the tile count for each row, top to bottom, for a grid of `count` tiles
     func rowCounts(_ count: Int) -> [Int] {
         guard count > 0, width > 0 else { return count > 0 ? [count] : [] }
-        let fit = max(1, min(Self.maxPerRow, Int((width + spacing) / (minTileWidth + spacing))))
+        let most = inFours ? 4 : 5
+        let fit = max(1, min(most, Int((width + spacing) / (minTileWidth + spacing))))
         let rows = Int(ceil(Double(count) / Double(fit)))
+        // a grid too narrow for four shares them out evenly too
+        if inFours, fit == most { return (0 ..< rows).map { min(fit, count - $0 * fit) } }
         let base = count / rows
         let extra = count % rows
         return (0 ..< rows).map { base + ($0 < extra ? 1 : 0) }
@@ -177,15 +197,30 @@ struct EssentialsGridMath {
     }
 }
 
-/// a favourite tile's frame within `contentSpace`, for hit-testing the drop slot
-struct EssentialFrame: Equatable {
-    let id: BrowserTab.ID
-    let rect: CGRect
+/// frames a drag hit-tests against, unobserved: they move with every scroll and resize step
+final class ReportedFrames<Key: Hashable, Frame> {
+    fileprivate var held: [Key: (frame: Frame, mounted: ContinuousClock.Instant)] = [:]
+    /// in no order
+    var all: [Frame] { held.values.map(\.frame) }
+    subscript(key: Key) -> Frame? { held[key]?.frame }
 }
 
-struct EssentialFrameKey: PreferenceKey {
-    static let defaultValue: [EssentialFrame] = []
-    static func reduce(value: inout [EssentialFrame], nextValue: () -> [EssentialFrame]) {
-        value.append(contentsOf: nextValue())
+/// keeps its frame in `panelSpace` up to date in `frames` while it is on screen
+struct FrameReporter<Key: Hashable, Frame: Equatable & Sendable>: View {
+    /// a moved row's old view can outlive the start of its new one: the later mount owns the key
+    @State private var mounted = ContinuousClock.now
+    let key: Key
+    let frames: ReportedFrames<Key, Frame>
+    let frame: @Sendable (CGRect) -> Frame
+
+    var body: some View {
+        Color.clear
+            .onGeometryChange(for: Frame.self) { [frame] in
+                frame($0.frame(in: .named(SidebarDragState.panelSpace)))
+            } action: {
+                if let held = frames.held[key], held.mounted > mounted { return }
+                frames.held[key] = ($0, mounted)
+            }
+            .onDisappear { if frames.held[key]?.mounted == mounted { frames.held[key] = nil } }
     }
 }

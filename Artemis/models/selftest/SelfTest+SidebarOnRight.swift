@@ -22,6 +22,55 @@ import UserNotifications
 import WebKit
 
 extension SelfTest {
+    /// a two-finger horizontal swipe of 12 × `dx` points over `host`, queued as real events through
+    /// the local monitors. returns when the finger lifted, on the media clock
+    @discardableResult
+    static func trackpadSwipe(
+        _ dx: Int32, over host: NSView, in window: NSWindow, every gap: Duration = .milliseconds(12),
+        settle: Duration = .milliseconds(900)
+    ) async -> CFTimeInterval {
+        await trackpadSwipe(moves: Array(repeating: dx, count: 12), over: host, in: window, every: gap, settle: settle)
+    }
+
+    /// a swipe of `moves` points each, `gap` apart, the fingers resting `hold` before they lift. `onTime`, the moves due
+    /// while the main thread was held are all posted when it is free, as a trackpad's are.
+    /// field 51 is the event's window and CGEventSetWindowLocation its top-left-origin point there
+    @discardableResult
+    static func trackpadSwipe(
+        moves: [Int32], over host: NSView, in window: NSWindow, every gap: Duration = .milliseconds(12),
+        hold: Duration = .zero, settle: Duration = .milliseconds(900), onTime: Bool = false
+    ) async -> CFTimeInterval {
+        typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
+        let setWindowLocation = dlsym(dlopen(nil, RTLD_NOW), "CGEventSetWindowLocation")
+            .map { unsafeBitCast($0, to: SetWindowLocation.self) }
+        let r = host.convert(host.bounds, to: nil)
+        // stamped on schedule (uptime, as NSEvent reads it), so a stalled main thread can't skew the release velocity
+        var stamp = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        var events = [(phase: Int64(1), dx: Int32(0), after: Duration.milliseconds(30))]
+        events += moves.map { (phase: 2, dx: $0, after: gap) } + [(phase: 4, dx: 0, after: .zero)]
+        events[events.count - 2].after += hold
+        var due = SuspendingClock.now
+        for event in events {
+            guard let cg = CGEvent(
+                scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: event.dx, wheel3: 0),
+                let field = CGEventField(rawValue: 51)
+            else { continue }
+            cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: event.phase)
+            cg.setIntegerValueField(field, value: Int64(window.windowNumber))
+            setWindowLocation?(cg, CGPoint(x: r.midX, y: window.frame.height - r.midY))
+            cg.timestamp = stamp
+            stamp += UInt64(event.after / .nanoseconds(1))
+            if let event = NSEvent(cgEvent: cg) { NSApp.postEvent(event, atStart: false) }
+            due += event.after
+            let wait = onTime ? due - .now : event.after
+            if wait > .zero { try? await Task.sleep(for: wait) }
+        }
+        let lifted = CACurrentMediaTime()
+        try? await Task.sleep(for: settle)
+        return lifted
+    }
+
     static func testSidebarOnRight(manager: TabManager) async {
         func sidebarHost(in view: NSView) -> NSView? {
             view is PassthroughHostingView<AnyView>
@@ -96,8 +145,9 @@ extension SelfTest {
             let fixed: Set = ["host", "card", "light 0", "light 1", "light 2"]
             let nav: Set = ["Back", "Forward", "Reload", "Stop"]
             func group(_ key: String, _ r: CGRect) -> Int? {
-                if fixed.contains(key) { return nil }
                 let label = String(key.split(separator: " #")[0])
+                // the resize handle lies beside the list, on the sidebar's own edge
+                if fixed.contains(key) || label == "Resize sidebar" { return nil }
                 if inList(r, light: light, host: hostFrame) { return rail.contains(label) ? nil : 0 }
                 return nav.contains(label) ? 1 : nil
             }
@@ -120,6 +170,8 @@ extension SelfTest {
         try? Data("x".utf8).write(to: seeded.appendingPathComponent("selftest-library.pdf"))
         let pickedFolder = UserDefaults.standard.string(forKey: DownloadManager.folderKey)
         let pickedMode = UserDefaults.standard.string(forKey: LibraryMode.storageKey)
+        let pickedKind = UserDefaults.standard.string(forKey: ArchiveKind.storageKey)
+        UserDefaults.standard.set(ArchiveKind.all.rawValue, forKey: ArchiveKind.storageKey)
         UserDefaults.standard.set(seeded.path, forKey: DownloadManager.folderKey)
         let seedURL = URL(string: "https://selftest-library.example/row")!
         manager.archive.add(id: UUID(), url: seedURL, title: "selftest-archived", spaceName: "Personal", name: nil)
@@ -143,7 +195,7 @@ extension SelfTest {
         }
         let modes = LibraryMode.allCases
         let seededRow: [LibraryMode: String] = [
-            .downloads: "selftest-library", .captures: "selftest-captured 2", .archive: "selftest-archived", .history: "selftest-visited",
+            .downloads: "selftest-library", .captures: "selftest-captured 2", .archive: "selftest-archived",
         ].merging([.easels: seededEasel?.name ?? "no seeded easel"]) { $1 }
         for state in ["pinned", "overlay", "hidden"] + modes.map(\.rawValue) {
             let mode = LibraryMode(rawValue: state)
@@ -185,7 +237,7 @@ extension SelfTest {
         // the card holds its edge while the lists jump as one strip and this toggle's own render-server
         // slide starts from minus that jump, sampled every frame: the lights ride the card, the lists
         // are NSScrollViews, and the seeded history row gives the Library a list of its own
-        UserDefaults.standard.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
+        UserDefaults.standard.set(LibraryMode.archive.rawValue, forKey: LibraryMode.storageKey)
         func scrollViews(_ view: NSView) -> [NSView] {
             (view is NSScrollView ? [view] : []) + view.subviews.flatMap(scrollViews)
         }
@@ -204,7 +256,9 @@ extension SelfTest {
                     for view in scrollViews(host) { last[ObjectIdentifier(view)] = view.convert(view.bounds, to: nil).minX }
                     let earlier = Set(slides(host).map(\.id))
                     manager.isLibraryOpen = open
-                    for _ in 0..<60 {
+                    // a peek the Library opened leaves once the slide has come to rest
+                    let rest = CACurrentMediaTime() + Motion.librarySpring.settlingDuration - 0.05
+                    while CACurrentMediaTime() < rest {
                         try? await Task.sleep(for: .milliseconds(8))
                         edges.append(onRight ? width - lights().maxX : lights().minX)
                         var now: [ObjectIdentifier: CGFloat] = [:]
@@ -229,9 +283,10 @@ extension SelfTest {
         }
         UserDefaults.standard.set(pickedFolder, forKey: DownloadManager.folderKey)
         UserDefaults.standard.set(pickedMode, forKey: LibraryMode.storageKey)
+        UserDefaults.standard.set(pickedKind, forKey: ArchiveKind.storageKey)
         try? FileManager.default.removeItem(at: seeded)
         seededCaptures.forEach { try? FileManager.default.removeItem(at: $0) }
-        if let seededEasel { try? FileManager.default.removeItem(at: easelFolder.appendingPathComponent(seededEasel.id, isDirectory: true)) }
+        if let seededEasel { dropEasel(seededEasel.id, in: easelFolder) }
         manager.archive.forget { $0.url == seedURL }
         manager.history.forget { $0.url == seedURL }
 
@@ -280,28 +335,7 @@ extension SelfTest {
         manager.close(page)
 
         // a trackpad swipe from the first space toward the Library's side opens it, and that side
-        // flips with the sidebar; queued as real events through the local monitors. field 51 is the
-        // event's window and CGEventSetWindowLocation its top-left-origin point there
-        typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
-        let setWindowLocation = dlsym(dlopen(nil, RTLD_NOW), "CGEventSetWindowLocation")
-            .map { unsafeBitCast($0, to: SetWindowLocation.self) }
-        func swipe(_ dx: Int32) async {
-            let r = host.convert(host.bounds, to: nil)
-            for (i, phase) in ([1] + Array(repeating: 2, count: 12) + [4] as [Int64]).enumerated() {
-                guard let cg = CGEvent(
-                    scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0,
-                    wheel2: phase == 2 ? dx : 0, wheel3: 0),
-                    let field = CGEventField(rawValue: 51)
-                else { continue }
-                cg.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
-                cg.setIntegerValueField(field, value: Int64(window.windowNumber))
-                setWindowLocation?(cg, CGPoint(x: r.midX, y: window.frame.height - r.midY))
-                if let event = NSEvent(cgEvent: cg) { NSApp.postEvent(event, atStart: false) }
-                try? await Task.sleep(for: .milliseconds(i == 0 ? 30 : 12))
-            }
-            try? await Task.sleep(for: .milliseconds(900))
-        }
+        // flips with the sidebar
         manager.isSidebarCollapsed = false
         for onRight in [false, true] {
             UserDefaults.standard.set(onRight, forKey: WindowChrome.sidebarOnRightKey)
@@ -309,11 +343,11 @@ extension SelfTest {
             manager.isLibraryOpen = false
             try? await Task.sleep(for: .milliseconds(900))
             let toward: Int32 = onRight ? -20 : 20
-            await swipe(-toward)
+            await trackpadSwipe(-toward, over: host, in: window)
             let away = manager.isLibraryOpen
             manager.selectSpace(at: 0, animatePosition: false)
             try? await Task.sleep(for: .milliseconds(600))
-            await swipe(toward)
+            await trackpadSwipe(toward, over: host, in: window)
             let opened = manager.isLibraryOpen
             record(
                 "sidebar swipe (\(onRight ? "right" : "left")): past the first space, only the swipe toward the window's \(onRight ? "right" : "left") edge opens the Library",

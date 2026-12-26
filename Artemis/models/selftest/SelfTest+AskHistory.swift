@@ -152,6 +152,19 @@ extension SelfTest {
             "\(picked.map(\.url.absoluteString))")
         await unseedRecall(manager, seed)
 
+        // where a word starts, in titles a byte scan alone would misjudge
+        let titles = [
+            ("Crêpe recipes", true), ("Dinner–recipe", true), ("日本 recipe", true), ("\u{D4E} recipe", false), ("überrecipe", false),
+            ("Precipes", false), ("Recipe\u{301}", false), ("Precipe, then a recipe", true), ("2recipe", false),
+        ]
+        let titled = titles.enumerated().map { i, title in
+            HistoryEntry(url: URL(string: "https://words.example/\(i)")!, title: title.0, lastVisited: .now, visitCount: 1)
+        }
+        let worded = await HistoryRecall.find(
+            RecallQuery(terms: ["recipes"], range: nil, question: ""), entries: titled, hiding: [], index: nil)
+        let wrong = zip(titled, titles).filter { entry, title in worded.contains { $0.url == entry.url } != title.1 }.map(\.1.0)
+        record("ask history: a word is found where one starts, whatever letters are around it", wrong.isEmpty, "\(wrong)")
+
         // retrieval runs per keystroke, off the main actor, over a profile-sized trail
         let trail = historyFixture()
         var slowest = 0.0

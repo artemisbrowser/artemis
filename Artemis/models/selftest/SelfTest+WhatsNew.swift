@@ -26,10 +26,11 @@ extension SelfTest {
     static func testWhatsNewCard(manager: TabManager) async {
         let headline = "Headline \(UUID().uuidString.prefix(4))"
         let note = WhatsNew.Note(headline: headline, highlights: [("star", "A highlight", ["One line about it."])])
+        var finished = 0
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1000, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentView = NSHostingView(rootView: WhatsNewView(note: note) {}.environment(manager))
+        window.contentView = NSHostingView(rootView: WhatsNewView(note: note) { finished += 1 }.environment(manager))
         window.center()
         window.orderFront(nil)
         defer { window.close() }
@@ -53,6 +54,19 @@ extension SelfTest {
         record(
             "what's new: the headline is the card's first line, with no label above it", above?.isEmpty == true,
             "above the headline: \(above.map { "\($0)" } ?? "headline not found"), all \(found.map(\.text))")
+
+        func button(_ e: NSObject, _ depth: Int = 0) -> NSObject? {
+            guard depth < 30 else { return nil }
+            if ax(e, "accessibilityRole") as? String == NSAccessibility.Role.button.rawValue,
+                [ax(e, "accessibilityLabel"), ax(e, "accessibilityTitle")].contains(where: { $0 as? String == "Continue" })
+            { return e }
+            return ((ax(e, "accessibilityChildren") as? [Any]) ?? []).lazy.compactMap { ($0 as? NSObject).flatMap { button($0, depth + 1) } }.first
+        }
+        let go = window.contentView.flatMap { button($0) }
+        for _ in 0..<2 { _ = go?.perform(Selector(("accessibilityPerformPress"))) }
+        await settle(.seconds(3)) { finished > 0 }
+        try? await Task.sleep(for: .milliseconds(600))
+        record("what's new: Continue pressed twice while the card fades finishes once", finished == 1, "button \(go != nil), finished \(finished)")
     }
 
     /// the moment after an update stays off the suite's windows, plays once per build that has a note, and reads an update's notes

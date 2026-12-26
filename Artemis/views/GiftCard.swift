@@ -83,22 +83,27 @@ struct GiftCard: View {
 
 extension View {
     /// a card over `manager`'s window, in the gift card's glass and width; Esc closes it
-    func windowCard(_ manager: TabManager) -> some View {
-        modifier(WindowCardGlass(manager: manager))
+    /// `backing` lies between the glass and the card's content
+    func windowCard(_ manager: TabManager, backing: Color = .clear) -> some View {
+        modifier(WindowCardGlass(manager: manager, backing: backing))
     }
 }
 
 private struct WindowCardGlass: ViewModifier {
     let manager: TabManager
+    let backing: Color
     @State private var escMonitor: Any?
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: GiftTicket.radius + GiftCard.inset)
         content
             .padding(GiftCard.inset)
             .frame(width: GiftTicket.size.width + 2 * GiftCard.inset)
-            .glassEffect(.regular, in: .rect(cornerRadius: GiftTicket.radius + GiftCard.inset))
+            .background(backing, in: shape)
+            .glassEffect(.regular, in: shape)
             .shadow(color: .black.opacity(0.3), radius: 30, y: 12)
             .onAppear {
+                escMonitor.map(NSEvent.removeMonitor)
                 // a monitor, as SwiftUI's key handling never sees keys over a WKWebView; it sees every window's
                 escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [manager] event in
                     guard event.keyCode == 53, let window = event.window, BrowserWindows.shared.manager(for: window) === manager
@@ -107,7 +112,10 @@ private struct WindowCardGlass: ViewModifier {
                     return nil
                 }
             }
-            .onDisappear { if let escMonitor { NSEvent.removeMonitor(escMonitor) } }
+            .onDisappear {
+                escMonitor.map(NSEvent.removeMonitor)
+                escMonitor = nil
+            }
     }
 }
 

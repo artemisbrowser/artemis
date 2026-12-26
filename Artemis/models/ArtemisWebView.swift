@@ -87,14 +87,39 @@ final class ArtemisWebView: WKWebView {
     /// where and when the page was last pressed, in window points: a download flies from the click that started it
     private(set) var lastPress: (point: NSPoint, at: Date)?
 
+    /// the buttons whose press went to the page: their release follows, wherever it lands
+    private var pressed: Set<Int> = []
+
+    private func takesPress(_ event: NSEvent) -> Bool {
+        guard !isOverSidebar(event) else {
+            pressed.remove(event.buttonNumber)
+            return false
+        }
+        pressed.insert(event.buttonNumber)
+        return true
+    }
+
     override func mouseDown(with event: NSEvent) {
-        guard !isOverSidebar(event) else { return }
+        guard takesPress(event) else { return }
         lastPress = (event.locationInWindow, .now)
         super.mouseDown(with: event)
     }
 
+    func forgetPress() { lastPress = nil }
+
+    /// WebKit SPI: a key the page left alone goes on up the window, whose prompts take Esc and Return from it.
+    /// The window beeps at any key nothing took, which in a game is every one of them
+    @objc(_web_superKeyDown:)
+    func passUp(_ event: NSEvent) {
+        guard let window, !event.modifierFlags.contains(.command) else { nextResponder?.keyDown(with: event); return }
+        let next = window.nextResponder
+        window.nextResponder = QuietEnd.shared
+        nextResponder?.keyDown(with: event)
+        window.nextResponder = next
+    }
+
     override func mouseUp(with event: NSEvent) {
-        guard !isOverSidebar(event) else { return }
+        guard pressed.remove(event.buttonNumber) != nil else { return }
         super.mouseUp(with: event)
     }
 
@@ -103,10 +128,16 @@ final class ArtemisWebView: WKWebView {
         super.rightMouseDown(with: event)
     }
 
-    /// mouse buttons 4 and 5 go back and forward on release, after the page has seen it
+    override func otherMouseDown(with event: NSEvent) {
+        guard takesPress(event) else { return }
+        super.otherMouseDown(with: event)
+    }
+
+    /// mouse buttons 4 and 5 go back and forward on release over the page, after the page has seen it
     override func otherMouseUp(with event: NSEvent) {
-        guard !isOverSidebar(event) else { return }
+        guard pressed.remove(event.buttonNumber) != nil else { return }
         super.otherMouseUp(with: event)
+        guard !isOverSidebar(event) else { return }
         switch event.buttonNumber {
         case 3: owningTab?.goBack()
         case 4: owningTab?.goForward()
@@ -190,9 +221,12 @@ final class ArtemisWebView: WKWebView {
             menu.addItem(item("Close Pane", #selector(closePane)))
         }
 
-        let extensionItems = (tab.manager.map(ExtensionManager.shared.enabledExtensions(in:)) ?? [])
-            .filter { $0.context.isLoaded }
-            .flatMap { $0.context.menuItems(for: tab) }
+        // the page's own profile's, which can differ from its space's
+        let profile = ProfileStore.proxyProfile(of: tab.dataStore)
+        let extensionItems = ExtensionManager.shared.installed
+            .filter { $0.profiles.contains(profile) && (!tab.isPrivate || $0.allowsIncognito) }
+            .compactMap { $0.contexts[profile] }.filter(\.isLoaded)
+            .flatMap { context in context.menuItems(for: tab).map { ExtensionMenuChoice.wrap($0, for: context) } }
         if !extensionItems.isEmpty {
             menu.addItem(.separator())
             extensionItems.forEach { menu.addItem($0) }
@@ -222,6 +256,10 @@ final class ArtemisWebView: WKWebView {
                 (item.target, item.action) = (self, #selector(searchSelection))
             } else if id == "WKMenuItemIdentifierTogglePictureInPicture" {
                 (item.target, item.action) = (self, #selector(pictureInPicture))
+                // WebKit hands it over disabled with its own PiP off; the mini player takes no video from a frame
+                evaluateJavaScript("document.querySelector('video') !== null", in: nil, in: .defaultClient) { found in
+                    item.isEnabled = (try? found.get()) as? Bool == true
+                }
             }
         }
     }
@@ -233,15 +271,76 @@ final class ArtemisWebView: WKWebView {
         return item
     }
 
-    @objc private func searchSelection() {
-        let js = "(e => e && 'selectionStart' in e && e.value ? e.value.slice(e.selectionStart, e.selectionEnd) : '')"
-            + "(document.activeElement) || getSelection().toString()"
-        evaluateJavaScript(js) { [weak self] result, _ in
-            guard let text = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
-                let url = URLInput.searchURL(for: text), let tab = self?.owningTab
-            else { return }
-            tab.manager?.openLink(url, as: .foregroundTab, from: tab)
+    /// an incognito window's own Open Link in New Tab already opens there
+    func offerIncognito(_ link: URL, in menu: NSMenu) {
+        guard ["http", "https"].contains(link.scheme?.lowercased()), owningTab?.manager?.kind != .incognito,
+            let open = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierOpenLinkInNewWindow" })
+        else { return }
+        menu.insertItem(item("Open in Incognito Window", #selector(openIncognito(_:)), link), at: open + 1)
+    }
+
+    /// Copy Link's other way, shown in its place while ⇧ is held
+    func offerCleanCopy(_ link: URL, in menu: NSMenu) {
+        guard ["http", "https"].contains(link.scheme?.lowercased()),
+            let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierCopyLink" })
+        else { return }
+        let asIs = menu.items[index], clean = item("Copy Clean Link", #selector(copyClean(_:)), link)
+        menu.insertItem(clean, at: LinkCopy.isSwapped ? index : index + 1)
+        let (first, second) = LinkCopy.isSwapped ? (clean, asIs) : (asIs, clean)
+        first.keyEquivalentModifierMask = []
+        second.keyEquivalentModifierMask = .shift
+        second.isAlternate = true
+    }
+
+    @objc private func copyClean(_ sender: NSMenuItem) {
+        (sender.representedObject as? URL).map { LinkCopy.write($0, shift: !LinkCopy.isSwapped) }
+    }
+
+    @objc private func openIncognito(_ sender: NSMenuItem) {
+        (sender.representedObject as? URL).map { IncognitoWindow.open($0) }
+    }
+
+    /// what Copy would take, from whichever frame or field holds the selection; the clipboard is untouched
+    private var selectedText: String? {
+        readSelection("NSStringPboardType") { $0.string(forType: .string) }
+    }
+
+    /// WebKit knows `type` only by its old name. Blocks for as long as the page is busy, up to five seconds
+    private func readSelection<Value>(_ type: String, _ read: (NSPasteboard) -> Value?) -> Value? {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        _ = (self as AnyObject).writeSelection?(to: board, types: [NSPasteboard.PasteboardType(type)])
+        return read(board)
+    }
+
+    /// what Copy would take, up to `LinkCopy.longest` characters, with its links; nil from a page too busy to answer
+    func highlighted() async -> (text: String, rich: NSAttributedString)? {
+        guard await answers(), let text = selectedText, (1...LinkCopy.longest).contains(text.utf16.count) else { return nil }
+        let rich = readSelection("NeXT Rich Text Format v1.0 pasteboard type") { $0.data(forType: .rtf) }
+        return (text, rich.flatMap { NSAttributedString(rtf: $0, documentAttributes: nil) } ?? NSAttributedString(string: text))
+    }
+
+    /// whether the page runs a script within 0.2 s
+    private func answers() async -> Bool {
+        await withCheckedContinuation { waiting in
+            var waiting: CheckedContinuation<Bool, Never>? = waiting
+            func settle(_ answer: Bool) {
+                waiting?.resume(returning: answer)
+                waiting = nil
+            }
+            evaluateJavaScript("1", in: nil, in: .defaultClient) { settle((try? $0.get()) != nil) }
+            Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                settle(false)
+            }
         }
+    }
+
+    @objc private func searchSelection() {
+        guard let text = selectedText?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
+            let url = URLInput.searchURL(for: text), let tab = owningTab
+        else { return }
+        tab.manager?.openLink(url, as: .foregroundTab, from: tab)
     }
 
     @objc private func pictureInPicture() {
@@ -272,4 +371,41 @@ final class ArtemisWebView: WKWebView {
         guard let tab = owningTab else { return }
         Task { @MainActor in await tab.translateSelection() }
     }
+}
+
+/// choosing an extension's menu item is a user gesture for that extension; WebKit's own action then runs
+@MainActor
+private final class ExtensionMenuChoice: NSObject {
+    nonisolated(unsafe) private static var key: UInt8 = 0
+    private let context: WKWebExtensionContext
+    private let target: AnyObject?
+    private let action: Selector
+
+    private init(_ item: NSMenuItem, context: WKWebExtensionContext, action: Selector) {
+        self.context = context
+        target = item.target
+        self.action = action
+    }
+
+    @discardableResult
+    static func wrap(_ item: NSMenuItem, for context: WKWebExtensionContext) -> NSMenuItem {
+        item.submenu?.items.forEach { wrap($0, for: context) }
+        guard let action = item.action else { return item }
+        let choice = ExtensionMenuChoice(item, context: context, action: action)
+        objc_setAssociatedObject(item, &key, choice, .OBJC_ASSOCIATION_RETAIN)
+        item.target = choice
+        item.action = #selector(choose(_:))
+        return item
+    }
+
+    @objc private func choose(_ item: NSMenuItem) {
+        ExtensionAPIBridge.shared.gestured(context)
+        NSApp.sendAction(action, to: target, from: item)
+    }
+}
+
+/// the end of the responder chain without AppKit's beep
+private final class QuietEnd: NSResponder {
+    static let shared = QuietEnd()
+    override func keyDown(with event: NSEvent) {}
 }

@@ -60,7 +60,7 @@ final class HistoryMenu {
         }
         menu.addItem(.separator())
         let full = NativeMenu.Item { [weak manager] in
-            (manager?.kind == .main ? manager : BrowserWindows.shared.browserScope)?.openLibrary(.history)
+            (manager?.kind == .main ? manager : BrowserWindows.shared.browserScope)?.openLibrary(.archive, showing: .history)
         }
         let history = NSMenuItem(title: "Show Full History", action: #selector(NativeMenu.Item.fire), keyEquivalent: "")
         history.target = full

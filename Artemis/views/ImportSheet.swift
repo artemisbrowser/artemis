@@ -227,6 +227,12 @@ struct ImportSheet: View {
         return parts.isEmpty ? "Nothing to import" : parts.joined(separator: " · ")
     }
 
+    /// "Not imported: passkeys (…)", for what the chosen profiles hold that nothing brings across
+    static func notImported(_ profiles: [ImportedProfile]) -> String? {
+        let all = profiles.flatMap(\.notImported).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+        return all.isEmpty ? nil : "Not imported: \(all.formatted(.list(type: .and)))."
+    }
+
     private static func tally(_ items: [ImportedItem]) -> (tabs: Int, folders: Int) {
         var out = (tabs: 0, folders: 0)
         for item in items {
@@ -248,9 +254,10 @@ struct ImportSheet: View {
     private func categories(_ browser: ImportedBrowser) -> some View {
         let available = model.available
         if available.isEmpty, browser.wall == nil {
-            let unreadable = model.chosen.flatMap(\.unreadable).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-            note(unreadable.isEmpty ? "Nothing to import from the profiles chosen." : "Couldn't read \(unreadable.formatted(.list(type: .and))).")
+            note((ImportModel.unread(model.chosen) ?? "Nothing to import from the profiles chosen") + ".")
         }
+        if let missing = Self.notImported(model.chosen) { note(missing) }
+        ForEach(model.chosen.flatMap(\.caveats), id: \.self) { note($0) }
         VStack(spacing: 2) {
             ForEach(available, id: \.self) { category in
                 if category == .passwords, model.passwordsNeedFile {
@@ -367,7 +374,7 @@ struct ImportSheet: View {
     private func wall(_ wall: Wall, of browser: ImportedBrowser) -> some View {
         switch wall {
         case .fullDiskAccess:
-            note("\(browser.name)'s data needs Full Disk Access. You can also choose the file its File menu exports.")
+            note("\(browser.name)'s data needs Full Disk Access. macOS turns it on once Artemis is reopened. You can also choose the file its File menu exports.")
             HStack(spacing: 8) {
                 Button("Open Privacy Settings") { Self.openPrivacy("Privacy_AllFiles") }
                 Button("Check Again") { model.readLive() }
@@ -375,34 +382,11 @@ struct ImportSheet: View {
             }
             .controlSize(.small)
             .padding(.horizontal, 8)
-        case .notRunning:
-            note("Open \(browser.name) to import its spaces. Cookies stay importable.")
-            Button("Try Again") { model.readLive() }
-                .controlSize(.small)
-                .padding(.horizontal, 8)
-        case .noWindow:
-            note("Open a \(browser.name) window to import its spaces.")
-            Button("Try Again") { model.readLive() }
-                .controlSize(.small)
-                .padding(.horizontal, 8)
-        case .noReply:
-            note("\(browser.name) didn't answer. Try again in a moment.")
-            Button("Try Again") { model.readLive() }
-                .controlSize(.small)
-                .padding(.horizontal, 8)
         case .exportOnly:
             note("\(browser.name) keeps its data sealed. In \(browser.name), choose File > Export > Bookmarks, then choose that file.")
             Button("Choose Bookmarks File…") { model.chooseBookmarksFile() }
                 .controlSize(.small)
                 .padding(.horizontal, 8)
-        case .automationDenied:
-            note("Allow Artemis to control \(browser.name) in Privacy & Security, Automation.")
-            HStack(spacing: 8) {
-                Button("Open Privacy Settings") { Self.openPrivacy("Privacy_Automation") }
-                Button("Try Again") { model.readLive() }
-            }
-            .controlSize(.small)
-            .padding(.horizontal, 8)
         }
     }
 

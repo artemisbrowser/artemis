@@ -13,15 +13,18 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         case draw(EaselItem.Kind)
     }
 
-    static let zoomRange: ClosedRange<CGFloat> = 0.1...4
+    /// at the least, a whole sheet fits a 660-point view
+    static let zoomRange: ClosedRange<CGFloat> = 0.04...4
     static let drawKeys: [String: EaselItem.Kind] = ["p": .ink, "r": .box, "o": .oval, "l": .line, "a": .arrow]
-    /// how far past its content a canvas pans, in canvas points
+    /// the least a canvas pans past its content, in canvas points
     static let margin: CGFloat = 200
+    /// the side of the area a canvas pans around its content, in canvas points; content larger pans a margin past
+    static let sheet: CGFloat = 16_384
     private static let handle: CGFloat = 9, snap: CGFloat = 6
     /// a video card's title strip, over its video, in canvas points
     private static let strip: CGFloat = 28
     private static let guidesOff = "easelsAlignmentGuidesOff"
-    private static let pasteType = NSPasteboard.PasteboardType("app.artemis.easel-items")
+    static let pasteType = NSPasteboard.PasteboardType("app.artemis.easel-items")
     private static let assetsType = NSPasteboard.PasteboardType("app.artemis.easel-assets")
 
     private enum Drag {
@@ -57,7 +60,7 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     private static let playTravel: CGFloat = 3
     private var marquee: CGRect?
     private var guides: (x: CGFloat?, y: CGFloat?) = (nil, nil)
-    private var editing: (id: UUID, field: NSTextView, was: String)?
+    private var editing: (id: UUID, field: NSTextView, was: String)? { didSet { showSteps() } }
     var pasteboard = NSPasteboard.general
     /// decoded pictures, with the long side each was decoded for; past 256 MB only those of cards on screen stay
     private var pictures: [String: (image: NSImage, long: Int)] = [:]
@@ -68,6 +71,63 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     private var backsUsed: Set<String> = []
     /// pictures being decoded, with the long side each was asked for
     private var decoding: [String: Int] = [:]
+    var decodesPending: Bool { decoding.values.contains { $0 != .max } }
+    /// while a pan or zoom moves and the items are slow to draw, the items drawn once and moved as one picture;
+    /// at rest only at its own zoom, on its own pixels
+    private var scene: Picture?
+    private typealias Picture = (image: CGImage, zoom: CGFloat, area: CGRect)
+    /// the whole sheet at the zoom that fits it in the view, held from rest beside `scene`; a zoom out draws from it
+    private var sheet: Picture?
+    /// a new `scene` drawn `slice` a frame while a held picture stands in; `next` is the first item not yet drawn
+    private var building: Build?
+    private typealias Build = (bitmap: CGContext, zoom: CGFloat, area: CGRect, kept: CGRect?, next: Int)
+    /// the most a frame spends drawing `building`
+    var slice = Duration.milliseconds(6)
+    /// the last two direct draws of the items at `zoom`; when both took longer than `slowItems`, a pan or zoom moves `scene` instead.
+    /// A zoom with `sheet` held always does
+    private var itemsTook = (last: Duration.zero, before: Duration.zero, zoom: CGFloat(0))
+    /// the last direct draw of the items, at any zoom
+    private var drawTook = Duration.zero
+    /// one frame of the view's screen, unless set
+    var slowItems: Duration {
+        get { slowSet ?? .seconds(1) / max(window?.screen?.maximumFramesPerSecond ?? 60, 1) }
+        set { slowSet = newValue }
+    }
+    private var slowSet: Duration?
+    /// the rest that ends a pan or zoom, 0.15 s after its last step
+    private var resting: DispatchWorkItem?
+    /// the next slice of `scene`, then `sheet`, drawn at rest for the next gesture; only for a slow sheet that shows, after its sharp frame
+    private var restRender: DispatchWorkItem?
+    private var windowWatch: [NSObjectProtocol] = []
+    private var pressure: DispatchSourceMemoryPressure?
+    /// since a memory-pressure warning, until the system reports normal again
+    private var memoryTight = false
+    /// a picture the held rest picture lacked has landed; none is rendered again until the next gesture,
+    /// so pictures the cap evicts can't be decoded over and over
+    private var restLacked = false
+    /// the items `scene` and `sheet` show
+    private var pictured: [EaselItem] = []
+    /// a finer copy of a picture landed while `scene` was moving with a coarser one; the rest drops it
+    private var coarse = false
+    #if ARTEMIS_LAB
+    /// frames drawn from `scene`, and the times it was drawn; for the perf probe
+    private(set) var sceneFrames = 0
+    private(set) var sceneBuilds = 0
+    /// renders that copied the last picture and drew only what it lacked
+    private(set) var scenePatches = 0
+    var sceneHeld: Bool { scene != nil }
+    var sceneBytes: Int { scene.map { $0.image.bytesPerRow * $0.image.height } ?? 0 }
+    var sheetBytes: Int { sheet.map { $0.image.bytesPerRow * $0.image.height } ?? 0 }
+    func dropScene() { scene = nil }
+    /// frames a held picture stood in for one being drawn
+    private(set) var standIns = 0
+    /// the last frame's held picture, "scene" or "sheet", and the time drawing it took; "direct" when it drew none
+    private(set) var lastHeld: (which: String, took: Duration) = ("direct", .zero)
+    var sheetArea: CGRect? { sheet?.area }
+    private(set) var restRenders: [Duration] = []
+    /// picture decodes started; for the perf probe
+    private(set) var decodesStarted = 0
+    #endif
     /// while an export paints: pictures come from their stored files, so a JPEG reaches a PDF as JPEG
     var exporting = false
     private var ticker: Timer?
@@ -102,6 +162,14 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         backs = [:]
+        dropPictures()
+        itemsTook = (.zero, .zero, 0)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        dropPictures()
+        itemsTook = (.zero, .zero, 0)
     }
 
     override func viewDidMoveToSuperview() {
@@ -114,11 +182,60 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         }
     }
 
+    override func viewDidHide() {
+        super.viewDidHide()
+        dropPictures()
+    }
+
+    private func dropPictures() {
+        (scene, sheet, building, coarse) = (nil, nil, nil, false)
+    }
+
+    /// `picture` with `items` drawn over it, at its zoom and on its pixels
+    private func over(_ picture: Picture, _ items: [EaselItem]) -> Picture? {
+        let image = picture.image, px = CGFloat(image.width) / picture.area.width
+        guard let bitmap = CGContext(
+            data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: image.bitmapInfo.rawValue)
+        else { return nil }
+        bitmap.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        bitmap.translateBy(x: 0, y: CGFloat(image.height))
+        bitmap.scaleBy(x: px, y: -px)
+        bitmap.translateBy(x: -picture.area.minX, y: -picture.area.minY)
+        let was = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: bitmap, flipped: true)
+        defer { NSGraphicsContext.current = was }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for item in items where item.frame.insetBy(dx: -24, dy: -24).intersects(picture.area) { draw(item, in: bitmap, zoom: picture.zoom) }
+        }
+        return bitmap.makeImage().map { ($0, picture.zoom, picture.area) }
+    }
+
     override func viewDidMoveToWindow() {
         if window == nil { stopPlaying() }
         ticker?.invalidate()
         ticker = nil
-        guard window != nil else { return }
+        dropPictures()
+        windowWatch.forEach(NotificationCenter.default.removeObserver)
+        windowWatch = []
+        pressure?.cancel()
+        pressure = nil
+        guard let window else { return }
+        windowWatch = [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification].map {
+            NotificationCenter.default.addObserver(forName: $0, object: window, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if self?.showing == false { self?.dropPictures() } }
+            }
+        }
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self, unowned pressure] in
+            MainActor.assumeIsolated {
+                guard let self else { return pressure.cancel() }
+                self.memoryTight = pressure.data != .normal
+                if self.memoryTight { self.dropPictures() }
+            }
+        }
+        pressure.activate()
+        self.pressure = pressure
         Task { await easel.refreshLive(from: self, staleOnly: true) }
         let ticker = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -135,19 +252,30 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     /// `asset` decoded to the power of two at or above a long side of `side` pixels, or as stored when that's smaller.
     /// Short of that, it's decoded off the main thread, and the copy at hand (nil the first time) draws meanwhile
     func picture(_ asset: String, side: CGFloat) -> NSImage? {
-        if exporting { return easel.pictureFile(asset).flatMap(NSImage.init(contentsOf:)) }
+        if exporting { return easel.pictureFile(asset).flatMap { EaselDocument.unwritten($0).flatMap(NSImage.init(data:)) ?? NSImage(contentsOf: $0) } }
         let long = min(EaselDocument.maxSide, max(256, 1 << Int(log2(max(side, 1)).rounded(.up))))
         let held = pictures[asset]
         if let held, held.long >= long { return held.image }
         guard decoding[asset] ?? 0 < long, let url = easel.pictureFile(asset) else { return held?.image }
         decoding[asset] = long
+        #if ARTEMIS_LAB
+        decodesStarted += 1
+        #endif
         Task {
             let decoded = await Task.detached(priority: .userInitiated) { Self.decode(url, long: long) }.value
             guard decoding[asset] == long else { return }
             // a file that doesn't decode isn't asked for again while the canvas is up
             decoding[asset] = decoded == nil ? .max : nil
             guard let decoded else { return }
-            pictures[asset] = (NSImage(cgImage: decoded, size: .zero), long)
+            // a moving scene may show a picture's coarser copy until the rest, never a missing one
+            if pictures[asset] == nil, scene != nil || sheet != nil || building != nil {
+                dropPictures()
+                restLacked = resting == nil
+            } else if scene != nil {
+                if resting != nil { coarse = true } else { scene = nil }
+            }
+            // a whole picture is never decoded again, however large the ask
+            pictures[asset] = (NSImage(cgImage: decoded.image, size: .zero), decoded.whole ? .max : long)
             if pictures.values.reduce(0, { $0 + Int($1.image.size.width * $1.image.size.height) * 4 }) > 256 << 20 {
                 let onScreen = easel.items.filter { $0.frame.insetBy(dx: -24, dy: -24).intersects(visibleArea) }
                 let kept = Set(onScreen.compactMap(\.asset) + onScreen.compactMap { shown[$0.id] })
@@ -168,9 +296,11 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         return shown[item.id].flatMap { pictures[$0]?.image }
     }
 
-    private nonisolated static func decode(_ url: URL, long: Int) -> CGImage? {
+    /// `whole` when the stored picture's long side is at most `long`, so a larger ask gains nothing
+    private nonisolated static func decode(_ url: URL, long: Int) -> (image: CGImage, whole: Bool)? {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: long, kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil), let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+        guard let source = EaselDocument.unwritten(url).map({ CGImageSourceCreateWithData($0 as CFData, nil) }) ?? CGImageSourceCreateWithURL(url as CFURL, nil),
+            let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
             // premultiplied BGRA draws without a conversion each frame
             let bitmap = CGContext(
                 data: nil, width: decoded.width, height: decoded.height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -178,7 +308,9 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         bitmap.draw(decoded, in: CGRect(x: 0, y: 0, width: decoded.width, height: decoded.height))
-        return bitmap.makeImage()
+        let stored = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let side = max(stored?[kCGImagePropertyPixelWidth] as? Int ?? .max, stored?[kCGImagePropertyPixelHeight] as? Int ?? .max)
+        return bitmap.makeImage().map { ($0, side <= long) }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -219,10 +351,26 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         easel.endStep()
     }
 
+    /// the bar's Undo and Redo step the board, and are off while a text box is open
+    private func showSteps() {
+        model.canUndo = easel.canUndo && editing == nil
+        model.canRedo = easel.canRedo && editing == nil
+    }
+
     private func documentChanged() {
+        // drawn items added on top go over the pictures as a direct draw puts them last; any other change redraws them
+        let added = easel.items.count > pictured.count && easel.items.starts(with: pictured) ? easel.items[pictured.count...] : []
+        if !added.isEmpty, added.allSatisfy({ $0.points != nil || $0.known == .box || $0.known == .oval }) {
+            building = nil
+            scene = scene.flatMap { over($0, Array(added)) }
+            // the whole sheet's picture covers only the content it was drawn for
+            sheet = sheet.flatMap { sheet in added.allSatisfy { sheet.area.contains($0.frame.insetBy(dx: -24, dy: -24)) } ? over(sheet, Array(added)) : nil }
+        } else {
+            dropPictures()
+        }
+        pictured = easel.items
         selection.formIntersection(easel.items.map(\.id))
-        model.canUndo = easel.canUndo
-        model.canRedo = easel.canRedo
+        showSteps()
         model.isEmpty = easel.items.isEmpty
         clampOrigin()
         needsDisplay = true
@@ -247,9 +395,10 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     private func clampOrigin() {
         // a drag in progress may carry the view past these bounds until it ends
         guard drag == nil, bounds.width > 0 else { return }
-        // the view goes a margin past the content, or as far as still shows all of it, whichever is further
+        // the view roams a sheet centred on the content, or as far as still shows all of it, whichever is further
         func held(_ at: CGFloat, _ low: CGFloat, _ high: CGFloat, _ span: CGFloat) -> CGFloat {
-            min(max(at, min(low - Self.margin, high - span)), max(high + Self.margin - span, low))
+            let past = max(Self.margin, (Self.sheet - high + low) / 2)
+            return min(max(at, min(low - past, high - span)), max(high + past - span, low))
         }
         let view = CGSize(width: bounds.width / zoom, height: bounds.height / zoom)
         origin = content.map { CGPoint(x: held(origin.x, $0.minX, $0.maxX, view.width), y: held(origin.y, $0.minY, $0.maxY, view.height)) } ?? .zero
@@ -277,10 +426,12 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         clampOrigin()
     }
 
-    /// the next free spot for something new: under the content, or the view's top-left on an empty easel
+    /// the next free spot for something new: under the content when that is in view, else the view's top-left
     var landing: CGPoint {
-        guard let content else { return CGPoint(x: origin.x + 60, y: origin.y + 60) }
-        return CGPoint(x: content.minX, y: content.maxY + 24)
+        let corner = CGPoint(x: origin.x + 60, y: origin.y + 60)
+        guard let content else { return corner }
+        let under = CGPoint(x: content.minX, y: content.maxY + 24)
+        return visibleArea.insetBy(dx: 60 / zoom, dy: 60 / zoom).contains(under) ? under : corner
     }
 
     // MARK: - Drawing
@@ -299,18 +450,242 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
                 attributes: [.font: NSFont.systemFont(ofSize: 14), .foregroundColor: NSColor.tertiaryLabelColor])
             hint.draw(at: CGPoint(x: bounds.midX - hint.size().width / 2, y: bounds.midY - 10))
         }
+        // device pixels per view point; AppKit keeps the backing scale out of the CTM
+        let scale = abs(context.userSpaceToDeviceSpaceTransform.a)
+        #if ARTEMIS_LAB
+        lastHeld = ("direct", .zero)
+        #endif
         context.saveGState()
         context.scaleBy(x: zoom, y: zoom)
         context.translateBy(x: -origin.x, y: -origin.y)
-        backsUsed = []
-        for item in easel.items where item.frame.insetBy(dx: -24, dy: -24).intersects(visibleArea) && item.id != editing?.id { draw(item, in: context) }
-        backs = backs.filter { backsUsed.contains($0.key) }
+        // a pen stroke leaves the rest still, so a slow sheet draws it from the picture as a gesture does
+        var sketching = false
+        if case .draw = drag { sketching = true }
+        if resting != nil || sketching || sceneLands(scale), min(itemsTook.last, itemsTook.before) > slowItems || sheet != nil && zoom != itemsTook.zoom, !exporting, editing == nil, drag == nil || sketching,
+            let scene = movingScene(scale: scale, space: context.colorSpace)
+        {
+            context.saveGState()
+            // on its own pixels nothing is resampled, so frames at rest show as drawn directly
+            context.interpolationQuality = .low
+            // edges on whole device pixels: a picture's edges between pixels make CoreGraphics resample it the slow way
+            let edges = context.convertToDeviceSpace(scene.area)
+            let (left, top) = (edges.minX.rounded(.up), edges.minY.rounded(.up))
+            context.clip(to: context.convertToUserSpace(CGRect(x: left, y: top, width: edges.maxX.rounded(.down) - left, height: edges.maxY.rounded(.down) - top)))
+            context.translateBy(x: 0, y: scene.area.minY + scene.area.maxY)
+            context.scaleBy(x: 1, y: -1)
+            #if ARTEMIS_LAB
+            let began = ContinuousClock.now
+            #endif
+            context.draw(scene.image, in: scene.area)
+            context.restoreGState()
+            #if ARTEMIS_LAB
+            sceneFrames += 1
+            lastHeld = (scene.image === sheet?.image ? "sheet" : "scene", .now - began)
+            #endif
+            if resting == nil, !sketching { renderAtRest(scale: scale, space: context.colorSpace) }
+        } else {
+            let start = ContinuousClock.now
+            backsUsed = []
+            for item in easel.items where item.frame.insetBy(dx: -24, dy: -24).intersects(visibleArea) && item.id != editing?.id { draw(item, in: context) }
+            backs = backs.filter { backsUsed.contains($0.key) }
+            // a first draw at a new zoom or look, or the first after a decode lands, is slow once, so one slow draw never counts
+            drawTook = .now - start
+            itemsTook = itemsTook.zoom == zoom ? (drawTook, itemsTook.last, zoom) : (.zero, .zero, zoom)
+            renderAtRest(scale: scale, space: context.colorSpace)
+        }
         if case .draw(let kind, let points) = drag, let sketch = EaselItem.drawn(kind, through: points, color: model.color, weight: model.weight) {
             draw(sketch, in: context)
         }
         context.restoreGState()
         for item in easel.items where item.live != nil && item.id != editing?.id { drawBadge(item) }
         drawSelection()
+    }
+
+    /// on screen in a visible window that isn't minimised or covered
+    private var showing: Bool {
+        guard let window, !isHiddenOrHasHiddenAncestor else { return false }
+        return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+    }
+
+    /// slow at this zoom and lacking its moving picture
+    private var sceneWanted: Bool { scene?.zoom != zoom && min(itemsTook.last, itemsTook.before) > slowItems }
+
+    /// `scene` is at this zoom and covers the view on the view's own device pixels, so it shows as the items drawn directly
+    private func sceneLands(_ scale: CGFloat) -> Bool {
+        guard let scene, scene.zoom == zoom, scene.area.contains(visibleArea) else { return false }
+        let px = scale * zoom
+        func whole(_ offset: CGFloat) -> Bool { abs(offset * px - (offset * px).rounded()) < 0.01 }
+        return whole(origin.x - scene.area.minX) && whole(origin.y - scene.area.minY)
+    }
+
+    /// at rest, showing, not edited, dragged or decoding, wanting its moving picture or, after a slow draw, the whole sheet's
+    private var restRenderWanted: Bool {
+        resting == nil && (sceneWanted || drawTook > slowItems && sheet?.zoom != sheetZoom) && !memoryTight && !restLacked
+            && !exporting && editing == nil && drag == nil && !decodesPending && showing
+    }
+
+    /// 0.3 s after the last frame at rest, so it never delays a sharp frame; `scene`, then `sheet` 0.3 s on
+    private func renderAtRest(scale: CGFloat, space: CGColorSpace?) {
+        restRender?.cancel()
+        if let sheet, zoom <= 2 * sheet.zoom, itemsTook.before > .zero, min(itemsTook.last, itemsTook.before) <= slowItems { self.sheet = nil }
+        guard restRenderWanted else { return }
+        renderStep(after: 0.3, sheet: nil, took: .zero, scale: scale, space: space)
+    }
+
+    /// `slice` of the rest render a turn of the run loop, so an event waits a slice at most; `scene`'s stays in `building` for a gesture
+    private func renderStep(after delay: Double, sheet partial: Build?, took: Duration, scale: CGFloat, space: CGColorSpace?) {
+        let step = DispatchWorkItem { [weak self] in
+            guard let self, restRenderWanted else { return }
+            let start = ContinuousClock.now, first = sceneWanted
+            guard var build = first
+                ? building.flatMap({ $0.zoom == self.zoom && $0.area.contains(self.visibleArea) ? $0 : nil }) ?? beginScene(scale: scale, space: space)
+                : partial ?? sheetZoom.flatMap({ zoom in
+                    self.content.flatMap { self.begin(around: $0.insetBy(dx: -24, dy: -24), margin: 0, zoom: zoom, scale: scale, space: space, over: nil) }
+                })
+            else { return }
+            var drawn: Picture?
+            effectiveAppearance.performAsCurrentDrawingAppearance { drawn = self.advance(&build, until: start + self.slice) }
+            let total = took + (.now - start)
+            if first { building = drawn == nil ? build : nil }
+            guard let drawn else { return renderStep(after: 0, sheet: first ? nil : build, took: total, scale: scale, space: space) }
+            #if ARTEMIS_LAB
+            restRenders.append(total)
+            #endif
+            if first {
+                scene = drawn
+                renderAtRest(scale: scale, space: space)
+            } else {
+                // kept only for a sheet too slow to draw whole within a frame
+                sheet = total > slowItems ? drawn : nil
+            }
+        }
+        restRender = step
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: step)
+    }
+
+    /// the zoom that fits the whole sheet, with its items' 24-point reach, in the view
+    private var sheetZoom: CGFloat? { content.map { min(bounds.width / ($0.width + 48), bounds.height / ($0.height + 48)) } }
+
+    /// `scene` while it holds the view within half to twice its zoom, else once the zoom has moved `sheet` within twice its own;
+    /// past those, the held picture that covers the view stands in while a new `scene` is drawn `slice` a frame.
+    /// A pan, or a zoom with nothing to stand in, draws the new one whole
+    private func movingScene(scale: CGFloat, space: CGColorSpace?) -> Picture? {
+        let view = visibleArea
+        if let scene, scene.area.contains(view), (0.5...2).contains(zoom / scene.zoom) {
+            building = nil
+            return scene
+        }
+        let zoomed = (scene?.zoom ?? itemsTook.zoom) != zoom
+        if zoomed, let sheet, zoom <= 2 * sheet.zoom {
+            building = nil
+            return sheet
+        }
+        let standIn = zoomed ? scene.flatMap { $0.area.contains(view) ? $0 : nil } ?? sheet : nil
+        if building.map({ !$0.area.contains(view) || !(0.5...2).contains(zoom / $0.zoom) }) ?? true { building = beginScene(scale: scale, space: space) }
+        guard var build = building else { return standIn }
+        guard let drawn = advance(&build, until: standIn.map { _ in .now + slice }) else {
+            building = build
+            #if ARTEMIS_LAB
+            standIns += 1
+            #endif
+            return standIn
+        }
+        building = nil
+        scene = drawn
+        return drawn
+    }
+
+    /// the view and 160 view points round it at `scale` device pixels per view point
+    private func beginScene(scale: CGFloat, space: CGColorSpace?) -> Build? {
+        #if ARTEMIS_LAB
+        sceneBuilds += 1
+        #endif
+        return begin(around: visibleArea, margin: (160 * scale).rounded(), zoom: zoom, scale: scale, space: space, over: scene)
+    }
+
+    /// a bitmap of `rect` and `margin` device pixels round it at `zoom`, in whole device pixels so a frame at that zoom lands on
+    /// the view's own pixels; at `old`'s zoom it keeps to `old`'s pixel grid and copies what `old` covers
+    private func begin(around rect: CGRect, margin: CGFloat, zoom: CGFloat, scale: CGFloat, space: CGColorSpace?, over old: Picture?) -> Build? {
+        let px = scale * zoom
+        guard let bitmap = CGContext(
+            data: nil, width: Int((rect.width * px).rounded(.up) + 2 * margin), height: Int((rect.height * px).rounded(.up) + 2 * margin),
+            bitsPerComponent: 8, bytesPerRow: 0, space: space ?? CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        var area = CGRect(x: rect.minX - margin / px, y: rect.minY - margin / px, width: CGFloat(bitmap.width) / px, height: CGFloat(bitmap.height) / px)
+        let kept = old.flatMap { old -> CGRect? in
+            guard old.zoom == zoom, old.image.width == bitmap.width, old.image.height == bitmap.height else { return nil }
+            area.origin = CGPoint(x: old.area.minX + ((area.minX - old.area.minX) * px).rounded() / px, y: old.area.minY + ((area.minY - old.area.minY) * px).rounded() / px)
+            return area.intersects(old.area) ? old.area : nil
+        }
+        bitmap.translateBy(x: 0, y: CGFloat(bitmap.height))
+        bitmap.scaleBy(x: px, y: -px)
+        bitmap.translateBy(x: -area.minX, y: -area.minY)
+        if let kept, let old {
+            bitmap.saveGState()
+            bitmap.translateBy(x: 0, y: kept.minY + kept.maxY)
+            bitmap.scaleBy(x: 1, y: -1)
+            bitmap.interpolationQuality = .none
+            bitmap.draw(old.image, in: kept)
+            bitmap.restoreGState()
+            bitmap.addRect(area)
+            bitmap.addRect(kept)
+            bitmap.clip(using: .evenOdd)
+            #if ARTEMIS_LAB
+            scenePatches += 1
+            #endif
+        }
+        return (bitmap, zoom, area, kept, 0)
+    }
+
+    /// draws `build`'s items, at least one, until `deadline` or all are drawn; its picture once they are
+    private func advance(_ build: inout Build, until deadline: ContinuousClock.Instant?) -> Picture? {
+        let was = NSGraphicsContext.current
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: build.bitmap, flipped: true)
+        defer { NSGraphicsContext.current = was }
+        let items = easel.items
+        while build.next < items.count {
+            let item = items[build.next], bounds = item.frame.insetBy(dx: -24, dy: -24)
+            build.next += 1
+            guard bounds.intersects(build.area), build.kept.map({ !$0.contains(bounds) }) ?? true, item.id != editing?.id else { continue }
+            draw(item, in: build.bitmap, zoom: build.zoom)
+            if let deadline, ContinuousClock.now >= deadline, build.next < items.count { return nil }
+        }
+        return build.bitmap.makeImage().map { ($0, build.zoom, build.area) }
+    }
+
+    /// a pan or zoom step; frames until the rest may come from `scene`
+    private func moved() {
+        resting?.cancel()
+        restRender?.cancel()
+        restLacked = false
+        let rest = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            resting = nil
+            building = nil
+            // a slow sheet keeps a sharp picture at this zoom, the view moved under a pixel onto its grid
+            if let scene, !coarse, !memoryTight, scene.zoom == zoom, min(itemsTook.last, itemsTook.before) > slowItems, let scale = window?.backingScaleFactor {
+                let px = scale * zoom, at = origin
+                func snap(_ v: CGFloat, _ grid: CGFloat, _ rule: FloatingPointRoundingRule = .toNearestOrAwayFromZero) -> CGFloat { grid + ((v - grid) * px).rounded(rule) / px }
+                let near = CGPoint(x: snap(at.x, scene.area.minX), y: snap(at.y, scene.area.minY))
+                origin = near
+                clampOrigin()
+                // against an edge the clamp pulls the view back off the grid, so it snaps the other way there
+                if !sceneLands(scale) {
+                    origin = CGPoint(
+                        x: origin.x == near.x ? near.x : snap(at.x, scene.area.minX, origin.x < near.x ? .down : .up),
+                        y: origin.y == near.y ? near.y : snap(at.y, scene.area.minY, origin.y < near.y ? .down : .up))
+                    clampOrigin()
+                }
+                if !sceneLands(scale) { self.scene = nil }
+            } else {
+                scene = nil
+            }
+            coarse = false
+            needsDisplay = true
+        }
+        resting = rest
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: rest)
     }
 
     /// in view points, so it reads at any zoom; pictures exported leave it out
@@ -346,7 +721,8 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         }
     }
 
-    func draw(_ item: EaselItem, in context: CGContext) {
+    /// `item` into `context`, which draws at `drawnAt` when that isn't the view's zoom
+    func draw(_ item: EaselItem, in context: CGContext, zoom drawnAt: CGFloat? = nil) {
         let frame = item.frame
         let card = NSBezierPath(roundedRect: frame, xRadius: Radius.card, yRadius: Radius.card)
         switch item.known {
@@ -366,7 +742,7 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
             }
             context.restoreGState()
         case .link:
-            drawBack(of: card, in: frame, context: context)
+            drawBack(of: card, in: frame, context: context, zoom: drawnAt ?? zoom)
             if let url = item.url, Easels.host.easels.isVideo(url) {
                 let (strip, video) = frame.divided(atDistance: Self.strip, from: .minYEdge)
                 let line = NSMutableAttributedString(
@@ -433,7 +809,7 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     }()
 
     /// a link card's fill, shadow and edge; outside an export, one rendering per card size, drawn on whole device pixels
-    private func drawBack(of card: NSBezierPath, in frame: CGRect, context: CGContext) {
+    private func drawBack(of card: NSBezierPath, in frame: CGRect, context: CGContext, zoom: CGFloat) {
         let scale = abs(context.convertToDeviceSpace(CGSize(width: 1, height: 1)).width)
         let width = (frame.width * scale).rounded(), height = (frame.height * scale).rounded()
         // device pixels per view point, which the shadow is measured in; a window lifts it towards the top of the screen
@@ -508,8 +884,12 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         if let y = guides.y { CGRect(x: 0, y: toView(CGPoint(x: 0, y: y)).y - 0.5, width: bounds.width, height: 1).fill() }
     }
 
-    /// the one selected item, which shows corner handles
-    private var resizable: EaselItem? { selection.count == 1 ? easel.items.first { selection.contains($0.id) } : nil }
+    /// the one selected item, which shows corner handles while drawn at least two handles across its longer side
+    private var resizable: EaselItem? {
+        guard selection.count == 1, let only = easel.items.first(where: { selection.contains($0.id) }) else { return nil }
+        let shown = toView(only.frame)
+        return max(shown.width, shown.height) >= 2 * Self.handle ? only : nil
+    }
 
     /// corners run top-left, top-right, bottom-left, bottom-right; in view points
     private func handleRect(_ corner: Int, of frame: CGRect) -> CGRect {
@@ -664,6 +1044,7 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     }
 
     override func scrollWheel(with event: NSEvent) {
+        moved()
         if event.modifierFlags.contains(.command) {
             return setZoom(zoom * exp(event.scrollingDeltaY * 0.01), about: convert(event.locationInWindow, from: nil))
         }
@@ -674,6 +1055,7 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     }
 
     override func magnify(with event: NSEvent) {
+        moved()
         setZoom(zoom * (1 + event.magnification), about: convert(event.locationInWindow, from: nil))
     }
 
@@ -977,37 +1359,45 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
         pasteboard.clearContents()
         pasteboard.setData(data, forType: Self.pasteType)
         var files: [String: Data] = [:]
-        for asset in Set(items.compactMap(\.asset)) { files[asset] = easel.pictureFile(asset).flatMap { try? Data(contentsOf: $0) } }
+        for asset in Set(items.compactMap(\.asset)) { files[asset] = easel.pictureFile(asset).flatMap { EaselDocument.unwritten($0) ?? (try? Data(contentsOf: $0)) } }
         if !files.isEmpty, let packed = try? PropertyListEncoder().encode(files) { pasteboard.setData(packed, forType: Self.assetsType) }
         let words = items.compactMap { $0.known == .link ? $0.url?.absoluteString : $0.text }
         if !words.isEmpty { pasteboard.setString(words.joined(separator: "\n"), forType: .string) }
     }
 
-    /// easel items as they were, pictures from another easel stored here off the main thread first,
-    /// else whatever `take` makes of the pasteboard; nothing when the easel has no room for them all
+    /// easel items beside where they were, or mid-view if that is out of it, with their pictures
+    /// stored here off the main thread first; else whatever `take` makes of the pasteboard.
+    /// nothing when the easel has no room for them all
     @objc func paste() {
         guard let data = pasteboard.data(forType: Self.pasteType), let items = (try? JSONDecoder().decode([EaselItem].self, from: data))?.map(\.bounded) else {
             take(pasteboard, at: landing)
             return
         }
-        guard easel.items.count + items.count <= EaselDocument.maxItems else { return NSSound.beep() }
+        guard easel.items.count + items.count <= EaselDocument.maxItems else { return EaselDocument.sayFull() }
+        let old = items.reduce(CGRect.null) { $0.union($1.frame) }, view = visibleArea
+        let beside = view.intersects(old.offsetBy(dx: 16, dy: 16))
+        let (dx, dy) = beside ? (16, 16) : (view.midX - old.midX, view.midY - old.midY)
         let place: ([String: String]) -> Void = { [weak self] stored in
             self?.add(items.compactMap { item in
                 var copy = item
                 copy.id = UUID()
-                copy.frame = copy.frame.offsetBy(dx: 16, dy: 16)
+                copy.frame = copy.frame.offsetBy(dx: dx, dy: dy)
                 if let asset = item.asset, let moved = stored[asset] { copy.asset = moved.isEmpty ? nil : moved }
                 return copy.known == .image && copy.asset == nil ? nil : copy
             })
         }
-        let missing = Set(items.compactMap(\.asset)).filter { easel.pictureFile($0).map { !FileManager.default.fileExists(atPath: $0.path) } ?? true }
+        let missing = Set(items.compactMap(\.asset)).filter { easel.pictureFile($0).map { EaselDocument.unwritten($0) == nil && !FileManager.default.fileExists(atPath: $0.path) } ?? true }
         guard !missing.isEmpty else { return place([:]) }
-        let packed = pasteboard.data(forType: Self.assetsType), assets = easel.assets
+        let packed = pasteboard.data(forType: Self.assetsType), assets = easel.assets, pictures = items.compactMap(\.asset)
         Task {
-            place(await Task.detached(priority: .userInitiated) {
+            await easel.storing({
                 let files = packed.flatMap { try? PropertyListDecoder().decode([String: Data].self, from: $0) } ?? [:]
                 return Dictionary(uniqueKeysWithValues: missing.map { ($0, files[$0].flatMap { EaselDocument.store($0, in: assets) }?.asset ?? "") })
-            }.value)
+            }) { stored in
+                place(stored)
+                let lost = pictures.filter { stored[$0] == "" }.count
+                if lost > 0, !easel.forgotten { EaselDocument.sayLost(lost, pictures.count) }
+            }
         }
     }
 

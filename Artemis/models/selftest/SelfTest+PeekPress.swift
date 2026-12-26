@@ -30,40 +30,50 @@ extension SelfTest {
         }
         let base = URL(string: "https://selftest-peekpress.example/")!
         let target = base.appendingPathComponent("linked")
-        let tab = manager.newTab(select: true)
+        let tab = manager.newTab(select: true, opensBar: false)
+        manager.isCommandBarVisible = false
         defer {
             manager.closePeek()
             manager.close(tab)
         }
         tab.webView.loadHTMLString(
             "<html><body style='margin:0'><a href='\(target)' style='display:block;height:100vh'>peek</a>"
-                + "<script>window.__ups = 0; addEventListener('mouseup', () => window.__ups++)</script></body></html>",
+                + "<script>window.__heard = []; for (const kind of ['mousedown', 'mouseup', 'click'])"
+                + " addEventListener(kind, () => window.__heard.push(kind))</script></body></html>",
             baseURL: base)
         await settle { tab.url == base && !tab.isLoading }
         guard let view = tab.webView as? ArtemisWebView, let window = view.window else {
             return record("peek press: the page is up in a window", false)
         }
+        let spot = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        func post(_ type: NSEvent.EventType) {
+            guard let event = NSEvent.mouseEvent(
+                with: type, location: spot, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)
+            else { return }
+            NSApp.postEvent(event, atStart: false)
+        }
+        func heard() async -> [String] { (try? await view.evaluateJavaScript("window.__heard")) as? [String] ?? [] }
+        post(.leftMouseDown)
+        await settle(.seconds(2)) { await heard() == ["mousedown"] }
         _ = view.immediateActionController(Hit(target), type: 0, userData: nil)
         view.completeForceClick(held: true)
+        // WebKit skips the link's click only once its own recognizer has reported the firm press complete
+        let completed = Selector(("immediateActionRecognizerDidCompleteAnimation:"))
+        let firm = view.gestureRecognizers.first { ($0.delegate as? NSObject)?.responds(to: completed) == true }
+        _ = (firm?.delegate as? NSObject)?.perform(completed, with: firm)
         await settle(.seconds(2)) { manager.peekTab != nil }
         record(
             "peek press: a firm press on a link opens Peek before the press lifts",
             manager.peekTab?.lastAttemptedURL == target, "\(String(describing: manager.peekTab?.lastAttemptedURL))")
-        let spot = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
-        if let up = NSEvent.mouseEvent(
-            with: .leftMouseUp, location: spot, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0)
-        {
-            NSApp.postEvent(up, atStart: false)
-        }
-        var ups = 0
-        await settle(.seconds(2)) {
-            ups = (try? await view.evaluateJavaScript("window.__ups")) as? Int ?? 0
-            return ups > 0
-        }
+        post(.leftMouseUp)
+        await settle(.seconds(2)) { await heard().contains("mouseup") }
+        try? await Task.sleep(for: .milliseconds(500))
+        let events = await heard()
         record(
-            "peek press: the release reaches the page under the Peek, which stays open",
-            ups == 1 && manager.peekTab != nil, "\(ups) mouseups, peek \(manager.peekTab != nil)")
+            "peek press: one release reaches the page under the Peek, which stays open, and the link is not followed there",
+            firm != nil && events == ["mousedown", "mouseup"] && tab.url == base && manager.peekTab?.lastAttemptedURL == target,
+            "heard \(events), tab at \(tab.url?.path() ?? "nil"), peek \(manager.peekTab != nil), recognizer \(firm != nil)")
     }
 
     /// every pager slide running under `view`, by layer and key, with its additive start offset

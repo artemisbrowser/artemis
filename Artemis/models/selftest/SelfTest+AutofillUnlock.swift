@@ -138,6 +138,7 @@ extension SelfTest {
         let login = PasswordStore.shared.save(origin: origin, username: "selftest-unlock", password: "x", in: tab.loginProfile)
         defer { PasswordStore.shared.delete(login) }
         let target = LoginTarget(frame: nil, origin: origin, focused: true)
+        await loadAutofill(tab, "<html></html>", at: origin + "/")
         answer = false
         asked = 0
         let filled = await PasswordAutofill.shared.fill(login, into: target, in: tab)

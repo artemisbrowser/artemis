@@ -72,6 +72,24 @@ extension SelfTest {
         tabs.selectedTabID = probe.id
         record("extension windows: create with a tab's id takes that tab, shows it when focused, and opens no blank one",
             moved == "true 0 true", moved)
+
+        tabs.peek(URL(string: "about:blank")!)
+        let peek = tabs.peekTab
+        try? await peek?.close(for: context)
+        record("extension windows: tabs.remove closes a Peek", peek != nil && tabs.peekTab == nil)
+
+        let window = ScoutWindow.open(URL(string: "https://scout-remove.selftest.example/")!)
+        await settle { BrowserWindows.shared.manager(for: window)?.selectedTab?.lastAttemptedURL != nil }
+        let page = BrowserWindows.shared.manager(for: window)?.selectedTab
+        let archived = tabs.archive.entries.count
+        try? await page?.close(for: context)
+        await settle { !window.isVisible }
+        let isGone = !window.isVisible && BrowserWindows.shared.manager(for: window) == nil
+        record(
+            "extension windows: tabs.remove on a Scout's page closes its window, and files nothing",
+            page != nil && isGone && tabs.archive.entries.count == archived,
+            "page \(page != nil), window gone \(isGone), filed \(tabs.archive.entries.count - archived)")
+        if !isGone { window.close() }
     }
 }
 #endif

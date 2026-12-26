@@ -5,14 +5,17 @@ import AppKit
 import ArtemisKit
 import WebKit
 
-/// a live capture's page loaded in a web view no window shows, pictured once, then let go. Nobody can answer
-/// the page, so whatever it asks is refused without a prompt
+/// a live capture's page loaded in a web view no window shows, reused for each picture until `close()`. Nobody
+/// can answer the page, so whatever it asks is refused without a prompt
 final class PageSnapshot: NSObject, WKNavigationDelegate, WKUIDelegate {
     private let webView: WKWebView
     private var loaded: CheckedContinuation<Bool, Never>?
+    /// counts loads, so a timeout outlived by its load finishes nothing
+    private var loads = 0
     private var signIn = false
+    var store: WKWebsiteDataStore { webView.configuration.websiteDataStore }
 
-    init(store: WKWebsiteDataStore, width: CGFloat) {
+    init(store: WKWebsiteDataStore) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = store
         configuration.applicationNameForUserAgent = "Version/\(BrowserTab.currentSafariVersion) Safari/605.1.15"
@@ -21,48 +24,46 @@ final class PageSnapshot: NSObject, WKNavigationDelegate, WKUIDelegate {
         // WebRTC skips the profile's proxy
         configuration.preferences.setSPIValue(false, forKey: "peerConnectionEnabled")
         ContentBlocker.shared.addRules(to: configuration.userContentController)
-        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: min(max(width, 320), 2560), height: 900), configuration: configuration)
+        webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1000, height: 900), configuration: configuration)
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
     }
 
-    /// `live` pictured again at `url`, waiting up to 8 s for its element to hold still
-    static func picture(_ live: EaselLiveSource, at url: URL, store: WKWebsiteDataStore) async -> EaselSnapshot {
-        let page = PageSnapshot(store: store, width: live.width)
-        defer {
-            page.webView.stopLoading()
-            page.webView.navigationDelegate = nil
-            page.webView.uiDelegate = nil
+    /// `live` pictured again at `url`, waiting up to 8 s for its element to hold still; never a page without the element
+    func picture(_ live: EaselLiveSource, at url: URL) async -> EaselSnapshot {
+        defer { webView.stopLoading() }
+        // a reused page starts from a blank document, so the last page's own navigations can't answer for this one
+        if webView.url != nil {
+            let blank = URL(string: "about:blank")!
+            guard await load(blank), webView.url == blank else { return .failed }
         }
-        guard await page.load(url) else { return page.signIn ? .signIn : .failed }
+        webView.setFrameSize(CGSize(width: min(max(live.width, 320), 2560), height: 900))
+        signIn = false
+        guard await load(url) else { return signIn ? .signIn : .failed }
         var found: CGRect?
-        var last: CGRect?
         var signIn = false
-        for _ in 0..<16 {
+        for _ in 0..<16 where ProfileStore.isLive(store) {
             let read =
-                try? await page.webView.callAsyncJavaScript(
-                    script, arguments: ["selector": live.selector], in: nil, contentWorld: BrowserTab.captureWorld)
+                try? await webView.callAsyncJavaScript(
+                    Self.script, arguments: ["selector": live.selector], in: nil, contentWorld: BrowserTab.captureWorld)
                 as? [String: Any]
             signIn = read?["signIn"] as? Bool ?? false
             let n = read?["rect"] as? [Double]
             let now = n.flatMap { $0.count == 4 && $0[2] >= 1 && $0[3] >= 1 ? CGRect(x: $0[0], y: $0[1], width: $0[2], height: $0[3]) : nil }
-            if let now, now == last {
-                found = now
-                break
-            }
-            last = now
+            if let now, now == found { break }
+            found = now
             try? await Task.sleep(for: .milliseconds(500))
         }
-        if found == nil, signIn { return .signIn }
-        var target = found.map { live.crop.offsetBy(dx: $0.minX, dy: $0.minY) } ?? live.fallback
+        guard let found else { return signIn ? .signIn : .failed }
+        var target = live.crop.offsetBy(dx: found.minX, dy: found.minY)
         target.size.height = min(target.height, BrowserTab.captureStrip)
         guard target.width >= 1, target.height >= 1 else { return .failed }
         let configuration = WKPDFConfiguration()
         configuration.rect = target
-        guard let pdf = try? await page.webView.pdf(configuration: configuration),
+        guard let pdf = try? await webView.pdf(configuration: configuration),
             let image = await BrowserTab.rasterised([pdf], size: target.size, screen: 2),
-            let png = await BrowserTab.png(image, side: EaselPages.maxSide)
+            let png = await BrowserTab.png(image, side: EaselPages.maxSide, pixels: EaselPages.maxPixels)
         else { return .failed }
         return .picture(png)
     }
@@ -75,13 +76,23 @@ final class PageSnapshot: NSObject, WKNavigationDelegate, WKUIDelegate {
           signIn: !el && !!document.querySelector('input[type=password]') };
         """
 
+    /// the page stops and never answers WebKit again
+    func close() {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        finish(false)
+    }
+
     private func load(_ url: URL) async -> Bool {
-        await withCheckedContinuation { continuation in
+        loads += 1
+        let load = loads
+        return await withCheckedContinuation { continuation in
             loaded = continuation
             webView.load(URLRequest(url: url, timeoutInterval: 20))
             Task { [weak self] in
                 try? await Task.sleep(for: .seconds(25))
-                self?.finish(false)
+                if self?.loads == load { self?.finish(false) }
             }
         }
     }

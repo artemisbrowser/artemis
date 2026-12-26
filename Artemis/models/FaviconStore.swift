@@ -45,6 +45,8 @@ final class FaviconStore {
     }()
     /// "partition|host" keys with a fetch in flight
     private(set) var inFlight: Set<String> = []
+    /// the icons a page declared while its key's fetch was in flight; they replace that fetch
+    private var next: [String: PageIcons] = [:]
     /// per partition, host → the page icons last asked for this session. whether a site is asked depends
     /// on its own partition alone, so a request it sees or misses tells it nothing of another profile or incognito
     private var asked: [String: [String: PageIcons]] = [:]
@@ -87,16 +89,18 @@ final class FaviconStore {
 
     /// delete the icons written since `since`, each named for a site visited; icons
     /// already in memory stay, so open tabs keep theirs
-    func removeIcons(since: Date) {
+    /// the files that couldn't be deleted
+    @discardableResult
+    func removeIcons(since: Date) -> [URL] {
         asked = [:]
         let dir = dir
         // after any icon write already queued, so none lands once the clear returns
-        Self.diskQueue.sync {
+        return Self.diskQueue.sync {
             let files = (try? FileManager.default.contentsOfDirectory(
                 at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-            for file in files {
+            return files.filter { file in
                 let written = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
-                if (written ?? .now) >= since { try? FileManager.default.removeItem(at: file) }
+                return (written ?? .now) >= since && (try? FileManager.default.removeItem(at: file)) == nil
             }
         }
     }
@@ -105,6 +109,9 @@ final class FaviconStore {
     private func entry(for key: String) -> Entry? {
         if let entry = cache.object(forKey: key as NSString) { return entry }
         if knownMissing.contains(key) { return nil }
+        #if ARTEMIS_LAB
+            Bench.markOnce("favicon: first disk read"); defer { Bench.markOnce("favicon: first disk read done") }
+        #endif
         if let image = NSImage(contentsOf: fileURL(for: key)) {
             let entry = Entry(image: image)
             cache.setObject(entry, forKey: key as NSString)
@@ -188,7 +195,7 @@ final class FaviconStore {
     }
 
     /// the raster link on the web or inline whose largest declared size is nearest `maxPixels`,
-    /// unsized ones after sized; a vector or maskable icon is never picked
+    /// unsized ones after sized, a size below 1 counting as none; a vector or maskable icon is never picked
     nonisolated static func best(_ links: [IconLink], relativeTo base: URL?) -> URL? {
         let usable = links.compactMap { link -> (link: IconLink, url: URL)? in
             guard !(link.type ?? "").lowercased().contains("svg"), !link.src.lowercased().hasSuffix(".svg"),
@@ -200,7 +207,7 @@ final class FaviconStore {
         }
         func distance(_ link: IconLink) -> Int {
             let sides = (link.sizes ?? "").lowercased().split(separator: " ")
-                .compactMap { $0.split(separator: "x").first.flatMap { Int($0) } }
+                .compactMap { $0.split(separator: "x").first.flatMap { Int($0) } }.filter { $0 > 0 }
             return sides.max().map { abs($0 - maxPixels) } ?? Int.max
         }
         return usable.min { distance($0.link) < distance($1.link) }?.url
@@ -212,11 +219,13 @@ final class FaviconStore {
         guard let host, !host.isEmpty else { return }
         let key = Self.key(for: host)
         let partition = Self.partition(profile, isPrivate: isPrivate)
-        if inFlight.contains(partition + "|" + key) { return }
+        if inFlight.contains(partition + "|" + key) {
+            if !page.isEmpty { next[partition + "|" + key] = page }
+            return
+        }
         if let last = asked[partition]?[key], page.isEmpty || last == page { return }
         fetch(key: key, page: page, profile: profile, isPrivate: isPrivate)
     }
-
 
     /// a profile's, or its incognito windows'
     private static func partition(_ profile: UUID, isPrivate: Bool) -> String {
@@ -226,6 +235,7 @@ final class FaviconStore {
     /// the last incognito window closed
     func forgetPrivate() {
         asked = asked.filter { !$0.key.hasPrefix("private:") }
+        next = next.filter { !$0.key.hasPrefix("private:") }
     }
 
     // MARK: - Fetch pipeline
@@ -290,11 +300,15 @@ final class FaviconStore {
             defer {
                 inFlight.remove(partition + "|" + key)
                 session.finishTasksAndInvalidate()
+                if let later = next.removeValue(forKey: partition + "|" + key) {
+                    update(host: key, declared: later, profile: profile, isPrivate: isPrivate)
+                }
             }
             for source in urls {
                 let url = source == page.manifest ? await Self.manifestIcon(source, via: session) : source
-                guard let url, let png = await Self.download(url, via: session), let image = NSImage(data: png)
-                else { continue }
+                let png = if let url { await Self.download(url, via: session) } else { Data?.none }
+                if let later = next[partition + "|" + key], later != page { return }
+                guard let png, let image = NSImage(data: png) else { continue }
                 // a fresh entry resamples the ring colour and tone from the new icon
                 cache.setObject(Entry(image: image), forKey: key as NSString)
                 knownMissing.remove(key)
@@ -329,17 +343,7 @@ final class FaviconStore {
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        guard let (bytes, response) = try? await session.bytes(for: request) else { return nil }
-        defer { bytes.task.cancel() }
-        guard isServed(response), response.expectedContentLength <= maxBytes else { return nil }
-        var data = Data()
-        do {
-            for try await byte in bytes {
-                data.append(byte)
-                guard data.count <= maxBytes else { return nil }
-            }
-        } catch { return nil }
-        return data
+        return try? await session.data(for: request, cap: maxBytes, accepts: isServed).0
     }
 
     /// the best icon a web app manifest lists, resolved against the manifest's own URL
@@ -373,9 +377,10 @@ final class FaviconStore {
 
     /// the icon's strongest hue, weighted by saturation × brightness and clamped to
     /// a legible ring tint; a monochrome icon gets its own average tone instead
-    private static func dominantColor(of image: NSImage) -> Color {
+    static func dominantColor(of image: NSImage) -> Color {
         let dim = 24
-        guard let rep = bitmap(of: image, width: dim, height: dim) else { return Color(white: 0.85) }
+        guard let rep = bitmap(of: image, width: dim, height: dim), let data = rep.bitmapData
+        else { return Color(white: 0.85) }
 
         let bins = 12
         var weight = [Double](repeating: 0, count: bins)
@@ -387,22 +392,24 @@ final class FaviconStore {
 
         for y in 0..<dim {
             for x in 0..<dim {
-                guard let raw = rep.colorAt(x: x, y: y), raw.alphaComponent > 0.5,
-                    let c = raw.usingColorSpace(.sRGB)
-                else { continue }
+                let p = y * rep.bytesPerRow + x * 4
+                let a = Double(data[p + 3])
+                guard a > 127 else { continue }
+                // premultiplied bytes
+                let (r, g, b) = (Double(data[p]) / a, Double(data[p + 1]) / a, Double(data[p + 2]) / a)
                 allW += 1
-                allR += Double(c.redComponent)
-                allG += Double(c.greenComponent)
-                allB += Double(c.blueComponent)
-                var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-                c.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-                guard s > 0.18, b > 0.12 else { continue }  // skip grey/near-black
-                let w = Double(s * b)  // favour vivid, bright pixels
-                let i = min(bins - 1, Int(h * CGFloat(bins)))
-                weight[i] += w
-                rSum[i] += Double(c.redComponent) * w
-                gSum[i] += Double(c.greenComponent) * w
-                bSum[i] += Double(c.blueComponent) * w
+                allR += r
+                allG += g
+                allB += b
+                let high = max(r, g, b), spread = high - min(r, g, b)
+                guard spread > 0.18 * high, high > 0.12 else { continue }  // skip grey/near-black
+                let sixth = high == r ? (g - b) / spread : high == g ? (b - r) / spread + 2 : (r - g) / spread + 4
+                let i = min(bins - 1, Int((sixth < 0 ? sixth + 6 : sixth) / 6 * Double(bins)))
+                // saturation × brightness: favour vivid, bright pixels
+                weight[i] += spread
+                rSum[i] += r * spread
+                gSum[i] += g * spread
+                bSum[i] += b * spread
             }
         }
 
@@ -428,15 +435,17 @@ final class FaviconStore {
     /// being neither dark nor coloured
     static func isLight(_ image: NSImage) -> Bool {
         let dim = 24
-        guard let rep = bitmap(of: image, width: dim, height: dim) else { return false }
+        guard let rep = bitmap(of: image, width: dim, height: dim), let data = rep.bitmapData else { return false }
         var opaque = 0, ink = 0
         for y in 0..<dim {
             for x in 0..<dim {
-                guard let raw = rep.colorAt(x: x, y: y), raw.alphaComponent > 0.5,
-                    let c = raw.usingColorSpace(.sRGB)
-                else { continue }
+                let i = y * rep.bytesPerRow + x * 4
+                let (r, g, b, a) = (Int(data[i]), Int(data[i + 1]), Int(data[i + 2]), Int(data[i + 3]))
+                guard a > 127 else { continue }
                 opaque += 1
-                if c.brightnessComponent < 0.75 || c.saturationComponent > 0.25 { ink += 1 }
+                let (hi, lo) = (max(r, g, b), min(r, g, b))
+                // premultiplied bytes: brightness hi/a under 0.75, or saturation (hi − lo)/hi over 0.25
+                if 4 * hi < 3 * a || 4 * (hi - lo) > hi { ink += 1 }
             }
         }
         return opaque > 0 && ink * 20 < opaque
@@ -464,9 +473,9 @@ final class FaviconStore {
     /// whatever its corner radius, and a glyph's doesn't
     static func isTile(_ image: NSImage) -> Bool {
         let dim = 24
-        guard let rep = bitmap(of: image, width: dim, height: dim) else { return false }
+        guard let rep = bitmap(of: image, width: dim, height: dim), let data = rep.bitmapData else { return false }
         let edge = (dim / 4..<dim - dim / 4).flatMap { i in [(i, 0), (i, dim - 1), (0, i), (dim - 1, i)] }
-        let opaque = edge.filter { (rep.colorAt(x: $0.0, y: $0.1)?.alphaComponent ?? 0) > 0.5 }
+        let opaque = edge.filter { data[$0.1 * rep.bytesPerRow + $0.0 * 4 + 3] > 127 }
         return opaque.count * 10 >= edge.count * 9
     }
 

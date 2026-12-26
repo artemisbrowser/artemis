@@ -50,7 +50,7 @@ extension SelfTest {
         manager.saveNow()
         manager.reloadFromDisk()
         let restored = manager.core.profile(profileID)?.essentials.first { $0.id == tab.id }
-        let kept = TabStateStore.load(tab.id) != nil
+        let kept = TabStateStore.read(tab.id) != nil
         record(
             "restored titles: a relaunched favourite shows its page's title before it loads",
             restored?.url == nil && restored?.title == "Served", restored?.title ?? "not restored")
@@ -73,10 +73,27 @@ extension SelfTest {
         let saved = (try? JSONEncoder().encode(manager.sessionSnapshot()))
             .flatMap { try? JSONDecoder().decode(BrowsingSession.self, from: $0) }?
             .spaces.first { $0.id == manager.currentSpace.id }
-        let rebuilt = saved.map(TabManager.makeSpace(from:))?.tabs.first { $0.id == tab.id }
+        let rebuilt = saved.map { TabManager.makeSpace(from: $0) }?.tabs.first { $0.id == tab.id }
         record(
             "restored titles: a relaunched tab shows its page's title before it loads",
             rebuilt?.title == "Distinct Restored Title" && rebuilt?.pendingURL == page, rebuilt?.title ?? "not rebuilt")
+    }
+
+    /// a launch restoring a page asks for a spare web process, and that page's first web view takes it
+    static func testLaunchPageTakesSpare(manager: TabManager) async {
+        let drained = BrowserTab.holdsSpareProcess ? WKWebView(frame: .zero, configuration: BrowserTab.defaultConfiguration()) : nil
+        drained?.loadHTMLString("", baseURL: nil)
+        let none = !BrowserTab.holdsSpareProcess
+        let tab = manager.newTab(url: nil, select: false)
+        defer { manager.close(tab) }
+        manager.asksSpareProcessForLaunchPage()
+        let asked = BrowserTab.holdsSpareProcess
+        tab.webView.loadHTMLString("<p>t</p>", baseURL: URL(string: "https://launch-spare.selftest.example/")!)
+        let taken = !BrowserTab.holdsSpareProcess
+        withExtendedLifetime(drained) {}
+        record(
+            "restored titles: a launch page's first web view takes the spare process launch asked for",
+            none && asked && taken, "none before \(none), asked \(asked), taken \(taken)")
     }
 
     /// only when named, twice: the first launch leaves two windows on two spaces and quits keeping them, the

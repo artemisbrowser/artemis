@@ -9,6 +9,9 @@
 #   tools/perflab.sh --run <env...>        start it with ARTEMIS_DIAG=perf plus <env>
 #   tools/perflab.sh --lists               give the lab the shipped app's block lists, as --run does
 # --run seeds the lists and returns once their rules are compiled; a self-test launch gets neither
+# --run first waits for the machine's screen lock, then holds it until the lab quits; PERF_CAP seconds (600) after its
+# launch the lab is stopped. While Fin is at the Mac the lock is let go. An ancestor's hold counts and brings no cap.
+# Inside heavy-job it never waits: a busy screen or Fin at the Mac exits 75, for the caller to queue again
 # PERF_ID=PerfB keeps a second arm beside the first (own bundle id and container)
 # PERF_CONFIG=Debug builds Debug instead, for iterating on a lab test
 # PERF_CONDITIONS="ARTEMIS_MACS_ONLY" adds compilation conditions
@@ -102,13 +105,51 @@ fi
 
 if [[ "${1-}" == "--run" ]]; then
   shift
-  pkill -f "$APP/Contents/MacOS/Artemis $ID" 2>/dev/null || true
+  # exported for the lock's holder
+  export EXE="$(pwd -P)/$APP/Contents/MacOS/" RUN=$$ CAP="${PERF_CAP:-600}"
+  pkill -f "^$EXE" 2>/dev/null || true
   sleep 1
-  args=(--env ARTEMIS_DIAG=perf --env "ARTEMIS_BENCH_DIR=$OUT")
-  for kv in "$@"; do args+=(--env "$kv"); done
   seeded=1; [[ " $* " != *" ARTEMIS_SELFTEST="* ]] || seeded=
   [[ -z "$seeded" ]] || bash "tools/$(basename "$0")" --lists
-  open -g -n "${args[@]}" "$APP"
+  away() {
+    ! command -v fin-away >/dev/null || fin-away || { [[ -z "${HEAVY_JOB_HELD-}" ]] || exit 75; fin-away --wait; }
+  }
+  screen="$HOME/.cache/artemis/foreground.lock" held=
+  mkdir -p "${screen%/*}"
+  for p in $(lsof -t "$screen" 2>/dev/null); do
+    q=$$
+    while (( q > 1 )); do
+      [[ $q != "$p" ]] || held=1
+      q=$(ps -o ppid= -p "$q" | tr -d ' ')
+    done
+  done
+  # the holder outlives this script, so it keeps none of the caller's output open
+  while [[ -z "$held" ]]; do
+    rm -f "$OUT/held.$$" && mkfifo "$OUT/held.$$"
+    lockf ${HEAVY_JOB_HELD:+-t0} "$screen" bash -c '
+      ! command -v fin-away >/dev/null || fin-away || exit 75
+      echo 1; exec >&-
+      run=1
+      until pid=$(pgrep -nf "^$EXE") || [[ -z $run ]]; do sleep 1; kill -0 $RUN || run=; done
+      SECONDS=0
+      while [[ -n $pid ]] && kill -0 $pid; do
+        (( SECONDS < CAP )) || kill $pid
+        (( SECONDS < CAP + 10 )) || kill -9 $pid
+        sleep 1
+      done' >"$OUT/held.$$" 2>/dev/null </dev/null &
+    read -r held <"$OUT/held.$$" || true
+    rm -f "$OUT/held.$$"
+    [[ -n "$held" ]] || { [[ -z "${HEAVY_JOB_HELD-}" ]] || exit 75; away; sleep 1; }
+  done
+  args=(--env ARTEMIS_DIAG=perf --env "ARTEMIS_BENCH_DIR=$OUT")
+  for kv in "$@"; do args+=(--env "$kv"); done
+  # a launch bench opens in front: a window launched behind never reports itself visible
+  if [[ " $* " == *" ARTEMIS_BENCH=launch "* ]]; then
+    away
+    open -n "${args[@]}" "$APP"
+  else
+    open -g -n "${args[@]}" "$APP"
+  fi
   if [[ -n "$seeded" && "$(defaults read "$BID" contentBlockingEnabledV1 2>/dev/null)" != 0 ]]; then
     SECONDS=0
     until rules=$(defaults read "$BID" contentBlockingCompiledStats 2>/dev/null | sed -n '2s/[ ,]//gp') && [[ -n "$rules" ]]; do

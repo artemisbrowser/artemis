@@ -7,25 +7,29 @@ import SwiftUI
 /// the Agent page's cards for coding agents: which may drive Artemis over MCP, and where
 struct AgentSections: View {
     private var bridge = AgentBridge.shared
-    @State private var copied: String?
+    private var connector = AgentConnector.shared
+    @State private var copied = false
+    @State private var format = Self.setups[0].name
     @State private var powersProfile: Profile.ID?
 
-    private static let executable = Bundle.main.executablePath!
-
+    private static let quoted = "'" + AgentConfig.executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
     private static let setups: [(name: String, command: String)] = [
-        ("Claude Code", "claude mcp add --transport stdio artemis -- \"\(executable)\" mcp"),
-        ("Codex", "codex mcp add artemis -- \"\(executable)\" mcp"),
-        ("JSON", String(decoding: (try? JSONSerialization.data(
-            withJSONObject: ["mcpServers": ["artemis": ["command": executable, "args": ["mcp"]]]],
+        ("MCP Configuration", String(decoding: (try? JSONSerialization.data(
+            withJSONObject: ["mcpServers": [AgentConfig.server: ["command": AgentConfig.executable, "args": ["mcp"]]]],
             options: [.prettyPrinted, .withoutEscapingSlashes])) ?? Data(), as: UTF8.self)),
+        ("Claude Code Command", "claude mcp add --transport stdio artemis -- \(quoted) mcp"),
+        ("Codex Command", "codex mcp add artemis -- \(quoted) mcp"),
     ]
 
     var body: some View {
         @Bindable var bridge = bridge
+        let reach = BrowserCore.shared.spaces.filter { bridge.allowedSpaceIDs.contains($0.id) }.count
         return Group {
             SettingsCard(title: "Coding Agents") {
                 SettingsToggle(
-                    title: "Allow coding agents to use Artemis",
+                    title: !bridge.isEnabled ? "Coding agents can't use Artemis"
+                        : reach == 0 ? "Coding agents can use Artemis once you pick a space"
+                        : "Coding agents can use Artemis in \(reach) \(reach == 1 ? "space" : "spaces")",
                     info: "Lets MCP clients such as Claude Code read and drive tabs in the spaces you allow. Each new agent asks first.",
                     isOn: $bridge.isEnabled)
                 .settingsAnchor(.agentsEnabled)
@@ -37,26 +41,54 @@ struct AgentSections: View {
                 }
             }
 
-            if bridge.isEnabled {
-                SettingsCard(title: "Agent Setup") {
-                    ForEach(Self.setups, id: \.name) { setup in
-                        HStack(alignment: .top) {
-                            Text(setup.command)
-                                .font(.system(.subheadline, design: .monospaced))
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Button(copied == setup.name ? "Copied" : "Copy \(setup.name)") {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(setup.command, forType: .string)
-                                copied = setup.name
-                            }
-                            .controlSize(.small)
+            SettingsCard(
+                title: "Connect an Agent",
+                info: "Add writes Artemis into that agent's own settings file and shows what it wrote. Remove takes out only that."
+            ) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(AgentClient.allCases) { client in
+                        ConnectTile(client: client, link: connector.links[client], on: bridge.isEnabled, busy: connector.busy != nil) {
+                            connect(client, adding: true)
                         }
-                        .settingsAnchor(setup.name == Self.setups.first?.name ? .agentSetup : nil)
                     }
                 }
+                .containerValue(\.cardRowInset, 6)
+                .settingsAnchor(.agentConnect)
+                ForEach(AgentClient.allCases.filter { connector.links[$0]?.entry != nil }) { client in
+                    WrittenRow(client: client, link: connector.links[client]!, busy: connector.busy != nil) { connect(client, adding: false) }
+                }
+                ForEach(AgentClient.allCases.filter { connector.links[$0]?.error != nil }) { client in
+                    Label("\(client.name): \(connector.links[client]!.error!)", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.error)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if bridge.isEnabled {
+                    let setup = Self.setups.first { $0.name == format } ?? Self.setups[0]
+                    SettingsPopUp(title: "Other agents", selection: $format, options: Self.setups.map { ($0.name, $0.name) })
+                        .settingsAnchor(.agentSetup)
+                    HStack(alignment: .top) {
+                        Text(setup.command)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button(copied ? "Copied" : "Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(setup.command, forType: .string)
+                            copied = true
+                        }
+                        .controlSize(.small)
+                    }
+                    .onChange(of: format) { copied = false }
+                }
+            }
+            .task { await connector.refresh() }
 
-                SettingsCard(title: "Spaces Agents Can Reach", info: "Incognito windows are never shared.") {
+            if bridge.isEnabled {
+                SettingsCard(title: "What Agents May Do") {
+                    AbilityRow(
+                        symbol: "square.stack.3d.up", title: "Spaces", sentence: "Read and use tabs in the spaces switched on below.",
+                        info: "Incognito windows are never shared.") {}
                     ForEach(BrowserCore.shared.spaces) { space in
                         SettingsToggle(
                             title: space.name,
@@ -69,18 +101,9 @@ struct AgentSections: View {
                                 }))
                         .settingsAnchor(space.id == BrowserCore.shared.spaces.first?.id ? .agentSpaces : nil)
                     }
-                    SettingsToggle(
-                        title: "Let agents run scripts in pages",
-                        info: "Scripts run with the page's full access, including your signed-in session.",
-                        isOn: $bridge.allowsScripts)
-                    .settingsAnchor(.agentScripts)
-                }
-
-                SettingsCard(
-                    title: "Advanced Agent Tools",
-                    info: "What coding agents may do beyond reading and driving pages, per profile. Never in incognito. "
-                        + "Agents never see your passwords, cards or codes, and files they save arrive quarantined."
-                ) {
+                    AbilityRow(
+                        symbol: "slider.horizontal.3", title: "Powers", sentence: "From reading and clicking pages up to running scripts in them.",
+                        info: PowersEditor.detail) {}
                     let profiles = BrowserCore.shared.profiles
                     let shown = profiles.first { $0.id == powersProfile } ?? profiles.first
                     if profiles.count > 1, let shown {
@@ -171,6 +194,14 @@ struct AgentSections: View {
         }
     }
 
+    /// Add turns agents on only once the client's config holds the entry
+    private func connect(_ client: AgentClient, adding: Bool) {
+        Task {
+            await connector.change(client, adding: adding)
+            if adding, connector.links[client]?.entry != nil, connector.links[client]?.error == nil { bridge.isEnabled = true }
+        }
+    }
+
     /// a folder below the home folder and outside ~/Library, so agents never reach all of it
     private static func chooseFolder() -> URL? {
         let panel = NSOpenPanel()
@@ -192,33 +223,208 @@ struct AgentSections: View {
     }
 }
 
+/// one client: its icon and name over Add, or what stands in the way
+private struct ConnectTile: View {
+    let client: AgentClient
+    let link: AgentLink?
+    let on: Bool
+    let busy: Bool
+    let add: () -> Void
+
+    var body: some View {
+        VStack(spacing: 6) {
+            icon.frame(width: 32, height: 32)
+            Text(client.name).font(.body.weight(.semibold)).lineLimit(1)
+            if let link, let target = link.target {
+                if link.current {
+                    Label("Added", systemImage: "checkmark.circle.fill").font(.callout).foregroundStyle(.secondary)
+                } else {
+                    let action = !on ? "Turn On and Add" : link.entry == nil ? "Add" : "Update"
+                    Button(action, action: add)
+                        .accessibilityLabel("\(action), \(client.name)")
+                        .buttonStyle(.glass)
+                        .controlSize(.small)
+                        .disabled(busy || link.error != nil)
+                }
+                if client == .claudeCode {
+                    Text(AgentConfig.tilde(target))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .tooltip("Runs " + target.path)
+                }
+            } else {
+                Text(link == nil ? " " : "Not on this Mac").font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 96, alignment: .top)
+        .padding(.vertical, 12)
+        .padding(.horizontal, 6)
+        .background(.primary.opacity(0.05), in: .rect(cornerRadius: Radius.inner(Radius.card, padding: 6), style: .continuous))
+        .opacity(link != nil && link?.target == nil ? 0.6 : 1)
+    }
+
+    @ViewBuilder private var icon: some View {
+        if let id = client.bundleID, let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable()
+        } else {
+            Image(systemName: "terminal").font(.title2).foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// the entry one client's config holds, exactly as written there, with the way to take it out
+private struct WrittenRow: View {
+    let client: AgentClient
+    let link: AgentLink
+    let busy: Bool
+    let remove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Added to \(client.name)")
+                Spacer(minLength: 12)
+                Button("Remove", action: remove).controlSize(.small).disabled(busy)
+                    .accessibilityLabel("Remove, \(client.name)")
+            }
+            Text(
+                (client == .claudeCode ? "Through \(link.target.map(AgentConfig.tilde) ?? "claude") mcp" : link.target.map(AgentConfig.tilde) ?? "")
+                    + (link.current ? "" : " · opens a different copy of Artemis. Press Update."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text(link.entry ?? "")
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// `sentence` is the only visible text under the title; anything longer goes in `info`
+private struct AbilityRow<Control: View>: View {
+    let picture: Image
+    let title: String
+    let sentence: String
+    var info: String?
+    @ViewBuilder var control: Control
+
+    init(symbol: String, title: String, sentence: String, info: String? = nil, @ViewBuilder control: () -> Control) {
+        picture = Image(systemName: symbol)
+        self.title = title
+        self.sentence = sentence
+        self.info = info
+        self.control = control()
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            picture
+                .font(.title2)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 40, height: 40)
+                .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.field, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(title)
+                    if let info { InfoButton(info) }
+                }
+                Text(sentence).font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            control
+        }
+    }
+}
+
 private extension AgentPower {
     var setting: SettingID { SettingID(rawValue: "agentPower" + rawValue.prefix(1).uppercased() + rawValue.dropFirst())! }
 }
 
-/// one profile's powers: a five-stop preset over a switch per power
+/// what agents may do in one profile: its powers, then saved fill and scripts in pages, which every profile shares
+struct AgentReach: Equatable {
+    var powers: Set<AgentPower>
+    var fills = false
+    var scripts = false
+
+    func holds(_ other: AgentReach) -> Bool {
+        other.powers.isSubset(of: powers) && (fills || !other.fills) && (scripts || !other.scripts)
+    }
+}
+
+/// one profile's reach: a slider of stops over a switch for each part
 struct PowersEditor: View {
     let profile: Profile
     @State private var showsEach = false
+    @AppStorage(AgentBridge.fillsSavedKey) private var fillsSaved = false
     private var spotlight: SettingsSpotlight { .shared }
 
+    /// safest first, each holding the one before
+    static let stops: [(name: String, adds: String, reach: AgentReach)] = {
+        let powers = AgentPower.stops
+        return [
+            ("Basic tools", "open, read and screenshot tabs, and click, type and scroll in them", AgentReach(powers: powers[0])),
+            ("See more", "a page's code, console and network activity, embedded frames, PDFs and page size",
+             AgentReach(powers: powers[1])),
+            ("Act more", "real clicks and keys, answering page dialogs, and downloads into the agent folder", AgentReach(powers: powers[2])),
+            ("Saved fill", "asking Artemis to fill a saved password, card or code, which you approve each time", AgentReach(powers: powers[2], fills: true)),
+            ("Files and code", "running its own scripts, and reading and writing files in agent folders", AgentReach(powers: powers[3], fills: true)),
+            ("Act as you", "cookies of open sites, and requests signed in as you", AgentReach(powers: powers[4], fills: true)),
+            ("Scripts in pages", "scripts in pages, which can read anything there, including passwords typed in",
+             AgentReach(powers: powers[4], fills: true, scripts: true)),
+        ]
+    }()
+
+    static var detail: String {
+        stops.map { "\($0.name): \($0.adds)." }.joined(separator: "\n")
+            + "\n\nSaved fill and scripts in pages reach every profile; the rest is set per profile. Never in incognito. "
+            + "Agents never see your passwords, cards or codes, unless they run scripts in pages. macOS checks files they save before opening them."
+    }
+
+    private static let scriptsGrant = "run scripts in pages, which can read anything there, including passwords typed in, in every profile"
+    private static let fillGrant = "ask Artemis to fill a saved password, card or code, which you approve each time, in every profile"
+
+    /// what the stop or, off the ladder, the highest stop it holds allows, and anything beyond it
+    static func sentence(_ reach: AgentReach) -> (name: String, text: String) {
+        let stops = Self.stops
+        let floor = stops.lastIndex { reach.holds($0.reach) } ?? 0
+        let base = floor == 0 ? "Agents " + stops[0].adds : "Everything in \(stops[floor - 1].name), plus \(stops[floor].adds)"
+        guard stops[floor].reach != reach else { return (stops[floor].name, base + ".") }
+        let extra = AgentPower.allCases.filter { reach.powers.contains($0) && !stops[floor].reach.powers.contains($0) }.map(\.grant)
+            + (reach.fills && !stops[floor].reach.fills ? [fillGrant] : []) + (reach.scripts && !stops[floor].reach.scripts ? [scriptsGrant] : [])
+        return ("Custom", base + ". Also: " + extra.joined(separator: "; ") + ".")
+    }
+
     var body: some View {
-        let powers = AgentBridge.shared.powers[profile.id] ?? []
-        let stop = AgentPower.stops.firstIndex(of: powers)
+        let bridge = AgentBridge.shared
+        let reach = AgentReach(
+            powers: bridge.powers[profile.id] ?? [], fills: fillsSaved, scripts: bridge.allowsScripts)
+        let stops = Self.stops
+        let said = Self.sentence(reach)
         let revealing = AgentPower.allCases.contains { $0.setting == spotlight.pending }
         VStack(spacing: 4) {
             HStack(spacing: 10) {
                 Text("Safest")
-                PowerSlider(stop: stop ?? AgentPower.stops.lastIndex { $0.isSubset(of: powers) } ?? 0) { chosen in
-                    Self.set(AgentPower.stops[chosen], in: profile)
+                PowerSlider(stops: stops.count, stop: stops.lastIndex { reach.holds($0.reach) } ?? 0, name: said.name) { chosen in
+                    Self.set(stops[chosen].reach, in: profile)
                 }
                 Text("Most capable")
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            Text(stop.map { AgentPower.stopNames[$0] } ?? "Custom")
+            Text(said.name)
+            Text(said.text)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .settingsAnchor(.agentAdvanced)
+        // a view holds one id, so each search entry pointed here has its own layer
+        .background { Color.clear.settingsAnchor(.agentScripts) }
+        .background { Color.clear.settingsAnchor(.agentsFillSaved) }
         DisclosureGroup(
             "Each power",
             isExpanded: Binding(
@@ -226,42 +432,67 @@ struct PowersEditor: View {
                 set: { showsEach = $0 })
         ) {
             ForEach(AgentPower.allCases) { power in
-                SettingsToggle(
-                    title: power.title, info: power.info,
-                    isOn: Binding(
-                        get: { powers.contains(power) },
-                        set: { on in
-                            // the alert can't run inside SwiftUI's update of the switch
-                            RunLoop.main.perform {
-                                MainActor.assumeIsolated {
-                                    let now = AgentBridge.shared.powers[profile.id] ?? []
-                                    Self.set(on ? now.union([power]) : now.subtracting([power]), in: profile)
-                                }
-                            }
-                        }))
-                .disabled(power.needs.map { !powers.contains($0) } ?? false)
+                part(power.title, info: power.info, on: reach.powers.contains(power)) {
+                    $0.powers = $1 ? $0.powers.union([power]) : $0.powers.subtracting([power])
+                }
+                .disabled(power.needs.map { !reach.powers.contains($0) } ?? false)
                 .settingsAnchor(power.setting)
             }
+            part(
+                "Fill saved passwords and cards", info: "Artemis fills them itself, after you approve each fill over the page and confirm with "
+                    + "\(OwnerUnlock.method). Agents never see them. In every profile.", on: reach.fills
+            ) { $0.fills = $1 }
+            part(
+                "Run scripts in pages", info: "A script can read and change anything on the page, including a password, card number or code typed there. "
+                    + "It runs with the page's full access, including your signed-in session. In every profile.", on: reach.scripts
+            ) { $0.scripts = $1 }
         }
         .onChange(of: revealing, initial: true) { if $1 { showsEach = true } }
     }
 
-    /// `chosen` less any power whose partner is off; asks first when that adds any, naming only those
-    @discardableResult
-    private static func set(_ chosen: Set<AgentPower>, in profile: Profile) -> Bool {
-        let next = chosen.filter { $0.needs.map(chosen.contains) ?? true }
-        let added = AgentPower.allCases.filter { next.contains($0) && AgentBridge.shared.powers[profile.id]?.contains($0) != true }
+    private func part(_ title: String, info: String, on: Bool, change: @escaping (inout AgentReach, Bool) -> Void) -> some View {
+        SettingsToggle(
+            title: title, info: info,
+            isOn: Binding(
+                get: { on },
+                set: { on in
+                    // the alert can't run inside SwiftUI's update of the switch
+                    RunLoop.main.perform {
+                        MainActor.assumeIsolated {
+                            var next = Self.reach(of: profile)
+                            change(&next, on)
+                            _ = Self.set(next, in: profile)
+                        }
+                    }
+                }))
+    }
+
+    private static func reach(of profile: Profile) -> AgentReach {
+        AgentReach(
+            powers: AgentBridge.shared.powers[profile.id] ?? [],
+            fills: UserDefaults.standard.bool(forKey: AgentBridge.fillsSavedKey),
+            scripts: AgentBridge.shared.allowsScripts)
+    }
+
+    /// `chosen` less any power whose partner is off; asks first when that adds anything, naming only that
+    private static func set(_ chosen: AgentReach, in profile: Profile) -> Bool {
+        let now = reach(of: profile)
+        let powers = chosen.powers.filter { $0.needs.map(chosen.powers.contains) ?? true }
+        let added = AgentPower.allCases.filter { powers.contains($0) && !now.powers.contains($0) }.map(\.grant)
+            + (chosen.fills && !now.fills ? [fillGrant] : []) + (chosen.scripts && !now.scripts ? [scriptsGrant] : [])
         guard added.isEmpty || confirm(added, in: profile) else { return false }
-        AgentBridge.shared.powers[profile.id] = next
+        AgentBridge.shared.powers[profile.id] = powers
+        UserDefaults.standard.set(chosen.fills, forKey: AgentBridge.fillsSavedKey)
+        AgentBridge.shared.allowsScripts = chosen.scripts
         return true
     }
 
     /// click-only, like an agent's own approval: a stray Return never grants anything
-    private static func confirm(_ added: [AgentPower], in profile: Profile) -> Bool {
+    private static func confirm(_ added: [String], in profile: Profile) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Give agents more power in “\(profile.name)”?"
-        alert.informativeText = "Coding agents you've allowed will be able to:\n" + added.map { "• " + $0.grant }.joined(separator: "\n")
-            + "\n\nThey never see or type your passwords, cards or codes, and never work in incognito."
+        alert.informativeText = "Coding agents you've allowed will be able to:\n" + added.map { "• " + $0 }.joined(separator: "\n")
+            + "\n\nThey never see or type your passwords, cards or codes unless you let them run scripts in pages, and never work in incognito."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Allow").keyEquivalent = ""
         alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
@@ -269,14 +500,16 @@ struct PowersEditor: View {
     }
 }
 
-/// five ticks, stopping only on one; `chosen` returns whether the stop took
+/// a tick per stop, stopping only on one; `chosen` returns whether the stop took
 private struct PowerSlider: NSViewRepresentable {
+    let stops: Int
     let stop: Int
+    let name: String
     let chosen: (Int) -> Bool
 
     func makeNSView(context: Context) -> NSSlider {
-        let slider = NSSlider(value: Double(stop), minValue: 0, maxValue: 4, target: context.coordinator, action: #selector(Coordinator.moved))
-        slider.numberOfTickMarks = 5
+        let slider = NSSlider(value: Double(stop), minValue: 0, maxValue: Double(stops - 1), target: context.coordinator, action: #selector(Coordinator.moved))
+        slider.numberOfTickMarks = stops
         slider.allowsTickMarkValuesOnly = true
         slider.isContinuous = false
         slider.setAccessibilityLabel("Agent powers")
@@ -285,7 +518,10 @@ private struct PowerSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: NSSlider, context: Context) {
         context.coordinator.parent = self
+        slider.maxValue = Double(stops - 1)
+        slider.numberOfTickMarks = stops
         slider.integerValue = stop
+        slider.setAccessibilityValueDescription(name)
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }

@@ -25,7 +25,7 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
         /// every x is from the leading edge: right to left, the window's right
         var contentX: CGFloat
         var contentTrailing: CGFloat = 0
-        /// how far the panel's host is in from the trailing edge, and its width
+        /// how far the panel's host is in from the trailing edge, below zero when it rests past it, and its width
         var panelInset: CGFloat = 0
         var panelWidth: CGFloat = 0
         /// set while a mask on the sidebar's host draws the rig's page-side edge; a change springs it
@@ -38,11 +38,12 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
         var shadow: Double
     }
 
-    /// the state whose changes pick the motion: pinning, peeking, and the agent panel
+    /// the state whose changes pick the motion: pinning, peeking, the agent panel and a drag of either edge
     struct Cause: Equatable {
         var collapsed: Bool
         var overlayVisible: Bool
         var panelOpen: Bool
+        var dragging: Bool
     }
 
     let sidebar: Sidebar
@@ -65,11 +66,23 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
     }
 
     func updateNSView(_ view: ShellView<Sidebar, Content, Panel>, context: Context) {
+        #if ARTEMIS_LAB
+            Bench.markOnce("shell: first update begin"); defer { Bench.markOnce("shell: first update end") }
+        #endif
         view.sidebarHost.rootView = sidebar
-        // a nested host left to update itself waits for the next frame, and an animation it starts there snaps
-        view.sidebarHost.needsLayout = true
-        view.sidebarHost.layoutSubtreeIfNeeded()
+        // a nested host left to update itself waits for the next frame, and an animation it starts there snaps;
+        // off-window, the window's first layout lays it out once
+        if view.window != nil {
+            view.sidebarHost.needsLayout = true
+            view.sidebarHost.layoutSubtreeIfNeeded()
+        }
+        #if ARTEMIS_LAB
+            Bench.markOnce("shell: sidebar laid out")
+        #endif
         view.contentHost.rootView = content
+        #if ARTEMIS_LAB
+            Bench.markOnce("shell: content set")
+        #endif
         view.panelHost.rootView = panel
         let last = context.coordinator.cause
         context.coordinator.cause = cause
@@ -80,10 +93,11 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
         } else if cause.overlayVisible != last.overlayVisible {
             spring = cause.collapsed ? Motion.sidebarRevealSpring(duration: revealDuration) : nil
         } else if cause.panelOpen != last.panelOpen {
-            spring = Motion.sidebarSpring
+            spring = Motion.panelSlideSpring
         }
         if context.transaction.disablesAnimations { spring = nil }
-        view.move(to: placement, mirrored: context.environment.layoutDirection == .rightToLeft, spring: spring)
+        view.move(to: placement, mirrored: context.environment.layoutDirection == .rightToLeft, spring: spring,
+            dragging: cause.dragging)
     }
 
     final class Coordinator {
@@ -109,6 +123,11 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
     /// the edge's shadow, under the masked host and moved with it
     private let edgeShadow = InertView()
     private var edgeSlides = 0
+    /// the pages held under a blur while the card changes width
+    private var veiled: [WebHostView] = []
+    private var isDragging = false
+    /// the pages keeping their size until the drag ends
+    private var held: [WebHostView] = []
 
     init(sidebar: Sidebar, content: Content, panel: Panel) {
         sidebarHost = PassthroughHostingView(rootView: sidebar)
@@ -135,7 +154,9 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
 
     override var isFlipped: Bool { true }
 
-    func move(to placement: BrowserShell<Sidebar, Content, Panel>.Placement, mirrored: Bool, spring: Spring?) {
+    func move(
+        to placement: BrowserShell<Sidebar, Content, Panel>.Placement, mirrored: Bool, spring: Spring?, dragging: Bool = false
+    ) {
         let now = CACurrentMediaTime()
         // a sidebar leaving the window drops the keyboard its own fields hold,
         // and nothing else's. deferred: resigning a SwiftUI field writes its state
@@ -151,18 +172,31 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
         // the rig animates its own width inside the host; a host that springs
         // its width would re-lay out the whole sidebar every frame
         sidebarWidth.set(placement.sidebarWidth, spring: nil, at: now)
+        let sidebarResizes = contentX.target != placement.contentX
+        let resizes = sidebarResizes || contentTrailing.target != placement.contentTrailing
+        if dragging != isDragging {
+            isDragging = dragging
+            holdPages(dragging)
+        }
         contentX.set(placement.contentX, spring: spring, at: now)
         contentTrailing.set(placement.contentTrailing, spring: spring, at: now)
-        panelInset.set(placement.panelInset, spring: spring, at: now)
+        // between two closed rests nothing slides
+        let staysClosed = max(panelInset.target, placement.panelInset) <= 0
+        panelInset.set(placement.panelInset, spring: staysClosed ? nil : spring, at: now)
         panelWidth = placement.panelWidth
         self.mirrored = mirrored
         sidebarHost.passLeading = mirrored ? placement.sidebarPassTrailing : placement.sidebarPassLeading
         sidebarHost.passTrailing = mirrored ? placement.sidebarPassLeading : placement.sidebarPassTrailing
         let from = edge?.x
         edge = placement.edge
+        // before the card's first new width, which the page would lay out at
+        if resizes, dragging || spring != nil, veiled.isEmpty,
+            (dragging ? PageBlur.edgeDrag : sidebarResizes ? .sidebarSlide : .panelSlide).isOn
+        { veilPages() }
         place(at: now)
+        unveilPages(at: now)
         if let from, let to = edge?.x, from != to { slideEdge(by: from - to) }
-        if !isSettled(at: now), link == nil {
+        if needsLink(at: now), link == nil {
             let link = displayLink(target: self, selector: #selector(step))
             link.add(to: .main, forMode: .common)
             self.link = link
@@ -178,18 +212,49 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
     // closed window's view tree alive
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window == nil, let link else { return }
-        link.invalidate()
+        guard window == nil else { return }
+        holdPages(false)
+        veiled.forEach { $0.unveilPage() }
+        veiled = []
+        link?.invalidate()
         self.link = nil
     }
 
     @objc private func step(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         place(at: now)
-        if isSettled(at: now) {
+        unveilPages(at: now)
+        if !needsLink(at: now) {
             link.invalidate()
             self.link = nil
         }
+    }
+
+    private func needsLink(at now: CFTimeInterval) -> Bool {
+        !isSettled(at: now) || !veiled.isEmpty && !isDragging
+    }
+
+    private func shownPages(in view: NSView) -> [WebHostView] {
+        view.isHidden ? [] : (view as? WebHostView).map { [$0] } ?? view.subviews.flatMap(shownPages)
+    }
+
+    private func holdPages(_ holds: Bool) {
+        held.forEach { $0.isHeld = false }
+        held = holds ? shownPages(in: contentHost) : []
+        held.forEach { $0.isHeld = true }
+    }
+
+    private func veilPages() {
+        veiled = shownPages(in: contentHost)
+        veiled.forEach { $0.veilPage() }
+    }
+
+    /// once the card looks still: a spring's last fraction of a point runs on for a while
+    private func unveilPages(at now: CFTimeInterval) {
+        guard !veiled.isEmpty, !isDragging, contentX.looksStill(at: now), contentTrailing.looksStill(at: now) else { return }
+        contentHost.layoutSubtreeIfNeeded()
+        veiled.forEach { $0.unveilPage() }
+        veiled = []
     }
 
     private func isSettled(at now: CFTimeInterval) -> Bool {
@@ -264,7 +329,7 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
         edgeSlides += 1
         let gap = mirrored ? -gap : gap
         for layer in [mask, shadow] {
-            layer.addSlide("position.x", gap: gap, curve: CASpringAnimation(Motion.panelSpring), key: "edge\(edgeSlides)")
+            layer.addSlide("position.x", gap: gap, curve: CASpringAnimation(Motion.librarySpring), key: "edge\(edgeSlides)")
         }
     }
 }
@@ -302,7 +367,7 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
 
 /// One value moving toward its target on a spring, sampled by time. A retarget
 /// mid-flight carries the current velocity into the new spring.
-private struct Glide {
+struct Glide {
     private(set) var target: CGFloat = 0
     private var from: CGFloat = 0
     private var start: CFTimeInterval = 0
@@ -319,6 +384,12 @@ private struct Glide {
         initialVelocity = velocity
     }
 
+    /// moves the value and its target alike, leaving a run in progress as it is
+    mutating func shift(by distance: CGFloat) {
+        from += distance
+        target += distance
+    }
+
     func value(at now: CFTimeInterval) -> CGFloat {
         guard let spring, !isSettled(at: now) else { return target }
         return from
@@ -328,6 +399,10 @@ private struct Glide {
     private func velocity(at now: CFTimeInterval) -> CGFloat {
         guard let spring, !isSettled(at: now) else { return 0 }
         return spring.velocity(target: target - from, initialVelocity: initialVelocity, time: now - start)
+    }
+
+    func looksStill(at now: CFTimeInterval) -> Bool {
+        abs(value(at: now) - target) < 0.5 && abs(velocity(at: now)) < 10
     }
 
     func isSettled(at now: CFTimeInterval) -> Bool {

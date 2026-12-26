@@ -15,7 +15,7 @@ nonisolated enum Reports {
     static let enabledKey = "sendsErrorReports"
     /// what turning automatic reports on agrees to, wherever it can be turned on
     static let disclosure =
-        "Sends errors and crash reports with your Mac model, installed extensions and Artemis and macOS versions. Never your pages or browsing."
+        "Sends errors and crash reports with your Mac model, Artemis and macOS versions, installed extensions, how many windows and tabs you have, a few settings, and a random ID that stays the same on this Mac. Never your pages or browsing."
     static let emailKey = "feedbackEmail"
     fileprivate static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
 
@@ -23,7 +23,7 @@ nonisolated enum Reports {
     static let outboxCap = 10
     /// one flush at a time: a second would post the files the first is still sending
     private static let isFlushing = OSAllocatedUnfairLock(initialState: false)
-    /// diagnostics MetricKit delivered while reports were off, until sent or declined
+    /// diagnostics from MetricKit until sent or declined; any but a crash kept while reports are off is for exports alone
     fileprivate static let pendingCrashes = AppStorageLocation.file("Crashes")
     private static let maxBody = 4_000_000
     private static let expendableSuffix = "-expendable.json"
@@ -31,6 +31,7 @@ nonisolated enum Reports {
     private static let installKey = "reportInstallID"
     private static let backoffKey = "reportBackoffUntil"
     private static let reportedThroughKey = "reportErrorsThrough"
+    private static let onSinceKey = "reportsOnSince"
     private static let session = URLSession(configuration: .ephemeral)
 
     static let request: URLRequest = {
@@ -184,15 +185,15 @@ nonisolated enum Reports {
 
     // MARK: - Sending
 
-    /// posts `body`, or keeps it in the outbox when the server can't take it now.
+    /// posts `body`, or keeps it in the outbox when the server can't take it now, unless the task was cancelled.
     /// An automatic report waits out a backoff, goes first when the outbox is
     /// full, and is dropped from it once reports are off
     @concurrent static func deliver(_ body: Data, automatic: Bool) async -> Outcome {
         let outcome = await post(body, heedingBackoff: automatic)
         switch outcome {
         case .sent: Task { await flushOutbox() }
-        case .queued: enqueue(body, in: outbox, cap: outboxCap, expendable: automatic)
-        case .rejected: break
+        case .queued where !Task.isCancelled: enqueue(body, in: outbox, cap: outboxCap, expendable: automatic)
+        case .queued, .rejected: break
         }
         return outcome
     }
@@ -262,24 +263,48 @@ nonisolated enum Reports {
 
     // MARK: - Automatic
 
+    /// when reports were last turned on, the distant past if `watchSwitch` found them on with no time stored;
+    /// nil while they are off. No automatic report holds anything older
+    fileprivate static var onSince: Date? {
+        isEnabled ? UserDefaults.standard.object(forKey: onSinceKey) as? Date : nil
+    }
+
+    /// reports found on with no time stored count as on all along: nothing waiting is dropped.
+    /// Then calls `noteSwitch` now and on every change to the setting, whichever control made it
+    static func watchSwitch() {
+        if isEnabled, onSince == nil { UserDefaults.standard.set(Date.distantPast, forKey: onSinceKey) }
+        UserDefaults.standard.addObserver(CrashCatcher.shared, forKeyPath: enabledKey, options: .initial, context: nil)
+    }
+
+    /// the time is stored last: until then nothing automatic is sent, so nothing dropped here can go out
+    fileprivate static func noteSwitch() {
+        guard onSince == nil else { return }
+        guard isEnabled else { return UserDefaults.standard.removeObject(forKey: onSinceKey) }
+        for file in queued(in: pendingCrashes) + queued(in: outbox) where isExpendable(file) {
+            try? FileManager.default.removeItem(at: file)
+        }
+        UserDefaults.standard.set(Date.now, forKey: onSinceKey)
+    }
+
     /// subscribes to MetricKit, then from 30 s in, hourly retries the outbox and,
-    /// while reports are on, sends crashes and the errors logged since last time
+    /// while reports are on, sends crashes and the errors logged since last time; the day's count goes with it
     @concurrent static func run() async {
+        watchSwitch()
         MXMetricManager.shared.add(CrashCatcher.shared)
         try? await Task.sleep(for: .seconds(30))
         while !Task.isCancelled {
+            await ActiveCount.send(isBrowsing: !BrowserWindows.shared.mainManagers.isEmpty)
             await flushOutbox()
-            if isEnabled {
-                await sendCrashes(automatic: true)
-                await sendErrors()
-            }
+            await sendCrashes(automatic: true)
+            await sendErrors()
             try? await Task.sleep(for: .seconds(3600))
         }
     }
 
-    @concurrent private static func sendErrors() async {
-        let since = UserDefaults.standard.object(forKey: reportedThroughKey) as? Date ?? .distantPast
+    @concurrent static func sendErrors() async {
+        guard let onSince else { return }
         let now = Date.now
+        let since = max(onSince, UserDefaults.standard.object(forKey: reportedThroughKey) as? Date ?? .distantPast)
         // the server takes at most 100 events a report
         // a raised exception goes out with a crash report or an export, never in this one
         let events = Diagnostics.events(after: since).filter { $0.area != Diagnostics.exceptionArea }.suffix(100)
@@ -296,15 +321,21 @@ nonisolated enum Reports {
         }
     }
 
-    @concurrent fileprivate static func sendCrashes(automatic: Bool) async {
-        let pending = queued(in: pendingCrashes)
+    /// the waiting diagnostics a report carries; the crash question covers crashes alone
+    static func waiting(automatic: Bool) -> [URL] {
+        queued(in: pendingCrashes).filter { automatic || !isExpendable($0) }
+    }
+
+    @concurrent static func sendCrashes(automatic: Bool) async {
+        guard let since = automatic ? onSince : .distantPast else { return }
+        let pending = waiting(automatic: automatic)
         guard !pending.isEmpty else { return }
         let diagnostics = await snapshot()
         let read = pending.map { ($0, try? Data(contentsOf: $0)) }
         for (file, data) in read where data == nil { try? FileManager.default.removeItem(at: file) }
         let files = read.compactMap { file, data in data.map { (file, $0) } }
         let reports = crashReports(
-            files.map(\.1), logged: Diagnostics.events(after: .distantPast), diagnostics: diagnostics)
+            files.map(\.1), logged: Diagnostics.events(after: since), diagnostics: diagnostics)
         for report in reports {
             for index in report.entries { try? FileManager.default.removeItem(at: files[index].0) }
             if let body = report.body { _ = await deliver(body, automatic: automatic) }
@@ -373,32 +404,38 @@ nonisolated enum Reports {
     }
 
     @MainActor private static var isAsking = false
+    /// the only way to the crash question; the self-test swaps in its own
+    @MainActor static var askCrash: () -> Void = { askAboutCrash() }
 
     /// the one thing reports ever pop up, and only after a crash while they are off
-    @MainActor fileprivate static func askAboutCrash() {
+    @MainActor private static func askAboutCrash() {
         guard !isAsking else { return }
         isAsking = true
         defer { isAsking = false }
         let alert = NSAlert()
         alert.messageText = "Artemis quit unexpectedly"
-        alert.informativeText = "Send a report to help fix it?\n\n\(disclosure)"
+        alert.informativeText = "Send a report to help fix it? It includes errors Artemis logged before it quit.\n\n\(disclosure)"
         // no default button: Return sends nothing, only a click does
         alert.addButton(withTitle: "Send").keyEquivalent = ""
         alert.addButton(withTitle: "Always Send")
         alert.addButton(withTitle: "Don’t Send").keyEquivalent = "\u{1b}"
-        switch alert.runModal() {
+        answerCrash(alert.runModal())
+    }
+
+    @MainActor static func answerCrash(_ answer: NSApplication.ModalResponse) {
+        switch answer {
         case .alertFirstButtonReturn:
             Task { await sendCrashes(automatic: false) }
         case .alertSecondButtonReturn:
             UserDefaults.standard.set(true, forKey: enabledKey)
             Task { await sendCrashes(automatic: false) }
         default:
-            for file in queued(in: pendingCrashes) { try? FileManager.default.removeItem(at: file) }
+            for file in waiting(automatic: false) { try? FileManager.default.removeItem(at: file) }
         }
     }
 
     /// one MetricKit diagnostic as a report's crash entry, redacted like the log
-    fileprivate static func crashEntry(_ diagnostic: MXDiagnostic) -> Data? {
+    static func crashEntry(_ diagnostic: MXDiagnostic) -> Data? {
         let reason = (diagnostic as? MXCrashDiagnostic)?.exceptionReason
         let summary =
             switch diagnostic {
@@ -410,38 +447,83 @@ nonisolated enum Reports {
             case let disk as MXDiskWriteExceptionDiagnostic: "disk writes: \(disk.totalWritesCaused.formatted())"
             default: "diagnostic"
             }
-        guard let raw = try? JSONSerialization.jsonObject(with: diagnostic.jsonRepresentation()),
-            let text = try? JSONSerialization.data(withJSONObject: raw, options: .withoutEscapingSlashes),
+        // JSONSerialization refuses more than 512 levels; a call stack nests two a frame, a crash's innermost first
+        let json = shallow(diagnostic.jsonRepresentation(), depth: 400)
+        guard var raw = try? JSONSerialization.jsonObject(with: json) as? [String: Any] else { return nil }
+        // an exception's message, format and arguments can hold a private page's text: only its kind goes
+        if var meta = raw["diagnosticMetaData"] as? [String: Any] {
+            for key in meta.keys where key.hasSuffix("xceptionReason") {
+                meta[key] = (meta[key] as? [String: Any])?.filter { ["exceptionName", "className", "exceptionType"].contains($0.key) }
+            }
+            raw["diagnosticMetaData"] = meta
+        }
+        guard let text = try? JSONSerialization.data(withJSONObject: raw, options: .withoutEscapingSlashes),
             // the server refuses a payload over 1 MiB
             text.count <= 1_000_000,
             let payload = try? JSONSerialization.jsonObject(
                 with: Data(Diagnostics.redact(String(decoding: text, as: UTF8.self)).utf8))
         else { return nil }
-        // a hang's duration, an exception's totals and its message vary between occurrences
+        // a hang's duration and an exception's totals vary between occurrences
         let kind = diagnostic is MXCrashDiagnostic ? summary : String(summary.prefix { $0 != ":" })
-        let sig = Diagnostics.hash(([kind] + innermostFrames(payload)).joined(separator: "|"))
-        let shown = reason.map { "\(summary): \(Diagnostics.redact($0.composedMessage))" } ?? summary
-        return try? JSONSerialization.data(withJSONObject: ["sig": sig, "summary": shown, "payload": payload])
+        let frames = innermostFrames(payload, sampled: !(diagnostic is MXCrashDiagnostic))
+        let sig = Diagnostics.hash(([kind] + frames).joined(separator: "|"))
+        return try? JSONSerialization.data(withJSONObject: ["sig": sig, "summary": summary, "payload": payload])
     }
 
-    /// the attributed thread's innermost frames, which group one crash across
-    /// reports and builds: eight outside Artemis as binary+offset, and each run
-    /// of Artemis's own, which every build moves, as its bare name
-    static func innermostFrames(_ payload: Any) -> [String] {
+    /// `json` without whatever is nested deeper than `depth` levels, each array or object at that edge kept empty
+    private static func shallow(_ json: Data, depth: Int) -> Data {
+        var out = Data(capacity: json.count)
+        var level = 0, quoted = false, escaped = false
+        for byte in json {
+            var kept = level <= depth
+            switch (quoted, Unicode.Scalar(byte)) {
+            case (true, _) where escaped: escaped = false
+            case (true, "\\"): escaped = true
+            case (_, "\""): quoted.toggle()
+            case (false, "["), (false, "{"):
+                level += 1
+                kept = level <= depth + 1
+            case (false, "]"), (false, "}"):
+                kept = level <= depth + 1
+                level -= 1
+            default: break
+            }
+            if kept { out.append(byte) }
+        }
+        return out
+    }
+
+    /// the innermost frames that group one crash across reports and builds: eight outside Artemis as
+    /// binary+offset, each run of Artemis's own (every build moves them) as its bare name. a sampled
+    /// tree (hang, CPU, disk writes) starts outermost: its heaviest path, read from the leaf
+    static func innermostFrames(_ payload: Any, sampled: Bool) -> [String] {
         let tree = (payload as? [String: Any])?["callStackTree"] as? [String: Any]
         let stacks = tree?["callStacks"] as? [[String: Any]] ?? []
-        let thread = stacks.first { $0["threadAttributed"] as? Bool == true } ?? stacks.first
+        func samples(_ frame: [String: Any]) -> Int { frame["sampleCount"] as? Int ?? 0 }
+        func roots(_ stack: [String: Any]) -> [[String: Any]] { stack["callStackRootFrames"] as? [[String: Any]] ?? [] }
+        func next(_ frames: [[String: Any]]) -> [String: Any]? {
+            sampled ? frames.max { samples($0) < samples($1) } : frames.first
+        }
+        let thread = stacks.first { $0["threadAttributed"] as? Bool == true }
+            ?? (sampled
+                ? stacks.max { roots($0).map(samples).reduce(0, +) < roots($1).map(samples).reduce(0, +) }
+                : stacks.first)
+        var path: [[String: Any]] = []
+        var frame = thread.flatMap { next(roots($0)) }
+        while let current = frame {
+            path.append(current)
+            frame = next(current["subFrames"] as? [[String: Any]] ?? [])
+        }
+        if sampled { path.reverse() }
         let app = ProcessInfo.processInfo.processName
-        var frame = (thread?["callStackRootFrames"] as? [[String: Any]])?.first
         var out: [String] = []
-        while let current = frame, out.count(where: { $0 != app }) < 8 {
+        for current in path where out.count(where: { $0 != app }) < 8 {
             let binary = current["binaryName"] as? String ?? "?"
             if !binary.hasPrefix(app) {
                 out.append("\(binary)+\(current["offsetIntoBinaryTextSegment"] ?? 0)")
             } else if out.last != app {
                 out.append(app)
             }
-            frame = (current["subFrames"] as? [[String: Any]])?.first
         }
         return out
     }
@@ -454,23 +536,33 @@ nonisolated final class CrashCatcher: NSObject, MXMetricManagerSubscriber, @unch
 
     func didReceive(_ payloads: [MXDiagnosticPayload]) {
         let crashes: [MXDiagnostic] = payloads.flatMap { $0.crashDiagnostics ?? [] }
-        let others: [MXDiagnostic] = payloads.flatMap {
+        // a payload covers a stretch of time: one that began before reports were turned on may hold older ones
+        let recent = Reports.onSince.map { on in payloads.filter { $0.timeStampBegin >= on } } ?? payloads
+        let others: [MXDiagnostic] = recent.flatMap {
             ($0.hangDiagnostics ?? []) as [MXDiagnostic] + ($0.cpuExceptionDiagnostics ?? [])
                 + ($0.diskWriteExceptionDiagnostics ?? [])
         }
+        var storedCrash = false
         for diagnostic in crashes + others {
             guard let entry = Reports.crashEntry(diagnostic) else { continue }
-            Reports.enqueue(
-                entry, in: Reports.pendingCrashes, cap: 5, expendable: !(diagnostic is MXCrashDiagnostic))
+            let isCrash = diagnostic is MXCrashDiagnostic
+            Reports.enqueue(entry, in: Reports.pendingCrashes, cap: 5, expendable: !isCrash)
+            storedCrash = storedCrash || isCrash
         }
         if Reports.isEnabled {
             Task { await Reports.sendCrashes(automatic: true) }
-        } else if !crashes.isEmpty {
+        } else if storedCrash {
             // once the launch's first window is up
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(3))
-                Reports.askAboutCrash()
+                Reports.askCrash()
             }
         }
+    }
+
+    override func observeValue(
+        forKeyPath _: String?, of _: Any?, change _: [NSKeyValueChangeKey: Any]?, context _: UnsafeMutableRawPointer?
+    ) {
+        Reports.noteSwitch()
     }
 }

@@ -20,6 +20,15 @@ nonisolated enum BlockingKind: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    /// heads this kind's hosts in the page's list of blocked requests
+    var blockedTitle: String {
+        switch self {
+        case .trackers: "Trackers"
+        case .ads: "Ads"
+        case .cookies: "Cookie banners and clutter"
+        }
+    }
+
     var icon: String {
         switch self {
         case .trackers: "eye.slash"
@@ -70,29 +79,30 @@ final class ContentBlocker {
     /// the lists with a switch of their own. `annoyances` holds everything `cookies` does
     static let catalog: [Blocklist] = [
         Blocklist(
-            id: "cookies", name: "Hide Cookie Banners",
+            id: "cookies", name: "Hide cookie banners",
             detail: "Hides cookie banners and consent walls. Your cookie choices stay unanswered.",
             url: URL(string: "https://secure.fanboy.co.nz/fanboy-cookiemonster.txt")!, kind: .cookies),
         Blocklist(
-            id: "annoyances", name: "Hide Page Clutter",
+            id: "annoyances", name: "Hide page clutter",
             detail: "Hides newsletter pop-ups, share buttons and notification prompts. Includes cookie banners.",
             url: URL(string: "https://easylist.to/easylist/fanboy-annoyance.txt")!, kind: .cookies),
     ]
 
-    /// never blocked: `isAdult` reads it to keep these hosts out of history
-    private static let adultList = Blocklist(
+    /// never blocked: `isAdult` reads it to keep these hosts out of history. a self-test swaps in its own
+    static var adultList = Blocklist(
         id: "nsfw", name: "HaGeZi NSFW", detail: "",
         url: URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/nsfw.txt")!)
     static let adultKey = "adultSitesOutOfHistory"
 
     static let enabledKey = "contentBlockingEnabledV1"
+    private static let heldOutKey = "contentBlockingHeldOut"
     /// identifiers of the compiled lists in WebKit's store, and their rule counts, which launch
     /// installs without converting the lists again
     private static let compiledIdentifiersKey = "contentBlockingCompiledIDs"
     private static let compiledStatsKey = "contentBlockingCompiledStats"
     private static let compileLogKey = "contentBlockingCompiles"
-    /// what last switched the subscribed set: a switch, a site or an incognito choice
-    @ObservationIgnored private var resubscribedBy = "switch"
+    /// what switched the subscribed set since the last update began: a switch, a site or an incognito choice
+    @ObservationIgnored private var resubscribedBy: String?
     /// fingerprint of the converter and `siteFixes` the compiled list was built with; a mismatch
     /// forces a rebuild
     private static let compiledFixesKey = "contentBlockingCompiledFixes"
@@ -117,9 +127,14 @@ final class ContentBlocker {
         didSet {
             guard oldValue != isEnabled else { return }
             UserDefaults.standard.set(isEnabled, forKey: Self.enabledKey)
+            heldOut = []
+            UserDefaults.standard.removeObject(forKey: Self.heldOutKey)
             resubscribe("switch")
         }
     }
+
+    /// the kind whose list was switched off when each list had its own switch: off until `isEnabled` next changes
+    private(set) var heldOut: Set<BlockingKind>
 
     var keepsAdultSitesOutOfHistory: Bool {
         didSet {
@@ -137,6 +152,12 @@ final class ContentBlocker {
     private(set) var siteChoices: [String: [BlockingKind: Bool]]
     /// incognito choices, which never reach disk and are read before `siteChoices`
     private var ephemeralChoices: [String: [BlockingKind: Bool]] = [:]
+
+    private static let sitesOffKey = "siteBlockingOffV1"
+    /// sites with every kind off, kept apart from the choices they go back to
+    private(set) var sitesOff: Set<String>
+    /// incognito's answers, never on disk: true is off, false is on where `sitesOff` has the site
+    private var ephemeralOff: [String: Bool] = [:]
 
     var isActive: Bool { !enabledLists.isEmpty }
 
@@ -159,7 +180,19 @@ final class ContentBlocker {
 
     private init() {
         let defaults = UserDefaults.standard
-        isEnabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
+        var on = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
+        // `Addons.migrate` sets this mark only after this init
+        if on, !defaults.bool(forKey: Addons.migratedKey) {
+            let off = Set(Self.adLists.filter { defaults.object(forKey: $0.enabledKey) as? Bool == false }.map(\.kind))
+            if off == [.ads, .trackers] {
+                on = false
+                defaults.set(false, forKey: Self.enabledKey)
+            } else if !off.isEmpty {
+                defaults.set(off.map(\.rawValue), forKey: Self.heldOutKey)
+            }
+        }
+        isEnabled = on
+        heldOut = Set((defaults.stringArray(forKey: Self.heldOutKey) ?? []).compactMap(BlockingKind.init))
         keepsAdultSitesOutOfHistory = defaults.bool(forKey: Self.adultKey)
         // the social list had a switch of its own; `annoyances` holds all of it
         if defaults.bool(forKey: "blocklist.social.enabled") {
@@ -167,6 +200,7 @@ final class ContentBlocker {
             defaults.removeObject(forKey: "blocklist.social.enabled")
         }
         switchedOn = Set(Self.catalog.filter { defaults.bool(forKey: $0.enabledKey) }.map(\.id))
+        sitesOff = Set(defaults.stringArray(forKey: Self.sitesOffKey) ?? [])
         siteChoices = (defaults.dictionary(forKey: Self.siteChoicesKey) as? [String: [String: Bool]] ?? [:])
             .mapValues { Dictionary(uniqueKeysWithValues: $0.compactMap { k, v in BlockingKind(rawValue: k).map { ($0, v) } }) }
         try? FileManager.default.createDirectory(
@@ -189,14 +223,15 @@ final class ContentBlocker {
         } ?? "never"
         let dropped = droppedCount > 0 ? ", \(droppedCount.formatted()) unsupported filters skipped" : ""
         let over = overCeilingCount > 0 ? ", \(overCeilingCount.formatted()) rules over WebKit's limit left out" : ""
-        return "\(ruleCount.formatted()) rules active, updated \(updated)\(dropped)\(over)."
+        let held = heldOut.first.map { " \($0 == .ads ? "Ads" : "Trackers") still load, as you chose before: turn blocking off and on to block them." } ?? ""
+        return "\(ruleCount.formatted()) rules active, updated \(updated)\(dropped)\(over).\(held)"
     }
 
     /// the global switches' lists, plus the lists of any kind a site turned on for itself
     private var enabledLists: [Blocklist] {
         let extras = Self.catalog.filter(isOn)
         let banners = extras.count > 1 ? extras.filter { $0.id == "annoyances" } : extras
-        return Self.adLists.filter { isEnabled || anySiteTurnsOn($0.kind) }
+        return Self.adLists.filter { blocksGlobally($0.kind) || anySiteTurnsOn($0.kind) }
             + (banners.isEmpty && anySiteTurnsOn(.cookies) ? [Self.catalog[0]] : banners)
     }
 
@@ -207,16 +242,50 @@ final class ContentBlocker {
     // MARK: - Per-site choices
 
     func blocksGlobally(_ kind: BlockingKind) -> Bool {
-        kind == .cookies ? !switchedOn.isEmpty : isEnabled
+        kind == .cookies ? !switchedOn.isEmpty : isEnabled && !heldOut.contains(kind)
     }
 
+    /// the registrable domain, or the one blog on a host that gives each its own subdomain, which the
+    /// system's public suffix list doesn't split
     nonisolated static func site(of host: String) -> String {
-        let host = host.lowercased()
-        return PasswordStore.registrableDomain(host) ?? host
+        let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard let site = PasswordStore.registrableDomain(host) else { return host }
+        guard site.hasPrefix("blogspot.") || ["substack.com", "tumblr.com", "wordpress.com"].contains(site),
+            let blog = host.dropLast(site.count + 1).split(separator: ".").last, blog != "www"
+        else { return site }
+        return "\(blog).\(site)"
+    }
+
+    /// switched off whole, whatever its own choices say
+    func isOff(on host: String, ephemeral: Bool) -> Bool {
+        let site = Self.site(of: host)
+        return (ephemeral ? ephemeralOff[site] : nil) ?? sitesOff.contains(site)
+    }
+
+    func blocksAnything(on host: String, ephemeral: Bool) -> Bool {
+        BlockingKind.allCases.contains { blocks($0, on: host, ephemeral: ephemeral) }
+    }
+
+    /// off leaves the site's own choices as they were. on, where nothing would block, turns on trackers and ads
+    func setBlocksAnything(_ on: Bool, on host: String, ephemeral: Bool) {
+        let site = Self.site(of: host)
+        if ephemeral {
+            ephemeralOff[site] = on == sitesOff.contains(site) ? !on : nil
+        } else {
+            if on { sitesOff.remove(site) } else { sitesOff.insert(site) }
+            saveSitesOff()
+        }
+        guard on, !blocksAnything(on: host, ephemeral: ephemeral) else { return }
+        for kind in [BlockingKind.trackers, .ads] { setBlocks(kind, true, on: host, ephemeral: ephemeral) }
+    }
+
+    private func saveSitesOff() {
+        UserDefaults.standard.set(sitesOff.sorted(), forKey: Self.sitesOffKey)
     }
 
     func blocks(_ kind: BlockingKind, on host: String, ephemeral: Bool) -> Bool {
         let site = Self.site(of: host)
+        guard !isOff(on: host, ephemeral: ephemeral) else { return false }
         return (ephemeral ? ephemeralChoices[site]?[kind] : nil) ?? siteChoices[site]?[kind] ?? blocksGlobally(kind)
     }
 
@@ -239,7 +308,9 @@ final class ContentBlocker {
         let before = enabledLists
         siteChoices[site] = nil
         ephemeralChoices[site] = nil
+        ephemeralOff[site] = nil
         saveSiteChoices()
+        if sitesOff.remove(site) != nil { saveSitesOff() }
         if enabledLists != before { resubscribe("site") }
     }
 
@@ -247,6 +318,7 @@ final class ContentBlocker {
     func forgetEphemeral() {
         let before = enabledLists
         ephemeralChoices = [:]
+        ephemeralOff = [:]
         if enabledLists != before { resubscribe("incognito") }
     }
 
@@ -321,7 +393,36 @@ final class ContentBlocker {
     /// is this page on the adult list, while the switch that keeps those out of history is on?
     func isAdult(_ url: URL) -> Bool { keepsAdultSitesOutOfHistory && Self.lists(url, in: adultHosts) }
 
-    @ObservationIgnored private var adultHosts: Set<String> = []
+    /// the switch is on and no copy of its list has loaded, so visits wait in memory
+    var awaitsAdultList: Bool { keepsAdultSitesOutOfHistory && !hasAdultList }
+    private var hasAdultList = false
+
+    @ObservationIgnored private var adultHosts: Set<String> = [] {
+        didSet {
+            hasAdultList = !adultHosts.isEmpty
+            guard hasAdultList else { return }
+            let held = heldVisits
+            heldVisits = []
+            for visit in held where !Self.lists(visit.url, in: adultHosts) { visit.record() }
+        }
+    }
+
+    /// made while `awaitsAdultList`; dropped if the switch goes off first, and at quit
+    @ObservationIgnored private var heldVisits: [(url: URL, record: () -> Void)] = []
+    @ObservationIgnored private var adultAskedAgain = Date.distantPast
+
+    /// runs `record` unless `url` is listed. while the list is awaited it waits, asking the host
+    /// again at most every 30 s
+    func unlessAdult(_ url: URL, record: @escaping () -> Void) {
+        guard awaitsAdultList else {
+            if !isAdult(url) { record() }
+            return
+        }
+        heldVisits.append((url, record))
+        guard Date().timeIntervalSince(adultAskedAgain) > 30 else { return }
+        adultAskedAgain = Date()
+        Task { await serialized { await self.loadAdultHosts() } }
+    }
 
     private static func lists(_ url: URL, in hosts: Set<String>) -> Bool {
         guard !hosts.isEmpty, var host = url.host()?.lowercased() else { return false }
@@ -333,9 +434,16 @@ final class ContentBlocker {
         return false
     }
 
-    /// empty while the switch is off; otherwise from the cache, or the network once that is stale
+    /// empty while the switch is off; otherwise any cached copy at once, however old, then the
+    /// network's once that is stale
     private func loadAdultHosts() async {
-        guard keepsAdultSitesOutOfHistory else { return adultHosts = [] }
+        guard keepsAdultSitesOutOfHistory else {
+            heldVisits = []
+            return adultHosts = []
+        }
+        if adultHosts.isEmpty, let copy = try? String(contentsOf: cacheURL(Self.adultList), encoding: .utf8) {
+            adultHosts = await Task.detached { FilterConverter.blockedHosts(in: copy) }.value
+        }
         guard adultHosts.isEmpty || !isFresh(Self.adultList) else { return }
         guard let (text, isNew) = await fetch(Self.adultList, force: false), isNew || adultHosts.isEmpty else { return }
         adultHosts = await Task.detached { FilterConverter.blockedHosts(in: text) }.value
@@ -419,7 +527,11 @@ final class ContentBlocker {
         } else {
             for ucc in SharedWebContent.all { for list in installed { ucc.add(list) } }
         }
+        earlyLookup = nil
         rulesSettled = true
+        #if ARTEMIS_LAB
+            Bench.markOnce("rules settled")
+        #endif
         await loadAdultHosts()
         // a self-test or lab launch asks no host: a record that needs the lists fetches them
         guard isActive, !AppStorageLocation.isTestRun else { return }
@@ -467,6 +579,8 @@ final class ContentBlocker {
         isUpdating = true
         lastError = nil
         defer { isUpdating = false }
+        let switched = resubscribedBy
+        resubscribedBy = nil
         guard !enabledLists.isEmpty else { return await removeLists(reloadTabs: reloadTabs) }
 
         var sources: [BlockingKind: Sources] = [:]
@@ -486,7 +600,7 @@ final class ContentBlocker {
         lastUpdated = enabledLists.compactMap(checked).max()
         let resubscribed = UserDefaults.standard.object(forKey: Self.compiledIdentifiersKey) == nil
         guard changed || installed.isEmpty || resubscribed else { return }
-        await install(sources, reloadTabs: reloadTabs, cause: resubscribed ? resubscribedBy : changed ? "update" : "nothing installed")
+        await install(sources, reloadTabs: reloadTabs, cause: resubscribed ? switched ?? "switch" : changed ? "update" : "nothing installed")
     }
 
     /// one kind's filter lists, and the host list whose pages it blocks whole
@@ -590,7 +704,8 @@ final class ContentBlocker {
         ruleCount = converted.ruleCount
         droppedCount = converted.droppedCount
         overCeilingCount = converted.overCeilingCount
-        UserDefaults.standard.set(compiled.map(\.identifier), forKey: Self.compiledIdentifiersKey)
+        // a set switched while this one compiled stays unrecorded, so the update waiting behind it installs
+        if resubscribedBy == nil { UserDefaults.standard.set(compiled.map(\.identifier), forKey: Self.compiledIdentifiersKey) }
         UserDefaults.standard.set(Self.fixesFingerprint, forKey: Self.compiledFixesKey)
         UserDefaults.standard.set(
             [converted.ruleCount, converted.droppedCount, converted.overCeilingCount], forKey: Self.compiledStatsKey)
@@ -641,6 +756,9 @@ final class ContentBlocker {
         guard let list = await compile(starter.json, .ads) else { return }
         replaceInstalled(with: [list])
         rulesSettled = true
+        #if ARTEMIS_LAB
+            Bench.markOnce("rules settled")
+        #endif
         ruleCount = starter.ruleCount
     }
 
@@ -648,17 +766,17 @@ final class ContentBlocker {
     /// false if any is missing, in which case the caller rebuilds from source
     @discardableResult
     func installPreviouslyCompiled() async -> Bool {
+        guard let (identifiers, store) = Self.previouslyCompiled() else { return false }
         let defaults = UserDefaults.standard
-        guard let identifiers = defaults.array(forKey: Self.compiledIdentifiersKey) as? [String],
-            !identifiers.isEmpty, let store = WKContentRuleListStore.default(),
-            defaults.string(forKey: Self.compiledFixesKey) == Self.fixesFingerprint
-        else { return false }
 
         let together = PerfFlags.startsLaunchPageEarly, cache = trackerHostsCache, readsEarly = together && trackerHosts.isEmpty
         async let early: Set<String> = readsEarly ? Self.readTrackerHosts(cache) : []
         var lists: [WKContentRuleList] = []
         if together {
-            guard let found = await Self.lookUp(identifiers, in: store) else { return false }
+            let prefetched = earlyLookup?.identifiers == identifiers ? earlyLookup?.task : nil
+            earlyLookup = nil
+            let found = if let prefetched { await prefetched.value } else { await Self.lookUp(identifiers, in: store) }
+            guard let found else { return false }
             lists = found
         } else {
             for identifier in identifiers {
@@ -670,6 +788,9 @@ final class ContentBlocker {
 
         replaceInstalled(with: lists)
         rulesSettled = true
+        #if ARTEMIS_LAB
+            Bench.markOnce("rules settled")
+        #endif
         if let stats = defaults.array(forKey: Self.compiledStatsKey) as? [Int], stats.count == 3 {
             ruleCount = stats[0]
             droppedCount = stats[1]
@@ -680,9 +801,31 @@ final class ContentBlocker {
         return true
     }
 
+    private static func previouslyCompiled() -> ([String], WKContentRuleListStore)? {
+        let defaults = UserDefaults.standard
+        guard let identifiers = defaults.array(forKey: compiledIdentifiersKey) as? [String],
+            !identifiers.isEmpty, let store = WKContentRuleListStore.default(),
+            defaults.string(forKey: compiledFixesKey) == fixesFingerprint
+        else { return nil }
+        return (identifiers, store)
+    }
+
+    @ObservationIgnored private var earlyLookup: (identifiers: [String], task: Task<[WKContentRuleList]?, Never>)?
+
+    /// asks the store for the last build's lists at once, so they are found while launch still holds the main thread
+    func lookUpEarly() {
+        guard earlyLookup == nil, installed.isEmpty, isActive, PerfFlags.startsLaunchPageEarly, PerfFlags.looksUpRulesEarly,
+            let (identifiers, store) = Self.previouslyCompiled()
+        else { return }
+        earlyLookup = (identifiers, Task.immediate { await Self.lookUp(identifiers, in: store) })
+    }
+
     /// every list, asked for all at once and returned in order; nil if any is missing
     private static func lookUp(_ identifiers: [String], in store: WKContentRuleListStore) async -> [WKContentRuleList]? {
-        await withCheckedContinuation { done in
+        #if ARTEMIS_LAB
+            lookUps += 1
+        #endif
+        return await withCheckedContinuation { done in
             var found = [WKContentRuleList?](repeating: nil, count: identifiers.count), left = identifiers.count
             for (i, identifier) in identifiers.enumerated() {
                 store.lookUpContentRuleList(forIdentifier: identifier) { list, _ in
@@ -693,6 +836,20 @@ final class ContentBlocker {
             }
         }
     }
+
+    #if ARTEMIS_LAB
+        private static var lookUps = 0
+
+        /// as a later launch: nothing installed, the early lookup asked, then the install; the store lookups it took
+        func reinstallsLikeLaunchForTesting() async -> (reused: Bool, prefetched: Bool, lookUps: Int) {
+            replaceInstalled(with: [])
+            let before = Self.lookUps
+            lookUpEarly()
+            let prefetched = earlyLookup != nil
+            let reused = await installPreviouslyCompiled()
+            return (reused, prefetched, Self.lookUps - before)
+        }
+    #endif
 
     /// no list subscribed: nothing blocks, not even the starter list
     private func removeLists(reloadTabs: Bool) async {
@@ -768,6 +925,11 @@ final class ContentBlocker {
     }
 
     private static func prefix(_ kind: BlockingKind) -> String { "artemis-block-\(kind.rawValue)-" }
+
+    /// nil for a list that isn't ours, as an extension's
+    static func kind(ofList identifier: String) -> BlockingKind? {
+        BlockingKind.allCases.first { identifier.hasPrefix(prefix($0)) }
+    }
 
     static func identifier(of json: String, _ kind: BlockingKind) -> String { prefix(kind) + digest(json) }
 

@@ -16,10 +16,10 @@ nonisolated enum SpanAnswer {
     /// seconds in `3h 20m`, `2 hours and 30 minutes`, `1h30`, `1:30:00`, and how many units it named; nil unless all of it is a duration
     private static func seconds(_ text: some StringProtocol) -> (total: Double, pieces: Int)? {
         let typed = text.trimmingCharacters(in: .whitespaces)
-        if let match = typed.wholeMatch(of: clocked), let h = Double(match.1), let m = Double(match.2), let s = Double(match.3), m < 60, s < 60 {
+        if let match = typed.wholeMatch(of: clocked), let h = Double(match.1), let m = Double(match.2), let s = Double(match.3), h < 1e11, m < 60, s < 60 {
             return (h * 3600 + m * 60 + s, 3)
         }
-        if let match = typed.wholeMatch(of: short), let h = Double(match.1), let m = Double(match.2), m < 60 { return (h * 3600 + m * 60, 2) }
+        if let match = typed.wholeMatch(of: short), let h = Double(match.1), let m = Double(match.2), h < 1e11, m < 60 { return (h * 3600 + m * 60, 2) }
         var (total, pieces, left) = (0.0, 0, typed.replacing(" and ", with: " ").replacing(",", with: "")[...])
         while let match = left.prefixMatch(of: piece), let amount = Double(match.1), let size = sizes[match.2] {
             (total, pieces) = (total + amount * size, pieces + 1)
@@ -37,8 +37,7 @@ nonisolated enum SpanAnswer {
 
     static func answer(_ text: String, now: Date, zone: TimeZone) -> Answer? {
         guard text.contains(where: \.isNumber) || text.contains("days ") else { return nil }
-        var calendar = Calendar.current
-        calendar.timeZone = zone
+        let calendar = Answer.calendar(in: zone)
         return sum(text) ?? moved(text, now: now, calendar: calendar) ?? working(text, today: calendar.startOfDay(for: now), calendar: calendar)
     }
 
@@ -94,7 +93,7 @@ nonisolated enum SpanAnswer {
             ? "Today"
             : days == 1
                 ? "Tomorrow"
-                : days == -1 ? "Yesterday" : at.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: calendar.timeZone).weekday(.wide).day().month(.wide))
+                : days == -1 ? "Yesterday" : at.formatted(Answer.date(in: calendar.timeZone).weekday(.wide).day().month(.wide))
         var answer = Answer(id: "time", title: title, caption: day, art: .symbol("clock"), action: .copy(title), leads: found.leads)
         answer.parts = [Answer.Part(value: day)]
         return answer
@@ -121,12 +120,18 @@ nonisolated enum SpanAnswer {
             return answer
         }
         func long(_ date: Date) -> String {
-            date.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: calendar.timeZone).weekday(.wide).day().month(.wide).year())
+            date.formatted(Answer.date(in: calendar.timeZone).weekday(.wide).day().month(.wide).year())
+        }
+        /// working days among the `days` days after `date`; any seven in a row hold the same number
+        func worked(_ days: Int, after date: Date) -> Int {
+            (0..<days).count { !calendar.isDateInWeekend(calendar.date(byAdding: .day, value: $0 + 1, to: date) ?? date) }
         }
         if let amount {
             guard 1...10000 ~= amount, ["from", "after", "before"].contains(relation), let start = day(rest, future: nil) else { return nil }
-            var (at, left) = (start, amount)
-            while left > 0, let next = calendar.date(byAdding: .day, value: relation == "before" ? -1 : 1, to: at) {
+            let (step, week) = (relation == "before" ? -1 : 1, max(worked(7, after: start), 1))
+            let weeks = (amount - 1) / week
+            var (at, left) = (calendar.date(byAdding: .day, value: step * 7 * weeks, to: start) ?? start, amount - weeks * week)
+            while left > 0, let next = calendar.date(byAdding: .day, value: step, to: at) {
                 at = next
                 if !calendar.isDateInWeekend(at) { left -= 1 }
             }
@@ -143,7 +148,7 @@ nonisolated enum SpanAnswer {
             ends = (from, today)
         }
         guard let ends, let span = calendar.dateComponents([.day], from: ends.0, to: ends.1).day, span <= 40000 else { return nil }
-        let count = (1...max(span, 1)).filter { span > 0 && !calendar.isDateInWeekend(calendar.date(byAdding: .day, value: $0, to: ends.0) ?? ends.0) }.count
+        let count = span / 7 * worked(7, after: ends.0) + worked(span % 7, after: ends.0)
         return row(
             "\(Answer.number(Double(count))) working day\(count == 1 ? "" : "s")",
             relation == "between" ? "\(long(ends.0)) to \(long(ends.1))" : long(ends.0 == today ? ends.1 : ends.0))

@@ -306,6 +306,7 @@ extension Webmail {
     /// Proton signs its API with the session's `AUTH-<uid>` cookie and that uid as a header; an
     /// expired access token refreshes once from the `REFRESH-<uid>` cookie
     private static func proton(page: URL, tab id: UUID, in profile: UUID) async throws(LiveFailure) -> LiveOutcome {
+        guard !ProfileStore.isDeleted(profile) else { throw .refused }
         let uids = protonSessions(in: await ProfileStore.dataStore(for: profile).httpCookieStore.allCookies())
         guard !uids.isEmpty else { return .needsSignIn }
         // the open page's storage names the session its /u/<n> account signed in with

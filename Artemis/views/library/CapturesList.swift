@@ -14,8 +14,10 @@ struct CapturesList: View {
     /// nil until the folders have been read
     @State private var files: [CaptureFile]?
 
+    private var unlocked: [CaptureFile]? { files.map(CaptureSpaces.unlocked) }
+
     private var visible: [CaptureFile] {
-        (files ?? []).filter { file in
+        (unlocked ?? []).filter { file in
             query.isEmpty
                 || [file.url.lastPathComponent, file.source?.host() ?? ""].contains { $0.localizedCaseInsensitiveContains(query) }
         }
@@ -23,7 +25,7 @@ struct CapturesList: View {
 
     var body: some View {
         Group {
-            if files?.isEmpty == true {
+            if unlocked?.isEmpty == true {
                 LibraryEmptyState(title: "No captures yet", detail: "Press ⇧⌘2 on any page to take one.")
             } else if files != nil, visible.isEmpty {
                 LibraryEmptyState(title: "No captures match", detail: "Try a different search.")
@@ -40,7 +42,7 @@ struct CapturesList: View {
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible())], spacing: 8) {
                                 ForEach(captures) { capture in
                                     CaptureTile(capture: capture) {
-                                        if let source = capture.source { tabManager.newTab(url: source) }
+                                        if let source = capture.source { tabManager.openFromLibrary(source) }
                                     }
                                 }
                             }
@@ -74,7 +76,7 @@ private struct CaptureTile: View {
         Addons.capture?.show(capture.url, source: capture.source, isScreenshot: capture.isScreenshot)
     }
 
-    private func trash() { try? FileManager.default.trashItem(at: capture.url, resultingItemURL: nil) }
+    private func trash() { FileNotice.trash(capture.url) }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
@@ -115,6 +117,11 @@ private struct CaptureTile: View {
         .animation(Motion.hover, value: isHovering)
         .animation(Motion.fade, value: thumbnail == nil)
         .onHover { isHovering = $0 }
+        .focusable(interactions: .activate)
+        .onKeyPress(keys: [.return, .space]) { _ in
+            edit()
+            return .handled
+        }
         .onTapGesture { edit() }
         .onDrag { NSItemProvider(contentsOf: capture.url) ?? NSItemProvider() }
         .accessibilityElement(children: .ignore)

@@ -144,7 +144,7 @@ extension SelfTest {
         let target = LoginTarget(frame: nil, origin: "http://127.0.0.1:\(served.port)", focused: true)
         await PasswordAutofill.shared.fill(username: "", password: "x", into: target, in: tab)
         let marked = tab.holdsAgentFill
-        tab.holdsAgentFill = false
+        tab.labForgetFills()
         record(
             "agent parity: native input opens no saved-login offer and moves through no secret field, and any fill in a tab an agent touched hides it",
             !pwClick.failed && !offered && arrow.failed && !markedBefore && marked, "\(pwClick.text) offered \(offered) | \(arrow.text) | \(markedBefore) → \(marked)")
@@ -165,7 +165,7 @@ extension SelfTest {
         let frameValue = await framePassword()
         record(
             "agent parity: native keys other than Tab and Escape never reach a field in another site's frame",
-            frameKey.failed && frameValue == "kept", "\(frameKey.text) | \(frameValue ?? "nil")")
+            frameKey.failed && frameValue == "kept" && !tab.isBare, "\(frameKey.text) | \(frameValue ?? "nil")")
 
         _ = try? await tab.webView.evaluateJavaScript(
             "document.body.insertAdjacentHTML('beforeend', '<input id=cc autocomplete=cc-number value=4111111111111111>'); 0")
@@ -174,7 +174,7 @@ extension SelfTest {
         _ = try? await tab.webView.evaluateJavaScript("document.getElementById('cc').remove(); 0")
         record(
             "agent parity: an outside agent gets no screenshot or PDF of a page showing a card number",
-            cardShot.failed && cardPDF.failed && cardShot.text.contains("picture"), "\(cardShot.text) | \(cardPDF.text)")
+            cardShot.failed && cardPDF.failed && cardShot.text.contains("picture") && !tab.isBare, "\(cardShot.text) | \(cardPDF.text)")
 
         let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 80), styleMask: [.titled], backing: .buffered, defer: false)
         let outside = NSTextView(frame: other.contentLayoutRect)
@@ -312,6 +312,11 @@ extension SelfTest {
             !saved.failed && !pdf.failed && quarantined && clash.failed && kept && escape.failed
                 && !disk.fileExists(atPath: files.deletingLastPathComponent().appendingPathComponent("escape.pdf").path),
             "\(saved.text) | \(pdf.text) | q \(quarantined) | \(clash.text) kept \(kept) | \(escape.text)")
+
+        let cut = await agentCall(fd, "screenshot", ["tab": id, "save": "cut\u{0}.png"])
+        record(
+            "agent observe: a save name with a control character in it is refused, not cut short there",
+            cut.failed && cut.text.contains("plain file name") && !disk.fileExists(atPath: files.appendingPathComponent("cut").path), cut.text)
     }
 }
 #endif

@@ -4,10 +4,10 @@
 import Foundation
 import SQLite3
 
-/// A Gecko profile's session as spaces, favourites and archive: Firefox's windows, Zen's spaces
-/// and Floorp's workspaces.
+/// A Gecko profile's session as spaces, favourites and archive: Firefox's windows, Zen's spaces,
+/// Floorp's and Hilal's workspaces, Arcla's spaces, Swell's sidebar and Ressac's session.
 nonisolated enum GeckoSession {
-    enum Flavour { case firefox, zen, floorp }
+    enum Flavour { case firefox, zen, floorp, waterfox, sval, hilal, arcla, swell, ressac }
 
     struct Container {
         var name: String
@@ -19,18 +19,33 @@ nonisolated enum GeckoSession {
         var spaces: [Int: [ImportedSpace]] = [:]
         var favourites: [Int: [ImportedTab]] = [:]
         var archive: [ImportedArchive] = []
-        /// public identities only
         var containers: [Int: Container] = [:]
         /// what was there but couldn't be read, as the sheet names it
         var unreadable: [String] = []
+        /// tabs Waterfox's tree tabs hang under another; they land flat
+        var branches = 0
+        /// in place of Places, for a browser that keeps its bookmarks elsewhere
+        var bookmarks: [ImportedItem]? = nil
+        /// what the browser keeps that no reader brings, as the sheet names it
+        var left: [String] = []
+        /// in place of Places, with its page count
+        var history: (source: HistorySource, count: Int)? = nil
     }
 
     /// `namespace` prefixes every space key; `theme` is a CSS colour for spaces that bring none of their own
     static func layout(_ flavour: Flavour, folder: URL, name: String, namespace: String, theme: String?) -> Layout {
-        var layout = Layout(containers: containers(folder))
-        let saved = session(folder)
+        var layout = Layout(containers: containers(folder, flavour))
+        let secret = privateContainers(folder, flavour)
+        let saved = session(folder).map { (json: unveiled($0.json, secret) as? [String: Any] ?? [:], date: $0.date) }
         let windows = (saved?.json["windows"] as? [[String: Any]] ?? []).filter {
             !flag($0["isPrivate"]) && !flag($0["isPopup"])
+        }
+        // TreeTabsStore.sys.mjs: each window's tree, a JSON string of {id, parent: tab index or null}
+        layout.branches = windows.reduce(0) { total, window in
+            let tree = ((window["extData"] as? [String: Any])?["treeTabs:tree-structure"] as? String).flatMap {
+                (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [[String: Any]]
+            }
+            return total + (tree ?? []).filter { $0["parent"] is Int }.count
         }
         let prefs = (try? String(contentsOf: folder.appending(path: "prefs.js"), encoding: .utf8)) ?? ""
         let separate = pref("zen.workspaces.separate-essentials", in: prefs) != "false"
@@ -43,20 +58,33 @@ nonisolated enum GeckoSession {
                 ownSession
                     || zenLegacy(folder.appending(path: "places.sqlite"), windows, namespace, separate, &layout, &names)
             case .floorp: floorp(folder, prefs: prefs, windows, namespace, &layout, &names)
-            case .firefox: false
+            case .sval: sval(folder, namespace: namespace, into: &layout)
+            case .hilal: hilal(prefs, windows, namespace, &layout, &names)
+            case .arcla: arcla(folder, prefs, windows, namespace, &layout, &names)
+            case .swell: swell(folder, namespace: namespace, into: &layout)
+            case .ressac: ressac(folder, namespace: namespace, into: &layout)
+            case .firefox, .waterfox: false
             }
         if !handled { firefox(windows, name: name, namespace, &layout) }
         if saved == nil, sessionFiles.contains(where: { ChromiumData.modified(folder.appending(path: $0)) != nil }) {
             layout.unreadable.append(ownSession ? "archived tabs" : "tabs")
         }
 
+        let shelf = flavour == .floorp ? floorpArchive(folder, secret) : []
         if let saved {
-            layout.archive = archive(saved.json, saved: saved.date) { tab in
-                ((tab["zenWorkspace"] as? String) ?? (tab["floorpWorkspaceId"] as? String).map(bare))
-                    .flatMap { names[$0] } ?? name
+            // archiving a Floorp workspace also leaves its tabs among the closed ones
+            let shelved = Set(shelf.map { "\($0.workspace) \($0.archived.url)" })
+            let workspace = { (tab: [String: Any]) in (tab["floorpWorkspaceId"] as? String).map(bare) }
+            layout.archive += archive(
+                saved.json, saved: saved.date,
+                shelved: { tab in workspace(tab).map { shelved.contains("\($0) \(page(tab)?.url ?? "")") } ?? false }
+            ) { tab in
+                ((tab["zenWorkspace"] as? String) ?? workspace(tab)
+                    ?? (tab["extData"] as? [String: Any])?["hilalWorkspace"] as? String
+                    ?? (tab["extData"] as? [String: Any])?["arcla-space"] as? String).flatMap { names[$0] } ?? name
             }
         }
-        if flavour == .floorp { layout.archive += floorpArchive(folder) }
+        layout.archive += shelf.map(\.archived)
 
         let paint = color(theme).map { [$0] } ?? []
         layout.spaces = layout.spaces.compactMapValues { spaces in
@@ -91,9 +119,9 @@ nonisolated enum GeckoSession {
         }
     }
 
-    /// each window's tabs in the space `route` names, in tab order: groups become today folders, splits stay whole
+    /// each window's tabs in the space `route` names, in tab order: groups become folders, splits stay whole
     private static func windowSpaces(
-        _ windows: [[String: Any]], route: ([String: Any]) -> String
+        _ windows: [[String: Any]], pinnedFolders: Bool = false, route: ([String: Any]) -> String
     ) -> [String: (pinned: [ImportedItem], today: [ImportedItem])] {
         var out: [String: (pinned: [ImportedItem], today: [ImportedItem])] = [:]
         for window in windows {
@@ -122,7 +150,7 @@ nonisolated enum GeckoSession {
                 }
             }
             for (key, tabs) in Dictionary(grouping: window["tabs"] as? [[String: Any]] ?? [], by: route) {
-                out[key, default: ([], [])].pinned += items(tabs.filter { flag($0["pinned"]) }, folders: false)
+                out[key, default: ([], [])].pinned += items(tabs.filter { flag($0["pinned"]) }, folders: pinnedFolders)
                 out[key, default: ([], [])].today += items(tabs.filter { !flag($0["pinned"]) }, folders: true)
             }
         }
@@ -133,7 +161,7 @@ nonisolated enum GeckoSession {
 
     /// closed tabs, closed and saved groups, closed windows, and a last session whose restore was deferred
     private static func archive(
-        _ session: [String: Any], saved: Date, space: ([String: Any]) -> String
+        _ session: [String: Any], saved: Date, shelved: ([String: Any]) -> Bool, space: ([String: Any]) -> String
     ) -> [ImportedArchive] {
         var out: [ImportedArchive] = []
         func add(_ state: Any?, at time: Any?, title: Any? = nil) {
@@ -146,6 +174,7 @@ nonisolated enum GeckoSession {
         // a `removeAfterRestore` entry copies a tab listed elsewhere
         func closed(_ entries: Any?, group: [String: Any]? = nil) {
             for entry in entries as? [[String: Any]] ?? [] where !flag(entry["removeAfterRestore"]) {
+                if let state = entry["state"] as? [String: Any], shelved(state) { continue }
                 add(entry["state"], at: entry["closedAt"] ?? group?["closedAt"], title: entry["title"])
             }
         }
@@ -449,6 +478,144 @@ nonisolated enum GeckoSession {
         return zenSymbols[String((icon.split(separator: "/").last ?? "").dropLast(4))]
     }
 
+    // MARK: - Hilal
+
+    /// HilalWorkspaces.js: `hilal.workspaces.data` lists the workspaces, each in a container of its own;
+    /// a tab belongs to its `extData.hilalWorkspace`, else its container's workspace, else the active one
+    private static func hilal(
+        _ prefs: String, _ windows: [[String: Any]], _ namespace: String, _ layout: inout Layout,
+        _ names: inout [String: String]
+    ) -> Bool {
+        let list = pref("hilal.workspaces.data", in: prefs).flatMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [[String: Any]]
+        }
+        let workspaces = (list ?? []).compactMap { raw in (raw["id"] as? String).map { (id: $0, raw: raw) } }
+        guard pref("hilal.workspaces.enabled", in: prefs) != "false", let first = workspaces.first?.id else { return false }
+        let ids = Set(workspaces.map(\.id))
+        let active = pref("hilal.workspaces.active", in: prefs).flatMap { ids.contains($0) ? $0 : nil } ?? first
+        let owner = Dictionary(
+            workspaces.compactMap { w in (w.raw["containerId"] as? Int).flatMap { $0 > 0 ? ($0, w.id) : nil } },
+            uniquingKeysWith: { first, _ in first })
+        // an inactive workspace's pinned tabs are saved unpinned and marked
+        let windows = windows.map { window in
+            var window = window
+            window["tabs"] = (window["tabs"] as? [[String: Any]] ?? []).map { tab in
+                var tab = tab
+                if flag((tab["extData"] as? [String: Any])?["hilalWorkspacePinned"]) { tab["pinned"] = true }
+                return tab
+            }
+            return window
+        }
+        let routed = windowSpaces(windows) { tab in
+            ((tab["extData"] as? [String: Any])?["hilalWorkspace"] as? String).flatMap { ids.contains($0) ? $0 : nil }
+                ?? (tab["userContextId"] as? Int).flatMap { owner[$0] } ?? active
+        }
+        let shared = pref("hilal.workspaces.pinned.public", in: prefs) != "false"
+        let paints = [
+            "blue": "#37adff", "turquoise": "#00c79a", "green": "#51cd00", "yellow": "#ffcb00", "orange": "#ff9f00",
+            "red": "#ff613d", "pink": "#ff4bda", "purple": "#af51f5",
+        ]
+        for (id, raw) in workspaces {
+            let n = raw["containerId"] as? Int ?? 0
+            let home = layout.containers[n] == nil ? 0 : n
+            let name = text(raw["name"]) ?? "Hilal"
+            names[id] = name
+            if home != 0 { layout.containers[home]?.name = name }
+            let pins = routed[id]?.pinned ?? []
+            if shared {
+                layout.favourites[home, default: []] += pins.flatMap { item -> [ImportedTab] in
+                    switch item {
+                    case .tab(let tab): [tab]
+                    case .split(let tabs, _): tabs
+                    case .folder: []
+                    }
+                }
+            }
+            layout.spaces[home, default: []].append(
+                ImportedSpace(
+                    id: Importers.stableID(namespace + "hilal/" + id), name: name, icon: text(raw["emoji"]),
+                    colors: color(paints[raw["color"] as? String ?? ""]).map { [$0] } ?? [],
+                    pinned: shared ? [] : pins, today: routed[id]?.today ?? []))
+        }
+        return true
+    }
+
+    // MARK: - Arcla
+
+    /// Arcla's spaces (arcla.js loadSpaces): its pinned rows and folders sit above the divider, and Firefox's own
+    /// pinned tabs are its favourites, one row per container
+    private static func arcla(
+        _ folder: URL, _ prefs: String, _ windows: [[String: Any]], _ namespace: String, _ layout: inout Layout,
+        _ names: inout [String: String]
+    ) -> Bool {
+        let list = pref("arcla.spaces", in: prefs).flatMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [[String: Any]]
+        }
+        let spaces = (list ?? []).compactMap { raw in text(raw["id"]).map { (id: $0, raw: raw) } }
+        guard let first = spaces.first?.id else { return false }
+        let ids = Set(spaces.map(\.id))
+        let known = { (id: Any?) in text(id).flatMap { ids.contains($0) ? $0 : nil } }
+        let fallback = known(pref("arcla.activeSpace", in: prefs)) ?? first
+        let containers = Set(layout.containers.keys)
+        let home = { (n: Int) in containers.contains(n) ? n : 0 }
+        var favourites: [Int: [ImportedTab]] = [:]
+        let windows = windows.map { window in
+            let active = known((window["extData"] as? [String: Any])?["arcla-active-space"]) ?? fallback
+            var window = window
+            window["tabs"] = (window["tabs"] as? [[String: Any]] ?? []).compactMap { raw -> [String: Any]? in
+                let marks = raw["extData"] as? [String: Any] ?? [:]
+                if flag(raw["pinned"]) {
+                    if let favourite = tab(raw) { favourites[home(raw["userContextId"] as? Int ?? 0), default: []].append(favourite) }
+                    return nil
+                }
+                var raw = raw
+                // a blank placeholder, also what keeps an empty folder, stays pageless so only its folder comes across
+                if marks["arcla-placeholder"] as? String == "1" { raw["entries"] = [] }
+                raw["arclaSpace"] = known(marks["arcla-space"]) ?? active
+                raw["pinned"] = marks["arcla-pinned"] as? String == "1" || raw["groupId"] is String
+                return raw
+            }
+            return window
+        }
+        for (n, tabs) in favourites { layout.favourites[n, default: []] += tabs }
+        let routed = windowSpaces(windows, pinnedFolders: true) { $0["arclaSpace"] as? String ?? fallback }
+        let presets: [String: (h: Double, s: Double)] = [
+            "lavender": (258, 72), "rose": (336, 78), "peach": (16, 88), "sand": (42, 72), "mint": (152, 46),
+            "sky": (204, 78), "ocean": (228, 74), "graphite": (230, 7),
+        ]
+        for (id, raw) in spaces {
+            let name = text(raw["name"]) ?? "Space"
+            names[id] = name
+            // a space on a Firefox theme paints from its palette, else from its colour's swatch
+            let palette = (raw["theme"] as? [String: Any])?["palette"] as? [String: Any] ?? [:]
+            let themed: [RGBA] = [palette["bg1"], palette["bg2"]].compactMap { color($0 as? String) }
+            let preset = presets[raw["color"] as? String ?? ""] ?? (h: 258, s: 72)
+            let swatch: [RGBA] = [
+                Importers.hsl(preset.h, saturation: preset.s / 100, lightness: 0.8),
+                Importers.hsl(preset.h + 26, saturation: preset.s / 100, lightness: 0.7),
+            ]
+            layout.spaces[home(raw["container"] as? Int ?? 0), default: []].append(
+                ImportedSpace(
+                    id: Importers.stableID(namespace + "arcla/" + id), name: name,
+                    icon: text(raw["icon"]).flatMap { $0.isEmojiIcon ? $0 : nil }, colors: themed.isEmpty ? swatch : themed,
+                    pinned: routed[id]?.pinned ?? [], today: routed[id]?.today ?? []))
+        }
+        let shelf = folder.appending(path: "arcla-archive.jsonlz4")
+        if let data = try? Data(contentsOf: shelf) {
+            guard let entries = SQLiteCopy.mozLz4(data).flatMap({ (try? JSONSerialization.jsonObject(with: $0)) as? [[String: Any]] }) else {
+                layout.unreadable.append("archived tabs")
+                return true
+            }
+            layout.archive += entries.compactMap { entry in
+                guard let url = text(entry["url"]), let at = date(entry["at"]) else { return nil }
+                return ImportedArchive(
+                    url: url, title: entry["title"] as? String ?? "", archivedAt: at,
+                    spaceName: text(entry["space"]).flatMap { names[$0] } ?? text(entry["spaceName"]) ?? "Arcla")
+            }
+        }
+        return true
+    }
+
     // MARK: - Floorp
 
     /// Floorp's workspaces as spaces, every tab routed by `floorpWorkspaceId`; false when it keeps none
@@ -515,23 +682,28 @@ nonisolated enum GeckoSession {
     }
 
     /// `workspaces/archive/*.json`, one snapshot of an archived workspace each
-    private static func floorpArchive(_ folder: URL) -> [ImportedArchive] {
+    private static func floorpArchive(_ folder: URL, _ secret: Set<Int>) -> [(workspace: String, archived: ImportedArchive)] {
         let files = (try? FileManager.default.contentsOfDirectory(
             at: folder.appending(path: "workspaces/archive"), includingPropertiesForKeys: nil)) ?? []
         return files.filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            .flatMap { file -> [ImportedArchive] in
+            .flatMap { file -> [(workspace: String, archived: ImportedArchive)] in
                 guard let data = try? Data(contentsOf: file),
                     let snapshot = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["snapshot"]
                         as? [String: Any]
                 else { return [] }
-                let space = text((snapshot["workspace"] as? [String: Any])?["name"]) ?? "Floorp"
+                let workspace = snapshot["workspace"] as? [String: Any]
+                let space = text(workspace?["name"]) ?? "Floorp"
+                let id = (workspace?["workspaceId"] as? String).map(bare) ?? ""
                 let captured = date(snapshot["capturedAt"]) ?? ChromiumData.modified(file) ?? Date()
-                return (snapshot["tabs"] as? [[String: Any]] ?? []).compactMap { tab in
+                return (unveiled(snapshot["tabs"] ?? [], secret) as? [[String: Any]] ?? []).compactMap { tab in
                     let current = (tab["state"] as? [String: Any]).flatMap(page)
                     guard let url = text(tab["url"]) ?? current?.url else { return nil }
-                    return ImportedArchive(
-                        url: url, title: text(tab["title"]) ?? current?.title ?? "", archivedAt: captured,
-                        spaceName: space)
+                    return (
+                        id,
+                        ImportedArchive(
+                            url: url, title: text(tab["title"]) ?? current?.title ?? "", archivedAt: captured,
+                            spaceName: space)
+                    )
                 }
             }
     }
@@ -572,27 +744,54 @@ nonisolated enum GeckoSession {
     }
 
     /// `containers.json`'s public identities; the others are Firefox's own
-    private static func containers(_ folder: URL) -> [Int: Container] {
+    private static func containers(_ folder: URL, _ flavour: Flavour) -> [Int: Container] {
         guard let data = try? Data(contentsOf: folder.appending(path: "containers.json")),
             let identities = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["identities"]
                 as? [[String: Any]]
         else { return [:] }
         var out: [Int: Container] = [:]
-        // Waterfox's private tabs live in a public "Private" container it empties at every start
-        for identity in identities where flag(identity["public"]) && !(identity["name"] as? String == "Private" && identity["icon"] as? String == "fingerprint") {
+        for identity in identities where flag(identity["public"]) && !isPrivate(identity, flavour) {
             guard let n = identity["userContextId"] as? Int, n > 0 else { continue }
-            let label = ((identity["l10nId"] ?? identity["l10nID"]) as? String ?? "").lowercased()
-            let name =
-                text(identity["name"]) ?? ["Personal", "Work", "Banking", "Shopping"].first {
-                    label.contains($0.lowercased())
-                } ?? "Container \(n)"
+            let label = ((identity["l10nId"] ?? identity["l10nID"]) as? String)?.lowercased()
+            let defaults = ["Personal", "Work", "Banking", "Shopping"]
+            // from version 8 a default container has no l10nId; default n is user context n
+            let shipped =
+                label.map { label in defaults.first { label.contains($0.lowercased()) } ?? "Container \(n)" }
+                ?? (defaults.indices.contains(n - 1) ? defaults[n - 1] : "Container \(n)")
+            let name = text(identity["name"]) ?? shipped
             out[n] = Container(name: name, icon: (identity["icon"] as? String).flatMap { floorpSymbols[$0] })
         }
         return out
     }
 
+    /// Floorp's marked container (private-container-identity.patch); Waterfox's is the one named "Private" (PrivateTab.sys.mjs)
+    private static func isPrivate(_ identity: [String: Any], _ flavour: Flavour) -> Bool {
+        identity["floorpPrivateContainer"] as? Bool == true || (flavour == .waterfox && identity["name"] as? String == "Private")
+    }
+
+    private static func privateContainers(_ folder: URL, _ flavour: Flavour) -> Set<Int> {
+        let identities = (try? Data(contentsOf: folder.appending(path: "containers.json")))
+            .flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }?["identities"] as? [[String: Any]] ?? []
+        return Set(identities.compactMap { flag($0["public"]) && isPrivate($0, flavour) ? $0["userContextId"] as? Int : nil })
+    }
+
+    /// `value` without private tabs: those Floorp marks or Gecko flags `isPrivate`, and those in a private container;
+    /// Floorp drops them only when it restores, so the file can still hold them
+    private static func unveiled(_ value: Any, _ secret: Set<Int>) -> Any {
+        func hidden(_ item: Any?) -> Bool {
+            guard let tab = item as? [String: Any] else { return false }
+            return flag(tab["floorpDisableHistory"]) || flag(tab["isPrivate"]) || (tab["userContextId"] as? Int).map(secret.contains) == true
+                || hidden(tab["state"])
+        }
+        if let list = value as? [Any] { return list.filter { !hidden($0) }.map { unveiled($0, secret) } }
+        guard var object = value as? [String: Any] else { return value }
+        // a tab's back-forward `entries` hold no tabs
+        for (key, item) in object where key != "entries" { object[key] = unveiled(item, secret) }
+        return object
+    }
+
     /// a `user_pref` value from prefs.js: a string literal unescaped, anything else as written
-    private static func pref(_ name: String, in prefs: String) -> String? {
+    static func pref(_ name: String, in prefs: String) -> String? {
         guard let start = prefs.range(of: "user_pref(\"\(name)\", ")?.upperBound else { return nil }
         let rest = prefs[start...]
         guard rest.first == "\"" else { return rest.prefix { $0 != ")" }.trimmingCharacters(in: .whitespaces) }
@@ -680,7 +879,7 @@ nonisolated enum GeckoSession {
     }
 
     /// `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb()` or `rgba()`, as sRGB
-    private static func color(_ css: String?) -> RGBA? {
+    static func color(_ css: String?) -> RGBA? {
         guard let css = css?.trimmingCharacters(in: .whitespaces).lowercased() else { return nil }
         if css.hasPrefix("#") {
             var hex = String(css.dropFirst())
@@ -700,7 +899,7 @@ nonisolated enum GeckoSession {
     }
 
     /// true for JSON `true` and for the string "true"
-    private static func flag(_ value: Any?) -> Bool { value as? Bool == true || value as? String == "true" }
+    static func flag(_ value: Any?) -> Bool { value as? Bool == true || value as? String == "true" }
 
     /// a non-empty string
     private static func text(_ value: Any?) -> String? { (value as? String).flatMap { $0.isEmpty ? nil : $0 } }

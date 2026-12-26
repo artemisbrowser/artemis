@@ -41,8 +41,6 @@
 	<string>Artemis asks before letting a website use your microphone, and remembers your answer per site.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>Artemis asks before letting a website see your location, and remembers your answer per site.</string>
-	<key>NSAppleEventsUsageDescription</key>
-	<string>Artemis reads your spaces and tabs from Yab when you import them.</string>
 	<!-- Draws the Dock tile while Artemis is quit, so a pinned tile shows the
 	     chosen app icon instead of the Dock's cached one. -->
 	<key>NSDockTilePlugIn</key>

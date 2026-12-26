@@ -58,6 +58,15 @@ enum Bench {
         return snapshot
     }
 
+    // MARK: - Hot-path spans
+
+    /// wall time from a check's entry to its decision, by name; nil unless a self-test collects
+    static var spans: [String: [Duration]]?
+
+    static func span(_ name: String, since start: ContinuousClock.Instant) {
+        spans?[name, default: []].append(.now - start)
+    }
+
     // MARK: - Process metrics
 
     /// user + system CPU seconds this process has burned so far
@@ -289,27 +298,30 @@ enum Bench {
         "https://www.rust-lang.org/", "https://developer.apple.com/documentation/webkit",
     ]
 
-    /// physical footprint of this process and every process it is responsible for (WebKit's
-    /// content, network and GPU processes), in MB, and how many processes that is
-    private static func familyFootprint() -> (total: Double, app: Double, processes: Int) {
+    /// this process and every process it is responsible for (WebKit's content, network and GPU processes),
+    /// each with its physical footprint in MB; empty when the system can't say
+    nonisolated static func family() -> [(pid: pid_t, mb: Double)] {
         typealias Responsible = @convention(c) (pid_t) -> pid_t
-        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid")
-        else { return (footprintMB(), footprintMB(), 1) }
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else { return [] }
         let responsible = unsafeBitCast(symbol, to: Responsible.self)
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
         let me = getpid()
-        var total = 0.0, processes = 0
-        for pid in pids.prefix(max(count, 0)) where pid > 0 && (pid == me || responsible(pid) == me) {
+        return pids.prefix(max(count, 0)).compactMap { pid in
+            guard pid > 0, pid == me || responsible(pid) == me else { return nil }
             var usage = rusage_info_v4()
             let result = withUnsafeMutablePointer(to: &usage) {
                 $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
             }
-            guard result == 0 else { continue }
-            total += Double(usage.ri_phys_footprint) / 1_048_576
-            processes += 1
+            return result == 0 ? (pid, Double(usage.ri_phys_footprint) / 1_048_576) : nil
         }
-        return (total, footprintMB(), processes)
+    }
+
+    /// physical footprint of `family()` in MB, this process's alone, and how many processes that is
+    private static func familyFootprint() -> (total: Double, app: Double, processes: Int) {
+        let members = family()
+        guard !members.isEmpty else { return (footprintMB(), footprintMB(), 1) }
+        return (members.reduce(0) { $0 + $1.mb }, footprintMB(), members.count)
     }
 
     /// ARTEMIS_BENCH=1 ARTEMIS_BENCH_LOOP=sleep: 36 live sites over three spaces, used over the last
@@ -320,6 +332,7 @@ enum Bench {
                 name: "Bench\($0)", icon: "gauge", appearance: SpacePreset.all[$0].appearance, profileID: Profile.defaultID)
         }
         manager.selectSpace(bench)
+        manager.isCommandBarVisible = false
         var tabs: [BrowserTab] = []
         for (index, site) in sleepSites.enumerated() {
             let tab = manager.newTab(url: URL(string: site), select: false, in: spaces[index % 3])
@@ -502,6 +515,22 @@ enum Bench {
         ProcessInfo.processInfo.environment["ARTEMIS_BENCH"] == "launch"
     }
 
+    /// the main run loop's awake stretches from `ArtemisApp.init` on, under `ARTEMIS_BENCH=launch`
+    static let launchBusy = { let meter = BusyMeter(); meter.spans = []; return meter }()
+
+    /// each awake stretch over 2 ms that began before `paint` (ms since exec), longest first, with the marks inside it
+    private static func launchSpans(before paint: Double) -> [String] {
+        let offset = processStartInterval() - CACurrentMediaTime()
+        let taken = markLock.withLock { marks }
+        let spans = (launchBusy.spans ?? []).map { (($0.0 + offset) * 1000, $0.1 * 1000) }.filter { $0.0 < paint && $0.1 > 2 }
+        return ["", "main-thread stretches before first paint (ms since exec, length, marks inside)", String(repeating: "-", count: 40)]
+            + spans.sorted { $0.1 > $1.1 }.map { start, length in
+                let inside = taken.filter { $0.1 * 1000 >= start && $0.1 * 1000 <= start + length }
+                    .map { "\($0.0) @\(String(format: "%.0f", $0.1 * 1000 - start))" }.joined(separator: "; ")
+                return String(format: "%8.0f  %7.1f  ", start, length) + inside
+            }
+    }
+
     static func reportLaunch() async {
         // lets the first frame reach the screen rather than merely be scheduled
         try? await Task.sleep(for: .milliseconds(50))
@@ -526,7 +555,10 @@ enum Bench {
                 format: "%8.0f  (+%6.0f)  %@", at * 1000, (at - last) * 1000, name as NSString))
             last = at
         }
-        if let paint = await BenchFrames.firstPaintLine() { lines.insert(paint, at: 3) }
+        if let paint = await BenchFrames.firstPaintLine() {
+            lines.insert(paint.line, at: 3)
+            if let at = paint.ms { lines += launchSpans(before: at) }
+        }
         markLock.lock()
         let later = marks.filter { $0.1 > last }.sorted { $0.1 < $1.1 }
         markLock.unlock()
@@ -534,8 +566,23 @@ enum Bench {
             lines.append(String(format: "%8.0f  (+%6.0f)  %@", at * 1000, (at - last) * 1000, name as NSString))
             last = at
         }
+        let all = markLock.withLock { marks }
+        if let made = all.first(where: { $0.0 == "first web view made" })?.1,
+            let settled = all.first(where: { $0.0 == "rules settled" })?.1 {
+            let wait = max(0, settled - made) * 1000
+            lines.append(String(format: "launch page's rule wait: %.1f ms (budget 5) %@", wait, wait <= 5 ? "PASS" : "FAIL"))
+        }
+        if let asked = all.first(where: { $0.0 == "first page load asked" })?.1,
+            let commit = all.first(where: { $0.0 == "first commit" })?.1 {
+            let took = (commit - asked) * 1000
+            lines.append(String(format: "launch page's load to commit: %.1f ms (budget 100) %@", took, took <= 100 ? "PASS" : "FAIL"))
+        }
         try? await Task.sleep(for: .seconds(max(0, elapsed + 10 - processStartInterval())))
         lines.insert("web views made: \(madeAtWindow) at window, \(BrowserTab.webViewsMade) 10 s later", at: 4)
+        try? await Task.sleep(for: .seconds(max(0, 30 - processStartInterval())))
+        let family = familyFootprint()
+        let asked = all.contains { $0.0 == "launch: spare web process asked" }
+        lines.append(String(format: "30 s after exec: %d processes, %.0f MB together, app %.0f MB; spare asked %@, still spare %@", family.processes, family.total, family.app, asked ? "yes" : "no", BrowserTab.holdsSpareProcess ? "yes" : "no"))
         flush()
         NSApp.terminate(nil)
     }
@@ -678,6 +725,8 @@ enum Bench {
         if ProcessInfo.processInfo.environment["ARTEMIS_BENCH_FILL"] == "glass" { look.fill = .glass }
         let bench = manager.createSpace(name: "Bench", icon: "gauge", appearance: look, profileID: Profile.defaultID)
         manager.selectSpace(bench)
+        // a created space opens the bar
+        manager.isCommandBarVisible = false
         try? await Task.sleep(for: .milliseconds(500))
 
         if ProcessInfo.processInfo.environment["ARTEMIS_BENCH_LOOP"] == "sleep" {
@@ -700,6 +749,20 @@ enum Bench {
         if let loop = ProcessInfo.processInfo.environment["ARTEMIS_BENCH_LOOP"] {
             let tabs = await openTabs(manager)
             let split = loop == "split" ? manager.createSplit(Array(tabs.prefix(2))) : nil
+            // ARTEMIS_BENCH_PANES=n: `cross` swipes between a page and an n-pane split, switching at the quarter page
+            var paged: Space?
+            if loop == "cross" {
+                let panes = Int(ProcessInfo.processInfo.environment["ARTEMIS_BENCH_PANES"] ?? "") ?? 2
+                _ = manager.createSplit(Array(tabs.prefix(max(panes, 2))))
+                let space = manager.createSpace(name: "Bench page", icon: "doc", appearance: look, profileID: Profile.defaultID)
+                manager.selectSpace(space)
+                manager.isCommandBarVisible = false
+                let tab = manager.newTab(select: false)
+                tab.webView.loadHTMLString(BenchPage.html(index: 0), baseURL: URL(string: "https://bench.artemis.example/page0"))
+                manager.selectedTabID = tab.id
+                paged = space
+                try? await Task.sleep(for: .seconds(2))
+            }
             try? await Task.sleep(for: .seconds(1))
             var newTabs: [BrowserTab] = []
             var widenRuns: [String: [WidenRun]] = [:]
@@ -789,6 +852,19 @@ enum Bench {
                             try? await Task.sleep(for: .milliseconds(8))
                         }
                         manager.selectSpace(i.isMultiple(of: 2) ? home : bench, animatePosition: false)
+                    case "cross":
+                        guard let paged else { break }
+                        let to = i.isMultiple(of: 2) ? bench : paged
+                        let from = manager.spacePagePosition
+                        let target = Double(manager.spaces.firstIndex { $0.id == to.id } ?? 0)
+                        manager.swipeOrigin = manager.selectedSpaceID
+                        defer { manager.endSwipe() }
+                        for step in 1...24 {
+                            manager.spacePagePosition = from + (target - from) * Double(step) / 24
+                            manager.backdropPosition = manager.spacePagePosition
+                            if step == 6 { manager.selectSpace(to, animatePosition: false) }
+                            try? await Task.sleep(for: .milliseconds(8))
+                        }
                     // the switch alone, to the neighbour, with no motion
                     case "commit":
                         let at = bounce()
@@ -909,10 +985,11 @@ enum Bench {
                             try? await Task.sleep(for: .milliseconds(200))
                         }
                     case "library":
-                        withAnimation(Motion.panel) { manager.isLibraryOpen = !manager.isLibraryOpen }
+                        withAnimation(Motion.library) { manager.isLibraryOpen = !manager.isLibraryOpen }
                     // the Library held open, flipping between its three lists
                     case "libmode":
-                        manager.openLibrary([LibraryMode.archive, .downloads, .history][i % 3])
+                        let lists: [(LibraryMode, ArchiveKind?)] = [(.archive, .tabs), (.downloads, nil), (.archive, .history)]
+                        manager.openLibrary(lists[i % 3].0, showing: lists[i % 3].1)
                     // ⌘T, a beat to type, Enter: the bar closes as the page opens
                     case "newtab":
                         manager.requestNewTab()
@@ -948,6 +1025,7 @@ enum Bench {
                 lines.append(contentsOf: lockstepReport(stepStarts, counter.stamps ?? [], counter.shown))
             }
             Coverage.mark("loop-\(loop)")
+            lines.append("bar \(manager.isCommandBarVisible ? "open" : "closed") at the end")
             lines.append(String(
                 format: "main busy per step ms: %.2f  longest stall ms: %.1f  steps %d",
                 meter.busy * 1000 / Double(max(steps, 1)), meter.longest * 1000, steps))
@@ -1016,6 +1094,7 @@ enum Bench {
         let other = manager.createSpace(
             name: "Bench2", icon: "gauge", appearance: SpacePreset.all[2].appearance,
             profileID: Profile.defaultID)
+        manager.isCommandBarVisible = false
         other.selectedTab?.webView.loadHTMLString(
             BenchPage.html(index: 99), baseURL: URL(string: "https://bench.artemis.example/page99"))
         try? await Task.sleep(for: .seconds(3))
@@ -1064,6 +1143,7 @@ enum Bench {
             try? await Task.sleep(for: .seconds(10))
         }
 
+        lines.append("bar \(manager.isCommandBarVisible ? "open" : "closed") at the end")
         isCounting = false
         counter.stop()
 

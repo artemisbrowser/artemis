@@ -46,11 +46,35 @@ final class WebNotifications: NSObject, WKScriptMessageHandler, UNUserNotificati
         }
         let center = UNUserNotificationCenter.current()
         center.delegate = shared
-        center.setNotificationCategories([
-            UNNotificationCategory(
-                identifier: WebNotificationPage.category, actions: [], intentIdentifiers: [],
-                options: .customDismissAction)
-        ])
+        center.setNotificationCategories(shared.categories)
+    }
+
+    /// each extension's newest four button-title sets, each a category whose actions are `button-<index>`,
+    /// so one extension can push out only its own
+    private var buttonSets: [String: [[String]]] = [:]
+    private var categories: Set<UNNotificationCategory> {
+        Set([Self.category(WebNotificationPage.category, [])]
+            + buttonSets.flatMap { owner, sets in sets.map { Self.category(Self.identifier(owner, $0), $0) } })
+    }
+    private static func category(_ identifier: String, _ titles: [String]) -> UNNotificationCategory {
+        UNNotificationCategory(
+            identifier: identifier,
+            actions: titles.enumerated().map { UNNotificationAction(identifier: "button-\($0)", title: $1) },
+            intentIdentifiers: [], options: .customDismissAction)
+    }
+    /// titles hold no U+001F, so no two sets share an identifier
+    private static func identifier(_ owner: String, _ titles: [String]) -> String {
+        (["buttons", owner] + titles).joined(separator: "\u{1f}")
+    }
+
+    /// the category that shows the first two of `buttons` on the notifications of `owner`, an extension key
+    func category(showing buttons: [String], for owner: String) -> String {
+        let titles = buttons.prefix(2).map { String($0.filter { $0 != "\u{1f}" }.prefix(64)) }
+        if buttonSets[owner]?.last != titles {
+            buttonSets[owner] = Array(((buttonSets[owner] ?? []).filter { $0 != titles } + [titles]).suffix(4))
+            UNUserNotificationCenter.current().setNotificationCategories(categories)
+        }
+        return Self.identifier(owner, titles)
     }
 
     /// the tab's document is gone: its notifications and one-off answer go with it
@@ -73,9 +97,14 @@ final class WebNotifications: NSObject, WKScriptMessageHandler, UNUserNotificati
         let frame = message.frameInfo
         guard frame.isMainFrame, let webView = message.webView,
             let body = message.body as? [String: Any], let type = body["type"] as? String,
-            let tab = webView.navigationDelegate as? BrowserTab, tab.webView === webView,
-            let manager = tab.manager
+            let tab = webView.navigationDelegate as? BrowserTab, tab.webView === webView
         else { return }
+        // a held page only hearing what it may do asks for nothing
+        if tab.isHeld {
+            if type != "hello" { _ = tab.refusesHeld() }
+            return
+        }
+        guard let manager = tab.manager else { return }
         let origin = frame.securityOrigin
         let site = SitePermissionStore.originString(origin)
         let isSecure =
@@ -106,7 +135,10 @@ final class WebNotifications: NSObject, WKScriptMessageHandler, UNUserNotificati
             else {
                 return reply(["type": "permission", "request": request], permission)
             }
+            let document = tab.committedAt
             manager.requestPermission([.notifications], origin: site, tab: tab) { answer in
+                // dropped as its page left: the main frame is now the next page's, which asked nothing
+                guard tab.committedAt == document else { return }
                 self.pageAnswers[tab.id] = (site, answer)
                 reply(["type": "permission", "request": request], answer == .allow ? "granted" : "denied")
             }
@@ -182,14 +214,15 @@ final class WebNotifications: NSObject, WKScriptMessageHandler, UNUserNotificati
         _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
     ) async {
         let identifier = response.notification.request.identifier
-        let clicked = response.actionIdentifier == UNNotificationDefaultActionIdentifier
-        await respond(to: identifier, clicked: clicked)
+        let action = response.actionIdentifier
+        let button = action.hasPrefix("button-") ? Int(action.dropFirst("button-".count)) : nil
+        await respond(to: identifier, clicked: action == UNNotificationDefaultActionIdentifier, button: button)
     }
 
     /// `identifier` is `<tab id>/<notification id>`; a dismissal fires `close`.
     /// A click reveals the tab in the window it answers to, waking it
-    func respond(to identifier: String, clicked: Bool) {
-        if ExtensionAPIBridge.shared.notificationResponded(identifier, clicked: clicked) { return }
+    func respond(to identifier: String, clicked: Bool, button: Int? = nil) {
+        if ExtensionAPIBridge.shared.notificationResponded(identifier, clicked: clicked, button: button) != nil { return }
         if PageWatcher.shared.respond(to: identifier, clicked: clicked) { return }
         let parts = identifier.split(separator: "/", maxSplits: 1).map(String.init)
         guard parts.count == 2, let tabID = UUID(uuidString: parts[0]),

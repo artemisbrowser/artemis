@@ -16,7 +16,7 @@ The standard shortcuts, menu by menu, as `Artemis/models/Shortcuts.swift` lists 
 | ⌘⇧K      | Clear Today's Tabs                                                     |
 | ⌥⌘N      | Open Anything… (also works while Artemis is in the background)         |
 | ⌘O       | Open File…                                                             |
-| ⌘⇧C      | Copy Page Link                                                         |
+| ⌘⇧C      | Copy Clean Link: the highlighted link, or the page's                   |
 | ⌥⌘⇧C     | Copy Page Link as Markdown                                             |
 | ⌘L       | Open Location…                                                         |
 | ⌘F       | Find…                                                                  |

@@ -142,7 +142,7 @@ extension SelfTest {
                 ("Feedback-writing", AnyView(FeedbackSheet(draft: writing))), ("Feedback-sent", AnyView(FeedbackSheet(draft: sent))),
                 ("LiveFolder-github", AnyView(LiveFolderSheet(draft: LiveFolderDraft()))), ("LiveFolder-feed", AnyView(LiveFolderSheet(draft: feed))),
                 ("HomeIconCard", AnyView(HomeIconCard(manager: manager))), ("AddonOfferCard", AnyView(AddonOfferCard(manager: manager, id: .boosts))),
-                ("GiftCard", AnyView(GiftCard(manager: manager))),
+                ("GiftCard", AnyView(GiftCard(manager: manager))), ("ActiveCountCard", AnyView(ActiveCountCard(manager: manager))),
                 ("Switchers", AnyView(VStack(alignment: .leading, spacing: 12) {
                     GlassSegments(title: "Section", selection: .constant(0), options: [(0, "Tabs"), (1, "Split View")], width: nil, height: 36)
                     GlassSegments(title: "Size", selection: .constant(0), options: [(0, "Large"), (1, "Compact")], width: nil)
@@ -169,7 +169,7 @@ extension SelfTest {
             }
             QuickLaunch.toggle()
             try? await Task.sleep(for: .seconds(1))
-            if let launcher = NSApp.windows.first(where: { $0 is NSPanel && $0.isKeyWindow }) {
+            if let launcher = QuickLaunch.panel, launcher.isVisible {
                 shoot(launcher, "QuickLaunch-\(dark ? "dark" : "light").png")
             }
             QuickLaunch.toggle()

@@ -17,11 +17,12 @@ final class Easels: ArtemisAddon, EaselService {
         let taken = Set(easels(in: folder).map(\.name))
         let name = taken.contains("Untitled Easel") ? (2...).lazy.map { "Untitled Easel \($0)" }.first { !taken.contains($0) }! : "Untitled Easel"
         let easel = EaselDocument(id: UUID().uuidString.lowercased(), folder: folder, file: EaselFile(name: name))
-        return easel.save() ? EaselInfo(id: easel.id, name: name, edited: Date()) : nil
+        return easel.create() ? EaselInfo(id: easel.id, name: name, edited: Date()) : nil
     }
 
     func easels(in folder: URL) -> [EaselInfo] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        EaselDocument.keepNames(of: Set(folders.map(\.lastPathComponent)), in: folder)
         return folders.compactMap { EaselDocument.info($0.lastPathComponent, in: folder) }.sorted { $0.edited > $1.edited }
     }
 
@@ -30,7 +31,11 @@ final class Easels: ArtemisAddon, EaselService {
     }
 
     func addLink(_ url: URL, to id: String, in folder: URL) -> Bool {
-        guard let easel = EaselDocument.open(id, in: folder), easel.items.count < EaselDocument.maxItems else { return false }
+        guard let easel = EaselDocument.open(id, in: folder) else { return false }
+        guard easel.items.count < EaselDocument.maxItems else {
+            EaselDocument.sayFull()
+            return false
+        }
         let at = below(easel)
         easel.change { $0.append(EaselCanvas.fitted(.link(url, title: nil, at: at))) }
         easel.endStep()
@@ -66,6 +71,7 @@ final class Easels: ArtemisAddon, EaselService {
     func delete(_ id: String, in folder: URL) {
         EaselDocument.forget(id, in: folder)
         try? FileManager.default.trashItem(at: folder.appendingPathComponent(id, isDirectory: true), resultingItemURL: nil)
+        NotificationCenter.default.post(name: EaselDocument.changed, object: nil)
     }
 
     func flushAll() { EaselDocument.flushAll() }

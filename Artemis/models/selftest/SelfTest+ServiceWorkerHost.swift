@@ -48,13 +48,20 @@ extension SelfTest {
             let hosts = ["localhost", "127.0.0.1"].sorted { a, _ in a == host }.map { "http://\($0):\(server.port)" }
             let tab = await open(hosts[0], hosts[1])
             defer { manager.close(tab) }
+            // a page on a third site, whose process ends while the worker is counted
+            let ending = WKWebView(frame: .zero, configuration: BrowserTab.defaultConfiguration())
+            ending.loadHTMLString("<title>ending</title>", baseURL: URL(string: "https://swhost-ending.example/"))
+            for _ in 0..<50 where ending.isLoading { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .milliseconds(300))
             let before = processes()
             let state = try? await tab.webView.callAsyncJavaScript(
                 "await navigator.serviceWorker.register('/sw.js'); await navigator.serviceWorker.ready; return 'ready'",
                 contentWorld: .page) as? String
+            // a process ending elsewhere only lowers the count, so the worker shows in the higher of the two
+            let ready = processes()
+            if ending.responds(to: Selector(("_close"))) { ending.perform(Selector(("_close"))) }
             try? await Task.sleep(for: .milliseconds(300))
-            let added = processes() - before
+            let added = max(ready, processes()) - before
             record(
                 "swhost: \(name): the page's service worker runs in its own process",
                 state == "ready" && added == 0 && tab.webView.url?.host() == host,
@@ -251,30 +258,68 @@ extension SelfTest {
         await blocker.waitForIdle()
     }
 
-    /// only looks hosts up: no adult page is loaded
+    /// against a stand-in list on loopback whose first ask fails: only looks hosts up, no page is loaded
     static func testAdultHistory() async {
         guard let manager = ExtensionManager.shared.tabManager else { return }
         let blocker = ContentBlocker.shared
-        let adult = URL(string: "https://www.pornhub.com/selftest")!
+        let earlier = URL(string: "https://adult.selftest.example/earlier")!
+        let adult = URL(string: "https://adult.selftest.example/page")!
         let plain = URL(string: "https://adult-control.selftest.example/")!
+        let asked = OSAllocatedUnfairLock(initialState: 0)
+        guard
+            let server = LiveLoopback(reply: { _, _ in
+                let first = asked.withLock { $0 += 1; return $0 == 1 }
+                let body = first ? "" : "||adult.selftest.example^\n"
+                return Data(
+                    "HTTP/1.1 \(first ? "503 Service Unavailable" : "200 OK")\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+            })
+        else { return record("adult sites: a loopback list server starts", false) }
+        let standard = ContentBlocker.adultList
+        ContentBlocker.adultList = Blocklist(
+            id: "selftestadult", name: "", detail: "", url: URL(string: "http://127.0.0.1:\(server.port)/nsfw.txt")!)
+        let copy = blocker.cacheURL(ContentBlocker.adultList)
+        try? FileManager.default.removeItem(at: copy)
         let tab = manager.newTab(url: nil, select: false)
+        defer {
+            server.close()
+            manager.history.forget { [earlier, adult, plain].contains($0.url) }
+            manager.close(tab)
+            ContentBlocker.adultList = standard
+            try? FileManager.default.removeItem(at: copy)
+            for key in ["etag", "expires"] { UserDefaults.standard.removeObject(forKey: "blocklist.selftestadult.\(key)") }
+        }
         let engine = CommandBarEngine(manager: manager)
         func kept(_ url: URL) -> Bool { manager.history.entries.contains { $0.url == url } }
         func listed() -> Bool {
-            engine.items(input: "", scope: .history, textHits: [], suggestions: []).contains { $0.url == adult }
-                || engine.items(input: "pornhub", scope: nil, textHits: [], suggestions: []).contains { $0.url == adult }
+            engine.items(input: "", scope: .history, textHits: [], suggestions: []).contains { $0.url == earlier }
+                || engine.items(input: "adult", scope: nil, textHits: [], suggestions: []).contains { $0.url == earlier }
+        }
+        func settled() async {
+            try? await Task.sleep(for: .milliseconds(100))
+            await blocker.waitForIdle()
         }
 
-        tab.onDidNavigate?(adult, "Before")
-        let savedWhileOff = kept(adult)
+        tab.onDidNavigate?(earlier, "Before")
+        let savedWhileOff = kept(earlier)
         blocker.keepsAdultSitesOutOfHistory = true
-        try? await Task.sleep(for: .milliseconds(100))
-        await blocker.waitForIdle()
+        await settled()
+        tab.onDidNavigate?(adult, "Waiting")
+        tab.onDidNavigate?(plain, "Waiting")
+        record(
+            "adult sites: while the list can't be had, a visit waits instead of landing in history",
+            !kept(adult) && !kept(plain) && blocker.awaitsAdultList,
+            "kept adult \(kept(adult)), other \(kept(plain)), list asked \(asked.withLock { $0 }), "
+                + "row says paused \(blocker.awaitsAdultList)")
+        await settled()
+        record(
+            "adult sites: once the list is in, the visits that waited land unless listed",
+            !kept(adult) && kept(plain) && !blocker.awaitsAdultList,
+            "kept adult \(kept(adult)), other \(kept(plain)), list asked \(asked.withLock { $0 })")
         record(
             "adult sites: an earlier visit stops being suggested once the switch is on",
-            savedWhileOff && !listed() && engine.autofill(for: "pornh") == nil,
-            "saved while off \(savedWhileOff), on the list \(blocker.isAdult(adult))")
-        manager.history.forget { $0.url == adult }
+            savedWhileOff && !listed() && engine.autofill(for: "adult.self") == nil,
+            "saved while off \(savedWhileOff), on the list \(blocker.isAdult(earlier))")
+        manager.history.forget { $0.url == plain }
         tab.onDidNavigate?(adult, "After")
         tab.onDidNavigate?(plain, "Control")
         record(
@@ -283,8 +328,6 @@ extension SelfTest {
         blocker.keepsAdultSitesOutOfHistory = false
         await blocker.waitForIdle()
         record("adult sites: with the switch off nothing is looked up", !blocker.isAdult(adult))
-        manager.history.forget { $0.url == plain }
-        manager.close(tab)
     }
 
     /// the refresh schedule, against a list of our own on loopback: when a host is asked, and with what

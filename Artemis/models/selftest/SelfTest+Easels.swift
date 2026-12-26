@@ -73,6 +73,7 @@ extension SelfTest {
                 manager.togglePin(made)
                 manager.close(made)
             }
+            for easel in Addons.easels?.easels(in: folder) ?? [] { dropEasel(easel.id, in: folder) }
             try? FileManager.default.removeItem(at: folder)
             manager.isSidebarCollapsed = collapsed
             window.setFrame(frame, display: true)
@@ -139,6 +140,7 @@ extension SelfTest {
         var made: [BrowserTab] = []
         defer {
             for tab in made { manager.close(tab) }
+            for easel in Addons.easels?.easels(in: folder) ?? [] { dropEasel(easel.id, in: folder) }
             try? FileManager.default.removeItem(at: folder)
         }
 
@@ -159,6 +161,14 @@ extension SelfTest {
             "easels: the command bar lists easel rows only once the add-on is added, as with Capture",
             without.isEmpty && rows().contains("new-easel"), "without \(without), with \(rows())")
         guard let service = Addons.easels else { return record("easels: the add-on is loaded", false) }
+        let pageTall = CGContext(
+            data: nil, width: 1000, height: 20_000, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
+        var pageSent: NSBitmapImageRep?
+        if let pageTall { pageSent = await BrowserTab.png(pageTall, side: EaselPages.maxSide, pixels: EaselPages.maxPixels).flatMap(NSBitmapImageRep.init(data:)) }
+        record(
+            "easels: a page-tall capture reaches the easel at its full side, \(EaselPages.maxSide) px",
+            pageSent?.pixelsWide == 819 && pageSent?.pixelsHigh == EaselPages.maxSide, "\(pageSent?.pixelsWide ?? 0)×\(pageSent?.pixelsHigh ?? 0)")
 
         let window = BrowserWindows.shared.window(of: manager)
         if let window {
@@ -408,6 +418,25 @@ extension SelfTest {
             let refused = !tests.drop(board, on: canvas, from: secret.webView)
             let landed = tests.drop(board, on: canvas, from: page.webView)
             record("easels: a drag from an incognito page doesn't land", refused && landed, "refused \(refused), a normal page's landed \(landed)")
+            // the call WebKit makes on its page as a drag begins, with no drag
+            let begins = NSSelectorFromString("_web_draggingSession:willBeginAtPoint:")
+            func begin(on view: WKWebView) {
+                guard let method = class_getMethodImplementation(WKWebView.self, begins), view.responds(to: begins) else { return }
+                typealias Begin = @convention(c) (WKWebView, Selector, NSDraggingSession?, NSPoint) -> Void
+                unsafeBitCast(method, to: Begin.self)(view, begins, nil, .zero)
+            }
+            let mark = EaselPages.incognitoDrag
+            begin(on: page.webView)
+            let quiet = EaselPages.incognitoDrag == mark
+            begin(on: secret.webView)
+            let kept = manager.dropLink(dropped, onRowOf: tab), marked = EaselPages.dropsFromIncognito
+            // another drag has been on the pasteboard since
+            EaselPages.incognitoDrag = EaselPages.incognitoDrag.map { $0 - 1 }
+            let later = manager.dropLink(dropped, onRowOf: tab)
+            record(
+                "easels: a link dragged from an incognito page isn't taken by an easel's row, and one dragged later is",
+                quiet && marked && !kept && later, "normal page unmarked \(quiet), marked \(marked), taken \(kept), later \(later)")
+            EaselPages.incognitoDrag = mark
             incognito.close(secret)
         } else {
             record("easels: a drag from an incognito page doesn't land", false, "no canvas")
@@ -741,7 +770,7 @@ extension SelfTest {
             "easels: a picture that unpacks past the size its ZIP states is left out, never unpacked",
             swellKinds == ["text"] && swelled?.leftOut == 1, "\(swellKinds), left out \(swelled?.leftOut ?? -1)")
         for easel in service.easels(in: folder) where !before.contains(easel.id) {
-            try? FileManager.default.removeItem(at: folder.appendingPathComponent(easel.id, isDirectory: true))
+            dropEasel(easel.id, in: folder)
         }
 
         // a real export, when one is placed here; only counts and kinds reach the log

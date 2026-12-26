@@ -47,7 +47,7 @@ extension SelfTest {
         func left() -> [String] { (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] }
         /// off, with a failure to show, nothing on disk and nothing still running
         func failedCleanly() -> Bool {
-            !addons.installed.contains(.boosts) && addons.failed.contains(.boosts) && addons.installing.isEmpty && left().isEmpty
+            !addons.installed.contains(.boosts) && addons.failed[.boosts] != nil && addons.installing.isEmpty && left().isEmpty
         }
         let (v1, v2, v3) = (Data("one".utf8), Data("two!".utf8), Data("three".utf8))
         var wrong = v1
@@ -64,14 +64,39 @@ extension SelfTest {
         await addons.install(.boosts)
         record(
             "addons: a file the server doesn't have (404) fails cleanly, says to check the connection, and the pick isn't kept",
-            failedCleanly() && !Addons.added.contains(.boosts) && !addons.refused.contains(.boosts)
+            failedCleanly() && !Addons.added.contains(.boosts) && addons.failed[.boosts] == .unreachable
                 && addons.failure(.boosts)?.contains("connection") == true)
         point(at: swapped)
         await addons.install(.boosts)
         record(
             "addons: a file of the right size whose hash doesn't match fails cleanly and says it didn't pass its check",
-            failedCleanly() && addons.refused.contains(.boosts) && addons.failure(.boosts)?.contains("check") == true,
+            failedCleanly() && addons.failed[.boosts] == .refused && addons.failure(.boosts)?.contains("check") == true,
             addons.failure(.boosts) ?? "no failure")
+        // a folder that takes no new file stands in for a disk that doesn't
+        point(at: server)
+        let files = FileManager.default
+        try? files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? files.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path)
+        await addons.install(.boosts)
+        try? files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        let why = addons.failure(.boosts) ?? "no failure"
+        record(
+            "addons: a file that can't be saved gives macOS's reason, not the connection, and leaves nothing",
+            !addons.installed.contains(.boosts) && !Addons.added.contains(.boosts) && left().isEmpty
+                && ["permission", "editor.js"].contains(where: why.contains) && !why.contains("connection"), why)
+        try? files.removeItem(at: folder)
+        record(
+            "addons: only a full disk is called one",
+            AddonDownload.Failure.unsaved(CocoaError(.fileWriteOutOfSpace)) == .unsaved("There isn't enough space to save it.")
+                && AddonDownload.Failure.unsaved(POSIXError(.ENOSPC)) == .unsaved("There isn't enough space to save it.")
+                && AddonDownload.Failure.unsaved(CocoaError(.fileWriteNoPermission)) != .unsaved("There isn't enough space to save it."))
+        let own = Addons.manifest[.boosts]
+        Addons.manifest[.boosts] = nil
+        await addons.install(.boosts)
+        record(
+            "addons: one with nothing to download yet says to check the connection, not that a check failed",
+            failedCleanly() && addons.failed[.boosts] == .unreachable, addons.failure(.boosts) ?? "no failure")
+        Addons.manifest[.boosts] = own
         point(at: cut)
         await addons.install(.boosts)
         record("addons: a download cut short fails cleanly", failedCleanly())
@@ -79,7 +104,7 @@ extension SelfTest {
         await addons.install(.boosts)
         record(
             "addons: with nothing answering (offline) the install fails cleanly as a connection failure",
-            failedCleanly() && !addons.refused.contains(.boosts))
+            failedCleanly() && addons.failed[.boosts] == .unreachable)
         point(at: slow)
         Addons.patience = .seconds(1)
         let began = Date()
@@ -108,6 +133,33 @@ extension SelfTest {
         }
         record("addons: a download larger than the cap is refused, declared or streamed", refusedByLength && streamOverflow)
 
+        var unserved = false
+        if let missing = LiveLoopback(reply: { _, _ in
+            Data("HTTP/1.1 404 Not Found\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".utf8) + Data(repeating: 0x61, count: 1024)
+        }) {
+            defer { missing.close() }
+            if case .failure(.unreachable) = await AddonDownload.load(
+                URL(string: "http://127.0.0.1:\(missing.port)/gone")!, cap: 16, within: .seconds(5))
+            {
+                unserved = true
+            }
+        }
+        record("addons: a 404 whose page is longer than the file counts as not served, never as a wrong file", unserved)
+
+        func bounced(to host: String) async -> Data? {
+            let target = "http://\(host):\(server.port)\(served(v1))"
+            guard let hop = LiveLoopback(reply: { _, _ in
+                Data("HTTP/1.1 302 Found\r\nLocation: \(target)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }) else { return nil }
+            defer { hop.close() }
+            return await AddonDownload.get(URL(string: "http://127.0.0.1:\(hop.port)/")!, cap: 64, within: .seconds(5))
+        }
+        // `localhost` answers too, but only 127.0.0.1 is allowed without HTTPS
+        let (kept, strayed) = (await bounced(to: "127.0.0.1"), await bounced(to: "localhost"))
+        record(
+            "addons: a redirect to another host is followed only where a download may start", kept == v1 && strayed == nil,
+            "allowed \(kept?.count ?? -1), elsewhere \(strayed?.count ?? -1)")
+
         let abandoned = Date()
         let fetching = Task { await AddonDownload.load(URL(string: "http://127.0.0.1:\(slow.port)\(served(v1))")!, cap: 64, within: .seconds(30)) }
         try? await Task.sleep(for: .milliseconds(300))
@@ -128,9 +180,10 @@ extension SelfTest {
                 && hooked == 1 && addons.failed.isEmpty && addons.installing.isEmpty && left().count == 1, "hooked \(hooked), \(left())")
 
         try? Data("onf".utf8).write(to: file(v1))
+        let settledChanged = await Addons.settled()
         record(
             "addons: a file changed on disk is refused when read, and at launch its add-on is off",
-            Addons.data(.boosts, "editor.js") == nil && !Addons.settled().contains(.boosts))
+            Addons.data(.boosts, "editor.js") == nil && !settledChanged.contains(.boosts))
         await addons.update()
         try? FileManager.default.createDirectory(at: folder.appending(path: "retired"), withIntermediateDirectories: true)
         record("addons: the next update puts the changed file right", addons.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == v1)
@@ -160,7 +213,7 @@ extension SelfTest {
         await addons.update()
         record(
             "addons: an app update whose file can't be fetched turns the add-on off but keeps the pick, to try again",
-            !addons.installed.contains(.boosts) && Addons.added.contains(.boosts) && addons.failed.contains(.boosts))
+            !addons.installed.contains(.boosts) && Addons.added.contains(.boosts) && addons.failed[.boosts] != nil)
 
         var long = v1
         long.append(contentsOf: [0])
@@ -183,9 +236,10 @@ extension SelfTest {
 
         try? FileManager.default.createDirectory(at: file(v1).deletingLastPathComponent(), withIntermediateDirectories: true)
         try? Data("o".utf8).write(to: file(v1))
+        let settledInterrupted = await Addons.settled()
         record(
             "addons: what an install interrupted by quitting left behind is cleared at launch",
-            !Addons.settled().contains(.boosts) && !FileManager.default.fileExists(atPath: folder.path))
+            !settledInterrupted.contains(.boosts) && !FileManager.default.fileExists(atPath: folder.path))
 
         func within(_ seconds: Double, _ holds: () -> Bool) async -> Bool {
             let end = Date(timeIntervalSinceNow: seconds)
@@ -242,7 +296,7 @@ extension SelfTest {
             defer { try? FileManager.default.removeItem(at: bomb.deletingLastPathComponent()) }
             try? joined([local, central, end]).write(to: bomb)
             let start = peak()
-            let unpacked: Bool = await AddonDownload.unzip(bomb, root: "ArtemisDevTools.bundle")
+            let unpacked: Bool = await AddonDownload.unzip(bomb, root: "ArtemisDevTools.bundle") == nil
             let grew = Double(peak() - start) / 1_048_576
             record(
                 "addons: a zip entry that inflates far past the size it states (a zip bomb) is refused without inflating it",
@@ -253,7 +307,7 @@ extension SelfTest {
         Addons.added.insert(.boosts)
         point(at: gone)
         addons.check(every: .milliseconds(300))
-        let fired = await within(3) { addons.failed.contains(.boosts) }
+        let fired = await within(3) { addons.failed[.boosts] != nil }
         point(at: later)
         let again = await within(3) { addons.installed.contains(.boosts) }
         addons.check()

@@ -72,7 +72,7 @@ nonisolated enum TimeAnswer {
 
     private static func clock(_ now: Date, in place: Place, from zone: TimeZone) -> Answer {
         let title = now.formatted(Date.FormatStyle(date: .omitted, time: .shortened, locale: Answer.locale, timeZone: place.zone))
-        let day = now.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: place.zone).weekday(.abbreviated).day().month(.abbreviated))
+        let day = now.formatted(Answer.date(in: place.zone).weekday(.abbreviated).day().month(.abbreviated))
         let hours = Double(place.zone.secondsFromGMT(for: now) - zone.secondsFromGMT(for: now)) / 3600
         let gap = hours == 0 ? "same time" : "\(Answer.number(abs(hours))) h \(hours > 0 ? "ahead" : "behind")"
         return Answer(
@@ -168,12 +168,11 @@ nonisolated enum TimeAnswer {
 /// `days until 25 dec`, `days between a and b`, `what day is 4 july 2030`, `3 weeks from now`, `today + 90 days`
 nonisolated enum DateAnswer {
     static func answer(_ text: String, now: Date, zone: TimeZone) -> Answer? {
-        var calendar = Calendar.current
-        calendar.timeZone = zone
+        let calendar = Answer.calendar(in: zone)
         let today = calendar.startOfDay(for: now)
         func parsed(_ phrase: String, future: Bool? = nil) -> Date? { date(phrase, today: today, calendar: calendar, future: future) }
         func long(_ date: Date) -> String {
-            date.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: zone).weekday(.wide).day().month(.wide).year())
+            date.formatted(Answer.date(in: zone).weekday(.wide).day().month(.wide).year())
         }
         /// a day on its own: its long form, how far off it is, and its ISO form
         func day(_ date: Date) -> Answer {
@@ -229,7 +228,8 @@ nonisolated enum DateAnswer {
             guard let span = iso.dateInterval(of: .weekOfYear, for: week), let count = iso.range(of: .weekOfYear, in: .yearForWeekOfYear, for: week)?.count
             else { return nil }
             let title = "Week \(iso.component(.weekOfYear, from: week))"
-            let range = (span.start..<span.end.addingTimeInterval(-1)).formatted(Date.IntervalFormatStyle(date: .long, locale: Answer.locale, timeZone: zone))
+            let range = (span.start..<span.end.addingTimeInterval(-1))
+                .formatted(Date.IntervalFormatStyle(date: .long, locale: Answer.locale, calendar: calendar, timeZone: zone))
             var answer = Answer(id: "dates", title: title, caption: range, art: .symbol("calendar"), action: .copy(title), leads: isAsked)
             answer.parts = [Answer.Part(value: range), Answer.Part(value: "of \(count)")]
             return answer
@@ -242,7 +242,7 @@ nonisolated enum DateAnswer {
             var answer = Answer(id: "dates", title: title, caption: lit, art: .symbol("moon"), action: .copy(title), leads: isAsked)
             answer.parts = [Answer.Part(value: lit)]
             if let full = Recurring.date("next full moon", today: today, calendar: calendar, future: true) {
-                answer.parts.append(Answer.Part(label: "Full moon", value: full.date.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: zone).weekday(.wide).day().month(.wide))))
+                answer.parts.append(Answer.Part(label: "Full moon", value: full.date.formatted(Answer.date(in: zone).weekday(.wide).day().month(.wide))))
             }
             return answer
         }
@@ -371,15 +371,15 @@ nonisolated enum DateAnswer {
             answer?.leads = asking[at] != "to" || head.count > 1
             return answer
         }
-        if text.hasPrefix("days between "), let split = text.range(of: " and "),
-            let from = parsed(String(text.dropFirst("days between ".count)[..<split.lowerBound])),
-            let to = parsed(String(text[split.upperBound...]))
+        let ends = text.dropFirst("days between ".count)
+        if text.hasPrefix("days between "), let split = ends.range(of: " and "),
+            let from = parsed(String(ends[..<split.lowerBound])), let to = parsed(String(ends[split.upperBound...]))
         {
             return count(from, to)
         }
         for prefix in weekdays where text.hasPrefix(prefix) {
             return parsed(String(text.dropFirst(prefix.count))).map {
-                let title = $0.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: zone).weekday(.wide))
+                let title = $0.formatted(Answer.date(in: zone).weekday(.wide))
                 return Answer(id: "dates", title: title, caption: long($0), art: .symbol("calendar"), action: .copy(title), leads: true)
             }
         }
@@ -495,6 +495,7 @@ nonisolated enum DateAnswer {
     private static var order: String {
         let formatter = DateFormatter()
         formatter.locale = Answer.locale
+        formatter.calendar = Answer.calendar(in: .current)
         formatter.dateStyle = .short
         return formatter.dateFormat ?? "d/M/y"
     }

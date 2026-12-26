@@ -53,12 +53,24 @@ final class TabManager {
 
     var selectedSpaceID: Space.ID {
         // a row slid away stays hovered until the pointer moves; a middle click must not close it
-        didSet { if selectedSpaceID != oldValue { hoveredRow = nil } }
+        didSet {
+            guard selectedSpaceID != oldValue else { return }
+            hoveredRow = nil
+            dropTopHit()
+            tellPanels()
+        }
     }
 
     /// fractional index into `spaces` driving the sidebar pager: 1.2 is 20% of
     /// the way from space 1 to space 2. springs with overshoot on a swipe release
-    var spacePagePosition: Double = 0
+    var spacePagePosition: Double = 0 {
+        didSet {
+            let rest = spacePagePosition == spacePagePosition.rounded()
+            if rest != isPagerAtRest { isPagerAtRest = rest }
+        }
+    }
+    /// `spacePagePosition` sits on a whole page; a swipe flips it twice, not every frame
+    private(set) var isPagerAtRest = true
 
     /// `spacePagePosition` for the backdrop colour: tracks a drag 1:1 but settles
     /// with a plain ease, so no overshoot blends in a third space's colour. equal
@@ -72,9 +84,169 @@ final class TabManager {
 
     /// `backdropPosition` in quarters of a space, so swipe-blended colours change
     /// a few times per space rather than on every scroll event
-    private(set) var tintStep: Double = 0
+    private(set) var tintStep: Double = 0 {
+        didSet { if ink(at: oldValue) != ink(at: tintStep) { inkTurns += 1 } }
+    }
     private static let tintSteps = 4.0
     var tintPosition: Double { tintStep / Self.tintSteps }
+    /// goes up when `tintStep` changes the ink; between two spaces of one ink it stays
+    private var inkTurns = 0
+
+    /// the space strip, while it slides in a layer of its own
+    @ObservationIgnored weak var stripLayer: (any CarouselFollower)?
+    /// this window's `CarouselFollower` backdrops: under the whole window, and the floating sidebar's
+    @ObservationIgnored let backdropLayers = NSHashTable<AnyObject>.weakObjects()
+
+    private var colourLayers: [any CarouselFollower] {
+        backdropLayers.allObjects.compactMap { $0 as? any CarouselFollower }
+    }
+
+    /// a swipe that begins during a switch's glide: its remainder runs out while the layers follow the finger
+    func carryGlide() {
+        guard PerfFlags.followsSwipeInLayer, let stripLayer else { return }
+        stripLayer.carry(to: spacePagePosition)
+        colourLayers.forEach { $0.carry(to: backdropPosition) }
+    }
+
+    /// a swipe that catches a settle with the strip drawn at `position`: the colour, which takes longer to get there,
+    /// runs out too. next to a glass space it stays with the frost
+    func carryColour(to position: Double) {
+        guard PerfFlags.followsSwipeInLayer, !showsGlass(at: backdropPosition), !showsGlass(at: position) else { return }
+        colourLayers.forEach { $0.carry(to: position) }
+    }
+
+    /// a swipe's step, made at `time`; past the last space `position` includes the strip's give, which the colour
+    /// doesn't take. the layers move here and the positions change unannounced: what reads them mid-swipe asks for itself
+    func followSwipe(to position: Double, at time: TimeInterval) {
+        glideStart = nil
+        let colour = min(position, Double(spaces.count - 1))
+        guard PerfFlags.followsSwipeInLayer, let stripLayer else {
+            spacePagePosition = position
+            backdropPosition = colour
+            return
+        }
+        if sent != nil { (sent, caughtUp) = (nil, CACurrentMediaTime()) }
+        let glass = showsGlass(at: backdropPosition) || showsGlass(at: colour), eases = time < caughtUp
+        if eases { stripLayer.carry(to: position) } else { stripLayer.follow(position) }
+        for layer in colourLayers {
+            if eases, !glass { layer.carry(to: colour) } else { layer.follow(colour) }
+        }
+        _spacePagePosition = position
+        if glass {
+            backdropPosition = colour
+        } else {
+            _backdropPosition = colour
+        }
+    }
+
+    /// ahead of the switch a swipe makes: the strip and its colour go on at the finger's `speed`, in pages a second,
+    /// while the switch holds the main thread, and no further than the next page. the positions stay the finger's
+    func runSwipeAhead(at speed: Double) {
+        let finger = spacePagePosition
+        let ahead = min(max(finger + speed * Motion.swipeAheadDuration, finger.rounded(.down)), finger.rounded(.up))
+        guard PerfFlags.runsSwipeAhead, PerfFlags.followsSwipeInLayer, stripLayer != nil, !Motion.reduceMotion,
+            ahead != finger, finger < Double(spaces.count - 1)
+        else { return CATransaction.flush() }
+        send(to: ahead) { $0.runAhead(to: ahead) }
+        // a finger at rest sends no move to bring them back to it
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.swipeAheadDuration + 0.04) {
+            guard self.sent != nil else { return }
+            self.followSwipe(to: self.spacePagePosition, at: 0)
+        }
+    }
+
+    /// when the first move after a swipe's switch came in: those made before it had waited for the main thread, and
+    /// each starts from where the layers are drawn
+    @ObservationIgnored private var caughtUp: CFTimeInterval = 0
+
+    /// the spaces with a panel in the strip, laid out; the strip keeps it
+    @ObservationIgnored var builtPanels: Set<Space.ID> = []
+
+    /// where a lift, a press or a swipe's switch has sent the layers, for the view updates that run before the
+    /// positions say so
+    @ObservationIgnored private var sent: (strip: Double, colour: Double)?
+    /// when the last lift or press set the colour off, on the media clock, for what joins it late;
+    /// kept at most `Motion.carouselSnap.duration`
+    @ObservationIgnored private(set) var glideStart: CFTimeInterval?
+
+    /// where the layers' own updates put them; always reads the stored position, which is what those updates hang on
+    var stripPosition: Double {
+        let stored = spacePagePosition
+        return sent?.strip ?? stored
+    }
+    var colourPosition: Double {
+        let stored = backdropPosition
+        return sent?.colour ?? stored
+    }
+
+    /// `go` takes the strip and its colour to `position` in the render server, whatever the main thread does next.
+    /// a glass space's colour stays: SwiftUI blends its frost. `sent` is the caller's to clear
+    private func send(to position: Double, _ go: (any CarouselFollower) -> Void) {
+        let eases = !showsGlass(at: backdropPosition) && !showsGlass(at: position)
+        stripLayer.map(go)
+        if eases { colourLayers.forEach(go) }
+        sent = (position, eases ? position : backdropPosition)
+        CATransaction.flush()
+    }
+
+    /// the last slide of a lift or a press, which the ink keeps to
+    private func setOff(for position: Double, snaps: Bool) {
+        let start = CACurrentMediaTime()
+        send(to: position) { $0.settle(to: position, snaps: snaps) }
+        glideStart = PerfFlags.joinsInkToGlide && sent?.colour == position ? start : nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + Motion.carouselSnap.duration) {
+            if self.glideStart == start { self.glideStart = nil }
+        }
+    }
+
+    /// a swipe's lift, before the switch it may make
+    func settleSwipe(to position: Double) {
+        guard PerfFlags.followsSwipeInLayer, stripLayer != nil else { return }
+        setOff(for: position, snaps: true)
+        let colour = colourPosition
+        sent = nil
+        withTransaction(.carouselSettle) { _spacePagePosition = position }
+        withAnimation(Motion.swipeColourSettle.joined(at: glideStart, limit: Motion.carouselSnap.duration / 2)) {
+            _backdropPosition = colour
+        }
+    }
+
+    /// a press's glide, before its switch, to a panel already built. to any other, under a finger, during a jump, or
+    /// where it would be over before the page has changed, the glide starts with the switch
+    private func startGlide(to space: Space) {
+        guard PerfFlags.startsGlideFirst, switchDuration >= 0.1, let stripLayer, swipeOrigin == nil, glideOrigin == nil,
+            builtPanels.contains(space.id), let from = spaces.firstIndex(where: { $0.id == selectedSpaceID }),
+            let to = spaces.firstIndex(where: { $0.id == space.id }), spacePagePosition == Double(from)
+        else { return }
+        if abs(to - from) > 1 {
+            // the strip changes its order under the panel on screen, which has to be the only one there
+            guard PerfFlags.hostsPanelsApart, let shown = stripLayer.presentedPosition, abs(shown - Double(from)) < 0.01
+            else { return }
+            let beside = Double(to > from ? to - 1 : to + 1)
+            (glideGoal, glideOrigin) = (space.id, from)
+            stripLayer.follow(beside)
+            sent = (beside, beside)
+            (spacePagePosition, backdropPosition) = (beside, beside)
+            CATransaction.flush()
+        }
+        setOff(for: Double(to), snaps: false)
+    }
+
+    /// a swipe's end, on the slot the selection is in. announced even where nothing moved: a view may last have
+    /// read a position from the middle of the swipe
+    func landSwipe(at slot: Int, colour: Animation) {
+        sent = nil
+        withAnimation(colour) { withMutation(keyPath: \.backdropPosition) { _backdropPosition = Double(slot) } }
+        withTransaction(.carouselSettle) {
+            withMutation(keyPath: \.spacePagePosition) { _spacePagePosition = Double(slot) }
+        }
+    }
+
+    /// SwiftUI blends a glass space's frost, so it has to hear of every step that shows one
+    private func showsGlass(at position: Double) -> Bool {
+        let strip = stripSpaces, slots = [position.rounded(.down), position.rounded(.up)].map { Int($0) }
+        return slots.contains { strip.indices.contains($0) && strip[$0].appearance.fill == .glass }
+    }
 
     /// the profiles every window shares; the default one is always first
     var profiles: [Profile] {
@@ -97,11 +269,12 @@ final class TabManager {
     }
     /// the favourite this window shows over each space's own tab. A window starts
     /// from what each space last showed in any window, then keeps its own
-    private var essentialBySpace: [Space.ID: BrowserTab.ID] = [:]
+    /// read through each space's `PanelState`, so one space's change re-runs no other's readers
+    @ObservationIgnored private var essentialBySpace: [Space.ID: BrowserTab.ID] = [:] { didSet { tellPanels() } }
 
     /// the favourite this window shows in `space` in place of the space's own tab
     func essential(in space: Space) -> BrowserTab? {
-        guard kind != .incognito, let id = essentialBySpace[space.id] else { return nil }
+        guard kind != .incognito, let id = panel(space.id).favourite else { return nil }
         return core.profile(of: space).essentials.first { $0.id == id }
     }
 
@@ -337,6 +510,8 @@ final class TabManager {
     var peekTab: BrowserTab? {
         didSet { if peekTab !== oldValue { isFindBarVisible = false } }
     }
+    /// the space the open Peek was opened in: it lends its jar, its lock closes the Peek, and the visits are its own
+    @ObservationIgnored private(set) var peekSpace: Space?
     /// the link under the pointer, for the status capsule
     var hoveredLinkURL: URL?
     /// the web view whose page reported that link; nil for a link no page reported
@@ -352,25 +527,30 @@ final class TabManager {
     private(set) var libraryRequests = 0
 
     /// only a browser window has a Library: an incognito one has no way back out of it
-    func openLibrary(_ mode: LibraryMode) {
+    func openLibrary(_ mode: LibraryMode, showing list: ArchiveKind? = nil) {
         guard kind == .main else { return }
         UserDefaults.standard.set(mode.rawValue, forKey: LibraryMode.storageKey)
+        if let list { UserDefaults.standard.set(list.rawValue, forKey: ArchiveKind.storageKey) }
         isLibraryOpen = true
     }
     /// the space a click-jump is leaving, while the slide runs. a jump of any
     /// length slides one slot: the strip starts one slot short of the
     /// destination with the origin drawn there, so 1 → 10 is drawn as 1 → 2
-    private(set) var glideOrigin: Int?
-    private var glideToken = 0
+    var glideOrigin: Int?
+    /// where a jump is bound while the selection is still to change; `glideOrigin` changes with it and tells the readers
+    @ObservationIgnored private var glideGoal: Space.ID?
+    /// goes up with each glide of the strip and colour to a pressed space
+    @ObservationIgnored private(set) var glideToken = 0
 
     /// `spaces` as the filmstrip, backdrop and switcher lay them out — the real
     /// order, except that during a jump the space being left sits in the slot
     /// next to the destination
     var stripSpaces: [Space] {
         if let privateSpace { return [privateSpace] }
-        guard let glideOrigin, spaces.indices.contains(glideOrigin),
-            let target = spaces.firstIndex(where: { $0.id == selectedSpaceID }),
-            abs(target - glideOrigin) > 1
+        guard let glideOrigin, spaces.indices.contains(glideOrigin) else { return spaces }
+        // read with a goal set too, so a reader hears of the next switch, but never at rest
+        let selected = selectedSpaceID
+        guard let target = spaces.firstIndex(where: { $0.id == glideGoal ?? selected }), abs(target - glideOrigin) > 1
         else { return spaces }
         var strip = spaces
         strip.swapAt(glideOrigin, target - (target > glideOrigin ? 1 : -1))
@@ -418,6 +598,8 @@ final class TabManager {
     @ObservationIgnored private var lastThemeStep = Date.distantPast
     /// ⌘Z's stack while the editor wears a theme: one step per change, never on `undo`
     var themeSteps: UndoManager? { themeEditSpace == nil ? nil : themeStepStack }
+    /// one per step `themeSteps` replays, for the editor to take what the space now wears
+    private(set) var themeReplays = 0
 
     private var saveTask: Task<Void, Never>? {
         get { core.saveTask }
@@ -497,11 +679,8 @@ final class TabManager {
         #if ARTEMIS_LAB
             Bench.mark("TabManager: session decoded")
         #endif
-        // while a session that won't decode is on disk or set aside, its profiles and tabs are
-        // unknown, so sweep nothing they own
-        let sessionUnreadable =
-            session == nil && FileManager.default.fileExists(atPath: SessionStore.fileURL.path)
-            || FileManager.default.fileExists(atPath: SessionStore.fileURL.appendingPathExtension("unreadable").path)
+        // a lost session's profiles and tabs are unknown, so sweep nothing they own
+        let sessionLost = SessionStore.awaitsRecovery()
         let loadedProfiles = session.map { $0.profiles.map(Self.makeProfile(from:)) }
             ?? [Self.makeProfile(from: .makeDefault())]
         #if ARTEMIS_LAB
@@ -509,7 +688,8 @@ final class TabManager {
         #endif
         let loadedSpaces: [Space]
         if let loaded = session?.spaces, !loaded.isEmpty {
-            loadedSpaces = loaded.map(Self.makeSpace(from:))
+            let stores = TabProfiles.restoredStores(live: Set(loadedProfiles.map(\.id)))
+            loadedSpaces = loaded.map { Self.makeSpace(from: $0, tabStores: stores) }
         } else {
             let first = Space(
                 name: "Personal", icon: "circle.fill",
@@ -537,7 +717,8 @@ final class TabManager {
         selectedSpaceID = selected
         core.persistedSpaceID = selected
         profiles = loadedProfiles
-        CertificateTrust.seedStrictHosts(into: profiles, complete: !sessionUnreadable)
+        CertificateTrust.seedStrictHosts(into: profiles, complete: !sessionLost)
+        SitePermissionStore.copyOwedBlocks(into: profiles)
         spaces = loadedSpaces
         essentialBySpace = rememberedEssentials
 
@@ -548,6 +729,8 @@ final class TabManager {
         }
         // rule lists only reach navigations started after they are installed: the restored
         // tab waits for the already-compiled list (~2ms warm) or, on a miss, the starter list
+        ContentBlocker.shared.lookUpEarly()
+        asksSpareProcessForLaunchPage()
         Task { @MainActor in
             async let applied: Void = ContentBlocker.shared.apply()
             if PerfFlags.startsLaunchPageEarly { await makeLaunchPageOnceVisible() }
@@ -559,17 +742,20 @@ final class TabManager {
             if windows.window(of: self) == nil, !windows.restoredSpaces.isEmpty { wakesOnRegister = true } else { prepareCurrentSpace() }
             await applied
         }
+        if kind == .main { currentProfile.preloadHistory() }
         #if ARTEMIS_LAB
             Bench.mark("TabManager: tabs wired")
         #endif
-        if !sessionUnreadable {
+        if !sessionLost {
             // sweep on-disk jars no profile owns — left by a delete whose teardown
             // lost the "still in use" race
             ProfileStore.reconcile(keeping: Set(profiles.map(\.id)))
             // same reconciliation for the per-tab session blobs: a crash between
             // closing a tab and the next save leaves its file behind
             TabStateStore.sweep(keeping: Set((spaces.flatMap(\.tabs) + core.allEssentials).map(\.id)))
+            TabStateStore.dropOldSecrets()
             Task { await purgeLockablePageText() }
+            Task(priority: .background) { EaselPages.placeOld() }
             // a pinned tab names every page it visits: keep only the names for where tabs are
             let restored = spaces.flatMap(\.tabs) + core.allEssentials
             TabNameStore.shared.clearAllGenerated(keeping: restored.flatMap { [$0.pendingURL, $0.pinnedURL] })
@@ -611,12 +797,12 @@ final class TabManager {
         linkHoverReporter = reporter
 
         // playing-media state, for the sidebar speaker indicator, tab mute and Now Playing
-        let media = MediaStateReporter { [weak self] webView, info, frame, playing, pageMedia in
+        let media = MediaStateReporter { [weak self] webView, info, frame, playing, audible, pageMedia in
             // the first window's manager installs this for every window, and may close first
             guard let tab = (webView.navigationDelegate as? BrowserTab).flatMap({ $0.madeWebView === webView ? $0 : nil })
                 ?? (self ?? BrowserWindows.shared.browserOrSeed)?.tab(hosting: webView)
             else { return }
-            tab.setFramePlaying(playing, frame: frame)
+            tab.setFramePlaying(playing, audible: audible, frame: frame)
             tab.setFrameMedia(pageMedia, frame: frame, info: info)
         }
         SharedWebContent.everywhere { ucc in
@@ -626,6 +812,8 @@ final class TabManager {
             Autofill.install(into: ucc)
             PasskeyBridge.install(into: ucc)
             EditingFocusReporter.install(into: ucc)
+            UnsentText.install(into: ucc)
+            AgentPage.install(into: ucc)
             ScrollReporter.install(into: ucc)
             HomeEgg.install(into: ucc)
         }
@@ -641,7 +829,7 @@ final class TabManager {
     /// is this window the one showing `tab` right now — the page on screen, a
     /// pane of a shown split, or its Peek preview
     func isShowing(_ tab: BrowserTab) -> Bool {
-        if displayedContentTab === tab || peekTab === tab { return true }
+        if selectedTab === tab || peekTab === tab { return true }
         return displayedSplitTabs.contains { $0 === tab }
     }
 
@@ -650,7 +838,7 @@ final class TabManager {
         touchOnScreen()
         agentTask?.close()
         closePeek()
-        endContentSwitch()
+        dropTopHit()
         revertTheme()
         // the manager outlives its window, and ⌘T in the next one toggles the bar
         addressBarOrigin = nil
@@ -716,6 +904,22 @@ final class TabManager {
             return privateSpace
         }
         return spaces.first { space in space.tabs.contains { $0.id == tab.id } }
+    }
+
+    /// the space `tab`'s page was opened in, though it may be deleted: a Peek's or a Scout's is its opener's; nil for a favourite's
+    private func origin(of tab: BrowserTab) -> Space? {
+        if tab === peekTab { return peekSpace }
+        guard let space = space(of: tab) else { return nil }
+        return space === privateSpace ? scoutOrigin ?? space : space
+    }
+
+    /// the space a visit in `tab` is filed under, nil for a favourite's. with the page's own deleted it is the one on
+    /// screen, and `isKept` is false if the lost one asked for Touch ID
+    func filing(of tab: BrowserTab) -> (space: Space?, isKept: Bool) {
+        if tab.isEssential { return (nil, true) }
+        guard let origin = origin(of: tab) else { return (currentSpace, true) }
+        if let space = allSpaces.first(where: { $0.id == origin.id }) { return (space, true) }
+        return (currentSpace, !origin.requiresUnlock)
     }
 
     /// update the hovered-link capsule; a clear is deferred a beat so moving
@@ -822,14 +1026,29 @@ final class TabManager {
     /// a Scout or incognito window's own space: never in `core.spaces`, so no
     /// other window lists it and nothing persists it
     private(set) var privateSpace: Space?
+    /// the space a Scout's page was opened from, which its visits belong to; nil for a link from another app
+    @ObservationIgnored private var scoutOrigin: Space?
+    /// false once a Scout page has left some way other than a close by hand: sent to the browser, or shut by itself
+    @ObservationIgnored var filesScoutPage = true
+    /// the pages that have let go, or are being asked to, as this Scout or incognito window closes
+    @ObservationIgnored private var leftPages: Set<BrowserTab.ID> = []
 
     /// the installed app a Scout window shows; its links to other sites open in the browser
     var webAppID: UUID?
     var webApp: WebApp? { webAppID.flatMap(WebApps.shared.app) }
 
-    /// an incognito window's jar: every page it opens browses in it, and it goes
-    /// when the window does
+    /// an incognito window's jar, or the one a popup took over from an incognito page: every
+    /// page it opens browses in it, and it goes when the window does
     @ObservationIgnored private var incognitoStore: WKWebsiteDataStore?
+
+    /// an incognito window, or a popup from an incognito page: what incognito remembers lasts until the last one closes
+    @ObservationIgnored private var isIncognito = false
+
+    private func joinIncognito() {
+        guard !isIncognito else { return }
+        isIncognito = true
+        Diagnostics.privateWindows.withLock { $0 += 1 }
+    }
 
     /// the jar a new page in `space` is born in
     func dataStore(for space: Space) -> WKWebsiteDataStore {
@@ -846,22 +1065,25 @@ final class TabManager {
     }
 
     /// give this window a throwaway one-page space, themed and profiled like the opener's
-    /// space, else the one the link would have landed in. a popup passes the opener's
+    /// space, else the one the link would have landed in; `profile` stands in for the space's. a popup passes the opener's
     /// `configuration` instead of a url, and WebKit loads it into the returned view
     @discardableResult
     func openScoutSpace(
-        on url: URL? = nil, like opener: Space? = nil, adopting configuration: WKWebViewConfiguration? = nil
+        on url: URL? = nil, like opener: Space? = nil, as profile: Profile.ID? = nil,
+        adopting configuration: WKWebViewConfiguration? = nil
     ) -> BrowserTab {
         let theme = opener ?? url.map { preferredSpace(for: $0) }
             ?? BrowserWindows.shared.browserScope?.currentSpace ?? currentSpace
         let space = Space(
             name: "Scout", icon: "binoculars.fill", appearance: theme.appearance,
-            profileID: theme.profileID)
-        privateSpace = space
+            profileID: profile ?? theme.profileID)
+        (privateSpace, scoutOrigin) = (space, opener)
+        if let store = configuration?.websiteDataStore, !store.isPersistent { incognitoStore = store }
         selectedSpaceID = space.id
         let tab = BrowserTab(
             configuration: configuration
                 ?? BrowserTab.defaultConfiguration(dataStore: dataStore(for: space)))
+        if tab.isPrivate { joinIncognito() }
         wire(tab)
         space.tabs = [tab]
         space.normalizeTree()
@@ -884,7 +1106,7 @@ final class TabManager {
         incognitoStore = ProfileStore.makePrivate(parent: parent.id)
         privateSpace = space
         selectedSpaceID = space.id
-        Diagnostics.privateWindows.withLock { $0 += 1 }
+        joinIncognito()
         ExtensionManager.shared.openPrivateWindow(of: self)
     }
 
@@ -892,6 +1114,7 @@ final class TabManager {
     private func discardPrivateSpace() {
         guard let space = privateSpace else { return }
         for tab in space.tabs {
+            if kind == .scout, webAppID == nil, filesScoutPage { file(tab, from: space, byHand: true) }
             // only an incognito page's extension window closes with this one
             ExtensionManager.shared.tabDidClose(tab, windowIsClosing: tab.isPrivate)
             abandonQuestions(of: tab)
@@ -902,47 +1125,46 @@ final class TabManager {
         }
         ExtensionManager.shared.windowDidClose(self)
         space.tabs = []
-        privateSpace = nil
+        (privateSpace, scoutOrigin) = (nil, nil)
         incognitoStore = nil
-        let anyIncognitoLeft = BrowserWindows.shared.allManagers.contains {
-            $0 !== self && $0.kind == .incognito
+        guard isIncognito else { return }
+        isIncognito = false
+        Diagnostics.privateWindows.withLock { $0 -= 1 }
+        guard !BrowserWindows.shared.allManagers.contains(where: \.isIncognito) else { return }
+        for profile in core.profiles {
+            profile.sitePermissions.forgetEphemeral()
+            profile.certificateTrust.forgetEphemeral()
         }
-        if kind == .incognito { Diagnostics.privateWindows.withLock { $0 -= 1 } }
-        if kind == .incognito, !anyIncognitoLeft {
-            for profile in core.profiles {
-                profile.sitePermissions.forgetEphemeral()
-                profile.certificateTrust.forgetEphemeral()
-            }
-            ExtensionAPIBridge.forgetIncognitoContentSettings()
-            ChromeDisguise.forgetEphemeral()
-            ContentBlocker.shared.forgetEphemeral()
-            FaviconStore.shared.forgetPrivate()
-            BoostStore.shared.forgetUnsaved()
-            BrowserTab.forgetPrivateWarmPage()
-        }
-    }
-
-    /// the two spaces the backdrop is between, and how far across. every tint
-    /// reads this, not `spacePagePosition`, so chrome and background always agree
-    private var backdropPair: (SpaceAppearance, SpaceAppearance, Double) {
-        let strip = stripSpaces
-        let p = min(max(tintPosition, 0), Double(max(strip.count - 1, 0)))
-        let floor = Int(p.rounded(.down))
-        let a = strip.indices.contains(floor) ? strip[floor] : currentSpace
-        let b = strip.indices.contains(floor + 1) ? strip[floor + 1] : a
-        return (a.appearance, b.appearance, p - p.rounded(.down))
+        ExtensionAPIBridge.forgetIncognitoContentSettings()
+        ChromeDisguise.forgetEphemeral()
+        ContentBlocker.shared.forgetEphemeral()
+        FaviconStore.shared.forgetPrivate()
+        BoostStore.shared.forgetUnsaved()
+        DownloadManager.shared.forgetPrivate()
+        BrowserTab.forgetWarmPage { !$0.isPersistent }
     }
 
     /// the accent cross-faded in step with the backdrop
     var blendedAccent: Color {
-        let (a, b, t) = backdropPair
-        return SpaceAppearance.blend(a.accent, b.accent, t)
+        let strip = stripSpaces
+        let p = min(max(tintPosition, 0), Double(max(strip.count - 1, 0))), floor = Int(p)
+        let a = strip.indices.contains(floor) ? strip[floor] : currentSpace
+        let b = strip.indices.contains(floor + 1) ? strip[floor + 1] : a
+        return SpaceAppearance.blend(a.appearance.accent, b.appearance.accent, p - Double(floor))
     }
 
-    /// the sidebar ink cross-faded in step with the backdrop
+    /// the sidebar ink cross-faded in step with the backdrop; a step that keeps it tells no reader
     var blendedInk: Color {
-        let (a, b, t) = backdropPair
-        return SpaceAppearance.blend(a.chromeInk, b.chromeInk, t)
+        _ = inkTurns
+        return ink(at: _tintStep)
+    }
+
+    /// reads every space's ink: a reader isn't told which two it has come to stand between
+    private func ink(at step: Double) -> Color {
+        let inks = stripSpaces.map(\.chromeInk)
+        let p = min(max(step / Self.tintSteps, 0), Double(max(inks.count - 1, 0))), floor = Int(p)
+        guard inks.indices.contains(floor) else { return currentSpace.chromeInk }
+        return SpaceAppearance.blend(inks[floor], inks[min(floor + 1, inks.count - 1)], p - Double(floor))
     }
 
     // MARK: - Tab API (delegates to the current space)
@@ -970,15 +1192,63 @@ final class TabManager {
         essential(in: currentSpace) ?? selectedTab(in: currentSpace)
     }
 
-    /// what *this window* has chosen in each space. Two windows can sit on the
-    /// same space with different pages open; `Space.selectedTabID` is the shared
-    /// default a window starts from and the one the session remembers
-    private var shownTabBySpace: [Space.ID: BrowserTab.ID] = [:]
+    /// what *this window* has chosen in each space; `Space.selectedTabID` is the shared
+    /// default a window starts from and the one the session remembers. One observed box
+    /// per space, so a switch in one space re-runs only that space's readers
+    @ObservationIgnored private var panels: [Space.ID: PanelState] = [:]
+    @Observable fileprivate final class PanelState {
+        var id: BrowserTab.ID?
+        var favourite: BrowserTab.ID?
+        /// the window's selected space, and the one whose panel takes the pointer, keys, drops and VoiceOver
+        var isCurrent = false
+        var isLive = false
+        var drag: PanelDrag?
+        var selection: Set<BrowserTab.ID> = []
+    }
+
+    private func panel(_ space: Space.ID) -> PanelState {
+        if let box = panels[space] { return box }
+        let box = PanelState()
+        panels[space] = box
+        tell(box, of: space)
+        return box
+    }
+
+    /// runs with every write it copies, so a panel goes live in the same turn as the selection
+    private func tellPanels() { for (space, box) in panels { tell(box, of: space) } }
+
+    /// writes only: a read here would tie the view that first asks for a box to all of it. an equal value tells no reader
+    private func tell(_ box: PanelState, of space: Space.ID) {
+        let live = _swipeOrigin ?? _selectedSpaceID
+        box.favourite = essentialBySpace[space]
+        box.isCurrent = space == _selectedSpaceID
+        box.isLive = space == live
+        box.selection = space == _selectedSpaceID ? _selection : []
+        // a panel a drag has left keeps the dragged row dimmed until the drop
+        if sidebarDrag == nil || space == live { box.drag = sidebarDrag }
+    }
+
+    func isLive(_ space: Space) -> Bool { panel(space.id).isLive }
+    func isCurrent(_ space: Space) -> Bool { panel(space.id).isCurrent }
+    /// what a drag over `space`'s panel, or one that began there, carries
+    func drag(in space: Space) -> PanelDrag? { panel(space.id).drag }
+    @ObservationIgnored var sidebarDrag: PanelDrag? { didSet { if sidebarDrag != oldValue { tellPanels() } } }
+
+    /// whether `tab` is in the selection. a row asks with its space, so another space's selection doesn't re-run it
+    func selects(_ tab: BrowserTab, in space: Space?) -> Bool {
+        (space.map { panel($0.id).selection } ?? selection).contains(tab.id)
+    }
+
+    /// the split this window shows in `space`, or will on arriving there
+    func shownSplit(in space: Space) -> SplitGroup? {
+        guard essential(in: space) == nil, let id = selectedTabID(in: space) else { return nil }
+        return space.splitGroup(containing: id)
+    }
 
     /// the tab this window shows in `space` — its own choice while that tab still
     /// exists, otherwise the space's own
     func selectedTab(in space: Space) -> BrowserTab? {
-        if let id = shownTabBySpace[space.id], let tab = space.tabs.first(where: { $0.id == id }) {
+        if let id = panel(space.id).id, let tab = space.tabs.first(where: { $0.id == id }) {
             return tab
         }
         return space.selectedTab
@@ -995,7 +1265,7 @@ final class TabManager {
     /// new window opens where you last were and the session restores it
     private func setSelectedTab(_ id: BrowserTab.ID?, in space: Space) {
         holdOtherWindows(on: space)
-        shownTabBySpace[space.id] = id
+        panel(space.id).id = id
         space.selectedTabID = id
     }
 
@@ -1012,14 +1282,14 @@ final class TabManager {
     /// other windows showing `space` keep their page when its shared choice moves
     private func holdOtherWindows(on space: Space) {
         for manager in BrowserWindows.shared.allManagers
-        where manager !== self && manager.currentSpace.id == space.id && manager.shownTabBySpace[space.id] == nil {
-            manager.shownTabBySpace[space.id] = manager.selectedTab(in: space)?.id
+        where manager !== self && manager.currentSpace.id == space.id && manager.panel(space.id).id == nil {
+            manager.panel(space.id).id = manager.selectedTab(in: space)?.id
         }
     }
 
     /// a tab that no longer exists can't stay any window's choice
     private func forgetSelection(of id: BrowserTab.ID) {
-        shownTabBySpace = shownTabBySpace.filter { $0.value != id }
+        for box in panels.values where box.id == id { box.id = nil }
         if settledTab?.id == id { settledTab = nil }
     }
 
@@ -1067,6 +1337,9 @@ final class TabManager {
     }
 
     @ObservationIgnored private var settleTask: Task<Void, Never>?
+    /// the space a swipe in progress started from: until its lift, last-visited, the saved space
+    /// and extensions hear nothing of the switches it makes, and its sidebar panel stays the live one
+    var swipeOrigin: Space.ID? { didSet { if swipeOrigin != oldValue { tellPanels() } } }
     /// the tab extensions were last told this window had active
     @ObservationIgnored private weak var settledTab: BrowserTab?
 
@@ -1074,16 +1347,19 @@ final class TabManager {
     /// is shown by then; a burst of changes settles once
     private func settleSelection() {
         settleTask?.cancel()
+        guard swipeOrigin == nil else { return }
         settleTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard let self, !Task.isCancelled else { return }
             self.settleTask = nil
             guard let active = self.selectedTab else { return self.offerHandoff() }
-            active.probeReaderAvailability()
-            // a tab a lock hides is told to extensions once its space opens and settles again
-            if active !== self.settledTab, !active.isLockedAway {
-                ExtensionManager.shared.tabDidActivate(active, previous: self.settledTab)
-                self.settledTab = active
+            // a tab a lock hides is probed, and told to extensions, once its space opens and settles again
+            if !active.isLockedAway {
+                active.probeReaderAvailability()
+                if active !== self.settledTab {
+                    ExtensionManager.shared.tabDidActivate(active, previous: self.settledTab)
+                    self.settledTab = active
+                }
             }
             self.offerHandoff()
         }
@@ -1122,6 +1398,11 @@ final class TabManager {
         DispatchQueue.main.async { BrowserTab.warmPage(in: store) }
     }
 
+    /// what a window on an empty space or a blank page opens with
+    func openNewTabBarIfBlank() {
+        if selectedTab?.isBlank ?? true, !SpaceLock.shared.isLocked(currentSpace) { openNewTabBar() }
+    }
+
     /// an address being edited belongs to the page it was opened on
     func closeAddressEdit() {
         if commandBarEditsAddress || addressBarOrigin != nil { isCommandBarVisible = false }
@@ -1157,20 +1438,24 @@ final class TabManager {
         configuration: WKWebViewConfiguration? = nil,
         select: Bool = true,
         in space: Space? = nil,
-        opensBar: Bool = true
+        opensBar: Bool = true,
+        browsingIn store: WKWebsiteDataStore? = nil,
+        byExtension: Bool = false
     ) -> BrowserTab {
         let space = space ?? currentSpace
         // a passed-in configuration comes from window.open / target=_blank and
         // already inherits the opener's jar — keep it. otherwise bind the new tab
         // to the space's
         let config = configuration
-            ?? BrowserTab.defaultConfiguration(dataStore: dataStore(for: space))
+            ?? BrowserTab.defaultConfiguration(dataStore: store ?? dataStore(for: space))
         let tab = BrowserTab(configuration: config)
         wire(tab)
         insert(tab, into: space, select: select)
         if let url {
             // a page shown at once mounts first and loads after; a popup's load is WebKit's own
-            tab.load(url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow)
+            tab.load(
+                url, afterMount: select && configuration == nil && space.id == currentSpace.id && showsPagesNow,
+                byExtension: byExtension)
         } else if select, configuration == nil, opensBar {
             openNewTabBar()
         }
@@ -1184,7 +1469,7 @@ final class TabManager {
     }
 
     /// `announce` is false for a page extensions already know, a promoted Peek
-    private func insert(_ tab: BrowserTab, into space: Space, select: Bool, announce: Bool = true) {
+    func insert(_ tab: BrowserTab, into space: Space, select: Bool, announce: Bool = true) {
         space.tabs.append(tab)
         // a window's own pages are reached through the weak registry, as Scout's are
         if space.id == privateSpace?.id { core.windowLocal.add(tab) }
@@ -1195,10 +1480,19 @@ final class TabManager {
     }
 
     /// `wakesSuccessor` false leaves the tab chosen in its place asleep: a batch
-    /// wakes whatever it leaves selected once, at the end
-    func close(_ tab: BrowserTab, act: ClosedAct? = nil, wakesSuccessor: Bool = true) {
+    /// wakes whatever it leaves selected once, at the end. `files` false keeps it out of the archive
+    func close(_ tab: BrowserTab, act: ClosedAct? = nil, wakesSuccessor: Bool = true, files: Bool = true) {
         // a favourite stays in the grid: closing it sends it back to its home
         if tab.isEssential { return closeAndKeepPinned(tab, act: act) }
+        if tab === peekTab { return closePeek() }
+        // a Scout window *is* its page: closing the page closes the window
+        if kind == .scout, currentSpace.tabs.count == 1, currentSpace.tabs[0] === tab,
+            let window = BrowserWindows.shared.window(of: self)
+        {
+            if !files { filesScoutPage = false }
+            leftPages.insert(tab.id)
+            return window.performClose(nil)
+        }
         if tab.id == selectedTab?.id { closeAddressEdit() }
         let space = self.space(of: tab) ?? currentSpace
         guard let index = space.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
@@ -1207,36 +1501,27 @@ final class TabManager {
         if let pair = space.splitGroup(containing: tab.id), pair.leafCount == SplitGroup.minPanes,
             BrowserWindows.shared.allManagers.contains(where: {
                 $0 !== self
-                    && ($0.shownTabBySpace[space.id] == successor
+                    && ($0.panel(space.id).id == successor
                         || $0.currentSpace.id == space.id && $0.selectedTab(in: space)?.id == successor)
             })
         {
             successor = pair.tabIDs.first { $0 != tab.id }
         }
         let shownHere = selectedTab(in: space)?.id == tab.id
-        let shownElsewhere = BrowserWindows.shared.allManagers.filter { $0 !== self && $0.shownTabBySpace[space.id] == tab.id }
+        let shownElsewhere = BrowserWindows.shared.allManagers.filter { $0 !== self && $0.panel(space.id).id == tab.id }
         rememberClosed(tab, from: space, act: act ?? ClosedAct(name: tab.closeTitle))
         detachFromSplit(tab)
-        // ✕ on a pinned tab archives it (incognito excepted: no disk)
-        if tab.isPinned, !tab.isPrivate,
-            let url = tab.pinnedURL ?? tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL
-        {
-            core.profile(of: space).archive.add(
-                id: tab.id, url: url, title: tab.displayTitle, spaceName: space.name, space: space.id, name: tab.customName)
-        }
+        if files { file(tab, from: space, byHand: true) }
         space.tabs.remove(at: index)
+        space.closes += 1
         space.normalizeTree()
         SpotlightIndex.forget(.items([tab.id]))
         letGo(of: tab)
-        for manager in shownElsewhere { manager.shownTabBySpace[space.id] = successor }
+        for manager in shownElsewhere { manager.panel(space.id).id = successor }
         if space.selectedTabID == tab.id || shownHere {
             if shownHere { setSelectedTab(successor, in: space) } else { space.selectedTabID = successor }
             if wakesSuccessor { space.selectedTab?.activateIfNeeded() }
             settleSelection()
-        }
-        // an incognito window is its tabs: the last one closing closes it
-        if kind == .incognito, space.tabs.isEmpty {
-            BrowserWindows.shared.window(of: self)?.performClose(nil)
         }
         scheduleSave()
     }
@@ -1279,6 +1564,8 @@ final class TabManager {
 
     /// the sidebar tab row or favourite under the pointer
     @ObservationIgnored weak var hoveredRow: BrowserTab?
+    /// the card's pages, where a swipe's peek shows those it heads for, a split's panes included
+    @ObservationIgnored weak var pageStack: PageStackView?
 
     func hoverRow(_ tab: BrowserTab, _ hovering: Bool) {
         if hovering { hoveredRow = tab } else if hoveredRow === tab { hoveredRow = nil }
@@ -1302,13 +1589,46 @@ final class TabManager {
             guard let self, let tab else { return }
             if keepingPin { closeAndKeepPinned(tab, act: act) } else { self.close(tab, act: act) }
         }
+        // its question is up already, and the answer decides
+        if tab.pendingDialog?.kind == .leaveConfirm { return focus(tab) }
         if tab.tryClose() { return close() }
+        onceLeft(tab, close)
+    }
+
+    /// runs `close` when `tab`, just asked to close, lets go; never if the user stays
+    private func onceLeft(_ tab: BrowserTab, _ close: @escaping () -> Void) {
         tab.onConfirmedClose = close
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak tab] in
-            guard let tab, tab.pendingDialog == nil, let pending = tab.onConfirmedClose else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak tab, stays = tab.stays] in
+            guard let tab, tab.stays == stays, tab.pendingDialog == nil, let pending = tab.onConfirmedClose else { return }
             tab.onConfirmedClose = nil
             pending()
         }
+    }
+
+    /// whether this Scout or incognito window can close now. false: a page has yet to answer its `beforeunload`,
+    /// and the window closes once every page has let go, one asked at a time
+    func mayClose(_ window: NSWindow) -> Bool {
+        let pages = [peekTab].compactMap { $0 } + (privateSpace?.tabs ?? [])
+        if let asking = pages.first(where: { $0.onConfirmedClose != nil }) {
+            showToAsk(asking)
+            return false
+        }
+        guard let page = pages.first(where: { !leftPages.contains($0.id) && !$0.tryClose() }) else { return true }
+        leftPages.insert(page.id)
+        onceLeft(page) { [weak window] in window?.performClose(nil) }
+        return false
+    }
+
+    /// brings `tab` on screen for its leave prompt, out from under a Peek the closing window has already asked
+    func showToAsk(_ tab: BrowserTab) {
+        if leftPages.contains(tab.id), tab !== peekTab { closePeek() }
+        focus(tab)
+    }
+
+    /// the user stays on a page: a window closing for it stays too, and asks afresh next time
+    func stayOnPage() {
+        leftPages = []
+        filesScoutPage = true
     }
 
     /// every pane of a split; `keepingPin` sleeps a pinned split's open panes
@@ -1332,11 +1652,11 @@ final class TabManager {
     /// ask the on-device model for a short name for a pinned tab or favourite
     /// whose title is a mouthful; never touches a tab you named yourself
     private func tidyTitle(for tab: BrowserTab, url: URL, title: String) {
+        guard tab.isPinned || tab.isEssential else { return }
         guard Addons.canRun(IntelligenceKeys.tidyTitles, inPrivate: tab.isPrivate) else {
             tidyBreadcrumb("skip (switch/readiness) \(url.host() ?? "?")")
             return
         }
-        guard tab.isPinned || tab.isEssential else { return }
         guard tab.customName == nil else {
             tidyBreadcrumb("skip (custom name set) \(url.host() ?? "?")")
             return
@@ -1501,16 +1821,18 @@ final class TabManager {
         guard let scheme = url.scheme, scheme == "http" || scheme == "https" else { return }
         Task { [weak tab] in
             try? await Task.sleep(for: .milliseconds(1500))
-            guard let tab, tab.url == url, !tab.holdsAgentFill else { return }
-            guard let text = await PageText.extract(from: tab.webView), !tab.holdsAgentFill else { return }
+            guard let tab, tab.url == url, !tab.isBare else { return }
+            guard let text = await PageText.extract(from: tab.webView), !tab.isBare else { return }
             await index.record(url: url, title: tab.title, body: text)
         }
     }
 
     static let lockablePageTextPurgedKey = "pageTextLockablePurged"
 
-    /// once per install: drops text indexed from a space that now asks for Touch ID
+    /// at launch: erases the page text an earlier run still owed, and once per install drops text indexed from a space
+    /// that now asks for Touch ID
     func purgeLockablePageText() async {
+        for profile in profiles { await profile.pageIndex.eraseSaved() }
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: Self.lockablePageTextPurgedKey) else { return }
         let lockable = Set(spaces.lazy.filter(\.requiresUnlock).map(\.id))
@@ -1563,8 +1885,19 @@ final class TabManager {
                 closedAt: Date(),
                 act: act,
                 profileID: grid?.id,
-                sleeps: sleeps),
+                sleeps: sleeps,
+                browsedAs: tab.profileID,
+                hasOwnProfile: overrideStore(of: tab) != nil,
+                keepsLoaded: tab.keepsLoaded,
+                homeLanding: tab.homeLanding),
             at: 0)
+        if tab.hasLivePage {
+            closedTabs[0].closing = tab
+            tab.onLastState = { [weak self, id = tab.id] state in
+                guard let self, let at = closedTabs.firstIndex(where: { $0.id == id && $0.act === act }) else { return }
+                closedTabs[at].interactionState = state
+            }
+        }
         if !act.isRegistered { registerReopen(act) }
         // the stack drops whole acts, oldest first, and never the one in progress
         while closedTabs.count > Self.closedTabLimit, let last = closedTabs.last, last.act !== act {
@@ -1712,13 +2045,23 @@ final class TabManager {
         return reopenable.first.flatMap { reopen(act: $0.act) }
     }
 
-    /// the closed stack as ⇧⌘T and the command bar see it: nothing that asks the owner first,
-    /// and a pin or favourite that only slept while it still is one, still asleep
+    /// the closed stack as ⇧⌘T and the command bar see it: nothing that asks the owner first or whose
+    /// profile is gone, and a pin or favourite that only slept while it still is one, still asleep
     var reopenable: [ClosedTab] { closedTabs.filter(reopens) }
 
     private func reopens(_ closed: ClosedTab) -> Bool {
-        closed.lockSpaceID.flatMap(owner(of:)) == nil
+        closed.lockSpaceID.flatMap(owner(of:)) == nil && hasProfile(closed) && (TabProfiles.isOn || !losesProfile(closed))
             && (!closed.sleeps || allTabs.contains { $0.id == closed.id && ($0.isPinned || $0.isEssential) && $0.pendingURL != nil })
+    }
+
+    private func hasProfile(_ closed: ClosedTab) -> Bool {
+        (closed.profileID ?? closed.browsedAs).map { core.profile($0) != nil } ?? true
+    }
+
+    /// its space is gone, and the one it would land in browses as another profile
+    private func losesProfile(_ closed: ClosedTab) -> Bool {
+        closed.profileID == nil && !closed.sleeps && !spaces.contains { $0.id == closed.spaceID }
+            && closed.browsedAs.map { $0 != currentSpace.profileID } == true
     }
 
     /// bring back every tab and folder `act` closed. it leaves ⌘Z either way, and
@@ -1829,6 +2172,8 @@ final class TabManager {
 
     private func reopenTab(_ closed: ClosedTab) -> BrowserTab? {
         closedTabs.removeAll { $0.id == closed.id }
+        let strays = losesProfile(closed)
+        guard hasProfile(closed), TabProfiles.isOn || !strays else { return nil }
         if closed.sleeps {
             guard let kept = allTabs.first(where: { $0.id == closed.id }), kept.isPinned || kept.isEssential
             else { return nil }
@@ -1848,6 +2193,8 @@ final class TabManager {
             let tab = BrowserTab(id: id, restoring: closed.url, pinned: false, dataStore: profile.dataStore)
             tab.isEssential = true
             tab.pinnedURL = closed.pinnedURL ?? closed.url
+            tab.homeLanding = closed.homeLanding
+            tab.keepsLoaded = closed.keepsLoaded
             tab.customName = closed.customName
             tab.adopt(restoredTitle: closed.title)
             tab.adopt(interactionState: closed.interactionState)
@@ -1869,10 +2216,13 @@ final class TabManager {
         let space = spaces.first { $0.id == closed.spaceID } ?? currentSpace
         if space.id != selectedSpaceID { selectSpace(space) }
 
+        let own = (closed.hasOwnProfile || strays) && TabProfiles.isOn ? core.profile(closed.browsedAs)?.dataStore : nil
         let tab = BrowserTab(
-            id: id, configuration: BrowserTab.defaultConfiguration(dataStore: dataStore(for: space)))
+            id: id, configuration: BrowserTab.defaultConfiguration(dataStore: own ?? dataStore(for: space)))
         tab.isPinned = closed.isPinned
         tab.pinnedURL = closed.pinnedURL
+        tab.homeLanding = closed.homeLanding
+        tab.keepsLoaded = closed.keepsLoaded
         tab.customName = closed.customName
         wire(tab)
         space.tabs.append(tab)
@@ -1894,7 +2244,17 @@ final class TabManager {
         ExtensionManager.shared.tabDidOpen(tab)
         selectedTabID = tab.id
 
-        if let state = closed.interactionState {
+        if let closing = closed.closing, closing.closingPage != nil {
+            Task { bringBack(closed.url, state: await closing.lastState(), in: tab) }
+        } else {
+            bringBack(closed.url, state: closed.interactionState, in: tab)
+        }
+        scheduleSave()
+        return tab
+    }
+
+    private func bringBack(_ url: URL, state: Any?, in tab: BrowserTab) {
+        if let state = SecretText.cleaned(state) {
             // assigning the session blob *is* the navigation — WebKit replays the
             // entry rather than starting a fresh load, so the page comes back
             // where you left it
@@ -1903,25 +2263,43 @@ final class TabManager {
             // ordinary load so the tab never comes back blank
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak tab] in
                 guard let tab, tab.webView.url == nil, !tab.webView.isLoading else { return }
-                tab.load(closed.url)
+                tab.load(url)
             }
         } else {
-            tab.load(closed.url)
+            tab.load(url)
         }
-        scheduleSave()
-        return tab
     }
 
     // MARK: - Site permissions
 
-    /// the first queued question from a page this window has on screen; a background
-    /// tab's waits until it is shown. the queue is shared by every window
+    /// the first queued question from a page this window has on screen, its Peek's aside; a
+    /// background tab's waits until it is shown. the queue is shared by every window
     var currentPermissionRequest: PermissionRequest? {
-        permissionQueue.first { shows($0.tabID) }
+        permissionQueue.first { shows($0.tabID) && !isPeek($0.tabID) }
     }
 
-    private func shows(_ id: BrowserTab.ID?) -> Bool {
-        id.map(onScreenTabIDs.contains) ?? (kind == .main)
+    /// the open Peek's own question, drawn on the Peek
+    var peekPermissionRequest: PermissionRequest? {
+        permissionQueue.first { isPeek($0.tabID) }
+    }
+
+    /// an outside agent's saved fill the user hasn't answered, over a page this window has on screen
+    var currentAgentFill: AgentFillRequest? {
+        AgentBridge.shared.fills.first { !$0.isAnswered && shows($0.tabID) && !isPeek($0.tabID) }
+    }
+
+    /// the same for the open Peek, drawn on the Peek
+    var peekAgentFill: AgentFillRequest? {
+        AgentBridge.shared.fills.first { !$0.isAnswered && isPeek($0.tabID) }
+    }
+
+    private func isPeek(_ id: BrowserTab.ID?) -> Bool { id != nil && id == peekTab?.id }
+
+    /// a locked space's own page asks nothing on screen until the space opens
+    func shows(_ id: BrowserTab.ID?) -> Bool {
+        guard let id else { return kind == .main }
+        return onScreenTabIDs.contains(id)
+            && !(SpaceLock.shared.isLocked(currentSpace) && currentSpace.tabs.contains { $0.id == id })
     }
 
     /// the remembered answer to all of `permissions`; one "no" is a no, so a page that asked
@@ -1962,11 +2340,11 @@ final class TabManager {
                 isEphemeral: isEphemeral, respond: decide))
     }
 
-    /// answer the question on screen. `remember` is the "don't ask again for
-    /// this site" case — an unremembered answer covers this request only
-    func answerPermission(_ decision: PermissionDecision, remember: Bool) {
-        guard let index = permissionQueue.firstIndex(where: { shows($0.tabID) }) else { return }
-        let request = permissionQueue.remove(at: index)
+    /// answer `request`, or nothing once it no longer waits on this window's screen. `remember` is the
+    /// "don't ask again for this site" case — an unremembered answer covers this request only
+    func answer(_ request: PermissionRequest, _ decision: PermissionDecision, remember: Bool) {
+        guard shows(request.tabID), let index = permissionQueue.firstIndex(where: { $0 === request }) else { return }
+        permissionQueue.remove(at: index)
         if remember {
             for permission in request.permissions {
                 request.store.set(decision, for: request.origin, permission, ephemeral: request.isEphemeral)
@@ -1992,7 +2370,6 @@ final class TabManager {
         tab.stopLoading()
         TabStateStore.remove(tab.id)
         ExtensionManager.shared.tabDidClose(tab)
-        PasskeyBridge.shared.answer(nil, for: tab.id)
         for manager in BrowserWindows.shared.allManagers { manager.forgetSelection(of: tab.id) }
     }
 
@@ -2001,29 +2378,34 @@ final class TabManager {
     private func abandonQuestions(of tab: BrowserTab) {
         denyPermissions(of: tab)
         WebNotifications.shared.forgetPage(in: tab.id)
+        PasskeyBridge.shared.answer(nil, for: tab.id)
         tab.abandonDialog()
     }
 
     /// the document that asked is gone: a new main-frame page never inherits its questions
     func denyPermissions(of tab: BrowserTab) {
         let doomed = permissionQueue.filter { $0.tabID == tab.id }
-        permissionQueue.removeAll { $0.tabID == tab.id }
+        if !doomed.isEmpty { permissionQueue.removeAll { $0.tabID == tab.id } }
         for request in doomed { request.abandon() }
         AgentBridge.shared.task(of: tab.id)?.denyPermissions(for: tab.id)
+        for fill in AgentBridge.shared.fills where fill.tabID == tab.id { fill.answer(nil) }
     }
 
     // MARK: - Peek / Glance
 
-    /// open `url` in the floating Peek preview (⇧-click a link). reuses the open
-    /// preview if there is one. born in the current space's jar so logins carry over.
-    func peek(_ url: URL) {
-        if let existing = peekTab {
+    /// open `url` in the floating Peek preview (⇧-click a link). reuses an open preview of the
+    /// same space and jar. born in `opener`'s jar, else its space's, so logins carry over.
+    func peek(_ url: URL, from opener: BrowserTab? = nil) {
+        let space = opener.flatMap(space(of:)) ?? currentSpace
+        let store = overrideStore(of: opener) ?? dataStore(for: space)
+        if let existing = peekTab, opener === existing || peekSpace === space && existing.dataStore === store {
             // a repeat of the open link must not restart its page
             if existing.url != url, existing.lastAttemptedURL != url { existing.load(url) }
             return
         }
-        let config = BrowserTab.defaultConfiguration(dataStore: dataStore(for: currentSpace))
-        let tab = BrowserTab(configuration: config)
+        closePeek()
+        peekSpace = space
+        let tab = BrowserTab(configuration: BrowserTab.defaultConfiguration(dataStore: store))
         wire(tab)
         core.windowLocal.add(tab)
         // before the load: an extension can't answer a content script whose tab it was never told of
@@ -2039,11 +2421,12 @@ final class TabManager {
             DispatchQueue.main.async { [weak self] in self?.selectedTab?.webHost?.focusHostedWebView() }
         }
         abandonQuestions(of: peek)
+        miniPlayer.exitIfActive(for: peek)
         peek.retire()
         peek.stopLoading()
         ExtensionManager.shared.tabDidClose(peek)
         core.windowLocal.remove(peek)
-        peekTab = nil
+        (peekTab, peekSpace) = (nil, nil)
     }
 
     /// closes the Peek when `tab` is it, a turn later: its web view is still mid-callback
@@ -2055,18 +2438,18 @@ final class TabManager {
     }
 
     /// promote the Peek preview into a real tab in the current space. The live page
-    /// moves over (scroll, forms, playback) when it shares the space's jar, else reloads there
+    /// moves over (scroll, forms, playback) in the space's jar or a profile of its own, else reloads there
     @discardableResult
     func promotePeek(select: Bool = true) -> BrowserTab? {
         guard let peek = peekTab, let url = peek.url ?? peek.lastAttemptedURL else {
             closePeek()
             return nil
         }
-        guard peek.dataStore === dataStore(for: currentSpace) else {
+        guard peek.dataStore === overrideStore(of: peek) ?? dataStore(for: currentSpace) else {
             closePeek()
             return newTab(url: url, select: select)
         }
-        peekTab = nil
+        (peekTab, peekSpace) = (nil, nil)
         core.windowLocal.remove(peek)
         insert(peek, into: currentSpace, select: select, announce: false)
         return peek
@@ -2100,9 +2483,10 @@ final class TabManager {
         case nil:
             tab?.load(url)
         case .peek:
-            peek(url)
+            peek(url, from: tab)
         case .scout:
-            ScoutWindow.open(url, like: tab.flatMap(space(of:)) ?? currentSpace)
+            ScoutWindow.open(
+                url, like: tab.flatMap(origin(of:)) ?? currentSpace, as: TabProfiles.isOn ? tab?.profileID : nil)
         case .foregroundTab where kind == .scout, .backgroundTab where kind == .scout:
             let profile = tab?.profileID ?? currentSpace.profileID
             if let browser = BrowserWindows.shared.browserScope {
@@ -2125,11 +2509,11 @@ final class TabManager {
             }
         case .foregroundTab:
             closePeek(openerOf: tab)
-            newTab(url: url, select: true)
+            newTab(url: url, select: true, browsingIn: overrideStore(of: tab))
         case .split:
-            openBeside(newTab(url: url, select: false))
+            openBeside(newTab(url: url, select: false, browsingIn: overrideStore(of: tab)))
         case .backgroundTab:
-            newTab(url: url, select: false)
+            newTab(url: url, select: false, browsingIn: overrideStore(of: tab))
         }
     }
 
@@ -2397,7 +2781,7 @@ final class TabManager {
                 deviationStaysInPinned = true
             }
 
-            let separated = newTab(url: separatedURL, select: false)
+            let separated = newTab(url: separatedURL, select: false, browsingIn: overrideStore(of: tab))
             place(separated, at: PinnedSeparationDestination.current, near: tab)
 
             // keep viewing the page you'd navigated to, wherever it now lives
@@ -2549,17 +2933,14 @@ final class TabManager {
                 && !space.isFoldered($0.id)
         }
         guard !doomed.isEmpty else { return }
-        archiveAndClose(doomed, in: space, act: ClosedAct(name: "Clear Today's Tabs", archives: true))
+        archiveAndClose(doomed, in: space, act: ClosedAct(name: "Clear Unpinned Tabs", archives: true))
     }
 
     /// file `doomed` in the archive and close them as `act`
     private func archiveAndClose(_ doomed: [BrowserTab], in space: Space, act: ClosedAct) {
         SpotlightIndex.forget(.items(Set(doomed.map(\.id))))
         for tab in doomed {
-            if !tab.isPrivate, let url = tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL {
-                core.profile(of: space).archive.add(
-                    id: tab.id, url: url, title: tab.displayTitle, spaceName: space.name, space: space.id, name: tab.customName)
-            }
+            file(tab, from: space, byHand: true)
             rememberClosed(tab, from: space, act: act)
             detachFromSplit(tab)
             letGo(of: tab)
@@ -2575,7 +2956,7 @@ final class TabManager {
     @discardableResult
     func duplicateTab(_ tab: BrowserTab) -> BrowserTab? {
         guard let url = tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL else { return nil }
-        return newTab(url: url)
+        return newTab(url: url, browsingIn: overrideStore(of: tab))
     }
 
     /// from the row on screen to the next of those ⌘1–9 counts, favourites first
@@ -2594,6 +2975,9 @@ final class TabManager {
     /// whole points of the page area this window's card last laid out; a web view in no window has it
     @ObservationIgnored var pageSize = BrowserTab.unseenSize
 
+    /// the command bar's top hit, loading unseen until plain Return shows it; see `holdTopHit`
+    @ObservationIgnored var heldTopHit: (host: String, url: URL, tab: BrowserTab, expiry: Timer)?
+
     /// every callback acts on `tab.manager` when it fires: a shared tab's window
     /// is whichever has it then, not the one that made it
     func wire(_ tab: BrowserTab) {
@@ -2602,6 +2986,8 @@ final class TabManager {
         if let view = tab.madeWebView, view.window == nil { view.setFrameSize(pageSize) }
         tab.onRequestNewTab = { [weak tab] configuration, features in
             guard let tab, let owner = tab.manager else { return nil }
+            // nothing an incognito page opens may keep what it saves
+            if tab.isPrivate, configuration.websiteDataStore.isPersistent { return nil }
             // an app's plain new-tab link is a tab in the browser, in the app's jar
             if let app = owner.webApp, !ScoutWindow.wantsOwnWindow(features),
                 let browser = BrowserWindows.shared.browserScope
@@ -2615,7 +3001,7 @@ final class TabManager {
             // to put a second page in. the configuration carries the opener's jar
             if owner.kind == .scout || ScoutWindow.wantsOwnWindow(features) {
                 return ScoutWindow.openPopup(
-                    configuration: configuration, features: features, like: owner.space(of: tab) ?? owner.currentSpace)
+                    configuration: configuration, features: features, like: owner.origin(of: tab) ?? owner.currentSpace)
             }
             // beside its opener, whose jar it carries; shown only where that space is
             let home = owner.space(of: tab) ?? owner.currentSpace
@@ -2624,11 +3010,10 @@ final class TabManager {
         }
         tab.onRequestClose = { [weak tab] in
             guard let tab, let owner = tab.manager else { return }
-            // a Scout window *is* its page: closing the page closes the window
-            if owner.kind == .scout {
-                BrowserWindows.shared.window(of: owner)?.performClose(nil)
+            if tab.isPinned {
+                owner.closeAndKeepPinned(tab)
             } else {
-                owner.close(tab)
+                owner.close(tab, files: false)
             }
         }
         tab.onOpenLink = { [weak tab] url, click in
@@ -2650,11 +3035,12 @@ final class TabManager {
                 // a diagnostic run's pages stay out of history; a self-test's land in its lab copy's own data
                 if !SelfTest.isRequested, ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] != nil { return }
             #endif
-            if !ContentBlocker.shared.isAdult(url), let profile = owner.core.profile(tab.profileID) {
-                // a Peek has no space of its own; it counts as the one it was opened over
-                let space = owner.space(of: tab) ?? (tab.isEssential ? nil : owner.currentSpace)
+            guard let profile = owner.core.profile(tab.profileID) else { return }
+            let (space, isKept) = owner.filing(of: tab)
+            guard isKept else { return }
+            ContentBlocker.shared.unlessAdult(url) { [weak owner, weak tab] in
                 profile.history.record(url: url, title: title, space: space?.id)
-                if space?.requiresUnlock != true { owner.indexPageText(tab, into: profile.pageIndex, url: url) }
+                if space?.requiresUnlock != true, let owner, let tab { owner.indexPageText(tab, into: profile.pageIndex, url: url) }
             }
         }
     }
@@ -2731,7 +3117,6 @@ final class TabManager {
     var onScreenTabIDs: Set<BrowserTab.ID> {
         var ids: Set<BrowserTab.ID> = []
         if let selected = selectedTab { ids.insert(selected.id) }
-        if let override = contentOverride { ids.insert(override.id) }
         if let peekTab { ids.insert(peekTab.id) }
         if let group = displayedSplitGroup { ids.formUnion(group.tabIDs) }
         if let privateSpace { ids.formUnion(privateSpace.tabs.map(\.id)) }
@@ -2774,10 +3159,17 @@ final class TabManager {
         .sorted { $0.lastAccessed > $1.lastAccessed }
     }
 
-    /// one at a time, each checked again as its turn comes
-    private func putToSleep(_ tabs: [BrowserTab]) async {
-        for tab in tabs {
-            await tab.sleepIfIdle { [weak self] in self?.awakeTabIDs.contains(tab.id) == false }
+    /// one at a time, each checked again as its turn comes. when memory is `critical` all are asked at once
+    /// whether they may, so stuck pages cost one wait between them
+    private func putToSleep(_ tabs: [BrowserTab], critical: Bool = false) async {
+        func isIdle(_ tab: BrowserTab) -> Bool { !awakeTabIDs.contains(tab.id) }
+        guard critical else {
+            for tab in tabs { await tab.sleepIfIdle { isIdle(tab) } }
+            return
+        }
+        let answers = tabs.map { tab in Task { await tab.maySleep(critical: true) { isIdle(tab) } } }
+        for (tab, answer) in zip(tabs, answers) {
+            if await answer.value { await tab.sleep { isIdle(tab) } }
         }
     }
 
@@ -2797,7 +3189,7 @@ final class TabManager {
     /// critical pressure sleeps every background tab that may sleep; a warning, those past the newest few
     func relieveMemoryPressure(critical: Bool = true) async {
         let candidates = sleepCandidates()
-        await putToSleep(critical ? candidates : Array(candidates.dropFirst(Self.awakeTabCount)))
+        await putToSleep(critical ? candidates : Array(candidates.dropFirst(Self.awakeTabCount)), critical: critical)
     }
 
     private func watchMemoryPressure() {
@@ -2824,7 +3216,7 @@ final class TabManager {
         watchLastWindow()
     }
 
-    /// with no browser window left, nothing is on screen: every tab that may sleep does
+    /// with no browser window left, every tab that may sleep does, but those another window shows
     private func watchLastWindow() {
         guard PerfFlags.sleepsWithNoWindow, !Self.watchesLastWindow else { return }
         Self.watchesLastWindow = true
@@ -2840,7 +3232,10 @@ final class TabManager {
     func releaseWithNoWindow() async {
         let playing = miniPlayer.tab?.id
         for tab in allTabs where tab.id != playing {
-            await tab.sleepIfIdle { !BrowserWindows.shared.hasMainWindow }
+            await tab.sleepIfIdle {
+                let windows = BrowserWindows.shared
+                return !windows.hasMainWindow && !windows.allManagers.contains { $0.onScreenTabIDs.contains(tab.id) }
+            }
         }
     }
 
@@ -2868,10 +3263,7 @@ final class TabManager {
             guard !stale.isEmpty else { continue }
             SpotlightIndex.forget(.items(Set(stale.map(\.id))))
             for tab in stale {
-                if let url = tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL {
-                    core.profile(of: space).archive.add(
-                        id: tab.id, url: url, title: tab.title, spaceName: space.name, space: space.id, name: tab.customName)
-                }
+                file(tab, from: space, byHand: false)
                 letGo(of: tab)
                 space.tabs.removeAll { $0.id == tab.id }
             }
@@ -2888,11 +3280,41 @@ final class TabManager {
         }
     }
 
+    /// `tab` in its profile's archive, unless it is incognito or never had a page. a Scout's goes under the space it was
+    /// opened from, with no id if that was another app
+    private func file(_ tab: BrowserTab, from space: Space, byHand: Bool) {
+        guard !tab.isPrivate, let url = tab.pinnedURL ?? tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL, url.scheme != "about"
+        else { return }
+        let own = space === privateSpace ? filing(of: tab) : (space, true)
+        guard own.isKept else { return }
+        core.profile(of: space).archive.add(
+            id: tab.id, url: url, title: tab.displayTitle, spaceName: space.name,
+            space: own.space === privateSpace ? nil : own.space?.id, name: tab.customName, isManual: byHand)
+    }
+
+    /// a page picked in the Library, in a new tab; a locked space asks to be opened first, and nothing opens
+    @discardableResult func openFromLibrary(_ url: URL) -> BrowserTab? {
+        asksToUnlock(overFavourite: true) ? nil : newTab(url: url)
+    }
+
     /// reopen an archived tab in the current space and drop it from the archive
     func restoreFromArchive(_ entry: ArchiveEntry) {
-        let tab = newTab(url: entry.url)
+        guard let tab = openFromLibrary(entry.url) else { return }
         if !tab.isPrivate { tab.customName = entry.name }
         archive.remove(entry)
+    }
+
+    /// drops an archived tab and the visit its row stood for; one made since, or seen only in a locked space, stays
+    func deleteFromArchive(_ entry: ArchiveEntry) {
+        let profile = currentProfile, locked = SpaceLock.shared.lockedIDs
+        let isItsVisit = { (page: HistoryEntry) in
+            page.url == entry.url && page.lastVisited <= entry.archivedAt && !page.isHidden(by: locked)
+        }
+        profile.archive.remove(entry)
+        guard profile.history.entries.contains(where: isItsVisit) else { return }
+        profile.history.forget(where: isItsVisit)
+        // the command bar lists a page's indexed text as history
+        Task { await profile.pageIndex.forget([entry.url]) }
     }
 
     // MARK: - Spaces
@@ -2906,8 +3328,11 @@ final class TabManager {
 
     func selectSpace(_ space: Space, animatePosition: Bool = true) {
         guard kind == .main, space.id != selectedSpaceID, spaces.contains(where: { $0.id == space.id }) else { return }
+        // ahead of every write below: its flush runs the views those would make stale
+        if animatePosition { startGlide(to: space) }
         switchSlides = false
-        selectedTab?.touch()
+        let held = swipeOrigin != nil
+        if !held { selectedTab?.touch() }
         if let from = spaces.firstIndex(where: { $0.id == selectedSpaceID }),
             let to = spaces.firstIndex(where: { $0.id == space.id })
         {
@@ -2915,61 +3340,95 @@ final class TabManager {
         }
         selectedSpaceID = space.id
         // where the next launch — and the next window — starts
-        core.persistedSpaceID = space.id
+        if !held { core.persistedSpaceID = space.id }
         // a staged split selection is per-space; leaving the space discards it
         clearSelection()
         closeAddressEdit()
         endZap()
-        // the real selection now matches any release-time content override; drop
-        // it so the web card reads straight from selectedTab again
-        endContentSwitch()
-        scheduleSave()
+        if !held { scheduleSave() }
         // lands on what this window last showed here: a favourite or the space's own tab
         prepareCurrentSpace()
-        selectedTab?.touch()
+        if !held { selectedTab?.touch() }
         // the switch, not the sidebar's pager, drives the backdrop cross-fade, so it
         // runs with the sidebar collapsed; a live swipe drives the position itself
         if animatePosition {
-            animateSpacePosition(to: spaces.firstIndex(where: { $0.id == space.id }))
+            animateSpacePosition(to: spaces.firstIndex(where: { $0.id == selectedSpaceID }))
         }
+    }
+
+    /// Switching speed, in seconds
+    private var switchDuration: Double {
+        UserDefaults.standard.object(forKey: "spaceTransitionDuration") as? Double ?? 0.2
     }
 
     /// glide both positions to a space index at the sidebar pager's pace (same
     /// key), so a shown filmstrip slides in step with the backdrop
     private func animateSpacePosition(to index: Int?) {
+        let hasSetOff = sent != nil, goal = glideGoal
+        glideGoal = nil
+        if sent?.colour != index.map(Double.init) { glideStart = nil }
+        // a view that re-runs while the positions are announced below still reads the old ones
+        defer { sent = nil }
+        // a jump whose switch ended on another space than it set off for: back on the one it left, in the real order
+        if let goal, goal != selectedSpaceID, let origin = glideOrigin.map(Double.init) {
+            (glideOrigin, glideStart) = (nil, nil)
+            stripLayer?.follow(origin)
+            sent = (origin, origin)
+            (spacePagePosition, backdropPosition) = (origin, origin)
+        }
         guard let index else { return }
         let target = Double(index)
-        guard target != spacePagePosition else { return }
-        let duration =
-            UserDefaults.standard.object(forKey: "spaceTransitionDuration") as? Double ?? 0.2
+        // a switch that ended back where it began still has layers to call back
+        guard target != spacePagePosition || hasSetOff else { return }
+        let duration = switchDuration
         // a jump of any length slides one slot (see `stripSpaces`): start one
         // slot short, with the origin drawn there
         let from = Int(spacePagePosition.rounded())
         if abs(index - from) > 1 {
             glideOrigin = from
             let start = target - (index > from ? 1 : -1)
+            // ahead of the views' updates: the strip's own may run before the one that brings it the position,
+            // and any may run while the position is announced
+            stripLayer?.follow(start)
+            sent = (start, start)
             spacePagePosition = start
             backdropPosition = start
+        } else if goal == nil, glideOrigin != nil {
+            glideOrigin = nil
         }
         switchSlides = true
         glideToken += 1
         let token = glideToken
         // eased, not sprung, so the two positions move together without overshoot
-        withAnimation(.easeInOut(duration: duration)) {
+        let glide = Animation.easeInOut(duration: duration).joined(at: glideStart, limit: duration / 2)
+        withAnimation(glide) {
             spacePagePosition = target
             backdropPosition = target
-        } completion: {
-            if token == self.glideToken { self.glideOrigin = nil }
         }
         // a view re-run for the switch while the write above is announced reads the old
         // position and is not told again: announce both once more, next turn
         DispatchQueue.main.async {
             guard token == self.glideToken else { return }
-            withAnimation(.easeInOut(duration: duration)) {
+            withAnimation(glide) {
                 self.withMutation(keyPath: \.spacePagePosition) {}
                 self.withMutation(keyPath: \.backdropPosition) {}
             }
+            // the slide runs in Core Animation, which no SwiftUI completion waits on
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration) {
+                if token == self.glideToken { self.glideOrigin = nil }
+            }
         }
+    }
+
+    /// a swipe's lift: what its switches held back is told once, for the space it ends on
+    func endSwipe() {
+        guard let origin = swipeOrigin else { return }
+        swipeOrigin = nil
+        settleSelection()
+        guard selectedSpaceID != origin else { return }
+        core.persistedSpaceID = selectedSpaceID
+        scheduleSave()
+        selectedTab?.touch()
     }
 
     func selectSpace(at index: Int, animatePosition: Bool = true) {
@@ -3104,9 +3563,18 @@ final class TabManager {
                 if haul.extensionFolders.contains(folder.id) { extensions += added } else { bookmarks += added }
                 continue
             }
-            guard let target = made.first(where: { $0.profileID == carrier.profileID })
-                    ?? spaces.first(where: { $0.profileID == carrier.profileID }) ?? made.first ?? spaces.first
-            else { continue }
+            var own = made.first(where: { $0.profileID == carrier.profileID })
+                ?? spaces.first(where: { $0.profileID == carrier.profileID })
+            if own == nil, let profile = core.profile(carrier.profileID) {
+                // a profile that receives only bookmarks gets a space to hold them
+                let space = Self.makeSpace(
+                    from: SpaceData(
+                        id: UUID(), name: profile.name, icon: "bookmark", appearance: SpaceAppearance(), profileID: profile.id,
+                        tabs: [], pinnedEntries: []))
+                spaces.append(space)
+                own = space
+            }
+            guard let target = own ?? made.first ?? spaces.first else { continue }
             var data = carrier
             data.profileID = target.profileID
             let loose = Self.makeSpace(from: data)
@@ -3182,12 +3650,15 @@ final class TabManager {
             spaces.filter { $0.profileID == target.profileID }.flatMap(\.tabs).flatMap {
                 [$0.pinnedURL, $0.url ?? $0.pendingURL].compactMap { $0?.absoluteString }
             })
+        let byID = Dictionary(source.tabs.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var added: [BrowserTab] = []
+        // the fold's new folders join `target.folders` once it ends; till then `madeByID` finds them
+        var made: [TabFolder] = [], madeByID: [TabFolder.ID: TabFolder] = [:]
         func fold(_ entries: [SidebarEntry], into list: inout [SidebarEntry]) {
             for entry in entries {
                 switch entry {
                 case .tab(let id):
-                    guard let tab = source.tabs.first(where: { $0.id == id }),
+                    guard let tab = byID[id],
                         let page = (tab.pinnedURL ?? tab.pendingURL)?.absoluteString, !held.contains(page)
                     else { continue }
                     added.append(tab)
@@ -3195,7 +3666,7 @@ final class TabManager {
                 case .folder(let id):
                     guard let folder = source.folder(id) else { continue }
                     let named = list.lazy.compactMap { entry -> TabFolder? in
-                        if case .folder(let id) = entry { target.folder(id) } else { nil }
+                        if case .folder(let id) = entry { target.folder(id) ?? madeByID[id] } else { nil }
                     }.first { $0.name == folder.name }
                     if let home = target.folder(id) ?? named {
                         fold(folder.children, into: &home.children)
@@ -3205,13 +3676,15 @@ final class TabManager {
                     let home = TabFolder(name: folder.name, isExpanded: folder.isExpanded)
                     fold(folder.children, into: &home.children)
                     if added.count > before {
-                        target.folders.append(home)
+                        made.append(home)
+                        madeByID[home.id] = home
                         list.append(.folder(home.id))
                     }
                 }
             }
         }
         fold(source.pinnedEntries, into: &target.pinnedEntries)
+        target.folders += made
         for tab in added {
             wire(tab)
             ExtensionManager.shared.tabDidOpen(tab)
@@ -3229,7 +3702,10 @@ final class TabManager {
         // what ⌘Z rebuilds it from: letting go deletes each tab's saved session
         let data = spaceData(of: space)
         let pages = Dictionary(
-            space.tabs.map { ($0.id, SavedPage(state: $0.persistableInteractionState, title: $0.title)) },
+            space.tabs.map { tab in
+                let own = tab.profileID.flatMap { $0 == space.profileID ? nil : $0 }
+                return (tab.id, SavedPage(state: tab.persistableInteractionState, title: tab.title, profile: own))
+            },
             uniquingKeysWith: { first, _ in first })
         spaces.remove(at: index)
         SpotlightIndex.forget(.items(Set([space.id] + space.tabs.map(\.id))))
@@ -3246,6 +3722,7 @@ final class TabManager {
             window.glideOrigin = nil
             window.essentialBySpace[space.id] = nil
             if window.selectedSpaceID == space.id {
+                window.closeAddressEdit()
                 window.selectedSpaceID = fallback
                 window.prepareCurrentSpace()
             }
@@ -3262,6 +3739,8 @@ final class TabManager {
     private struct SavedPage {
         let state: Any?
         let title: String
+        /// its own profile, when not the space's
+        let profile: Profile.ID?
     }
 
     private func restoreSpace(
@@ -3271,7 +3750,8 @@ final class TabManager {
         guard !spaces.contains(where: { $0.id == data.id }) else { return }
         var data = data
         if core.profile(data.profileID) == nil { data.profileID = Profile.defaultID }
-        let space = Self.makeSpace(from: data)
+        let own = TabProfiles.isOn ? pages.compactMapValues { core.profile($0.profile)?.dataStore } : [:]
+        let space = Self.makeSpace(from: data, tabStores: own)
         showEssential(data.selectedEssentialID, in: space)
         for tab in space.tabs {
             if let page = pages[tab.id] {
@@ -3362,6 +3842,7 @@ final class TabManager {
                 themeStepStack.endUndoGrouping()
             }
             lastThemeStep = replaying ? .distantPast : .now
+            if replaying { themeReplays += 1 }
         }
         let committed = space.persistedAppearance
         space.committedAppearance = appearance == committed ? nil : committed
@@ -3391,12 +3872,20 @@ final class TabManager {
 
     /// move a space to another profile, rebuilding its tabs' web views in that
     /// profile's jar. the pages reload signed in as the new profile
-    func setProfile(_ profileID: Profile.ID, for space: Space) {
+    /// `kept` tabs browse in their own profile, as do those already on another than the space's
+    func setProfile(_ profileID: Profile.ID, for space: Space, keeping kept: [BrowserTab.ID: Profile.ID] = [:]) {
         guard space.profileID != profileID, let profile = core.profile(profileID) else { return }
         let (id, old, shown) = (space.id, space.profileID, essential(in: space)?.id)
-        undo.registerUndo(withTarget: self) { manager in
+        var own: [BrowserTab.ID: Profile.ID] = [:]
+        if TabProfiles.isOn {
+            for tab in space.tabs {
+                let mine = kept[tab.id] ?? tab.profileID.flatMap { $0 == old ? nil : $0 }
+                if let mine, core.profile(mine) != nil { own[tab.id] = mine }
+            }
+        }
+        undo.registerUndo(withTarget: self) { [own] manager in
             guard let space = manager.spaces.first(where: { $0.id == id }) else { return }
-            manager.setProfile(old, for: space)
+            manager.setProfile(old, for: space, keeping: own)
             manager.showEssential(shown, in: space)
             if manager.currentSpace === space { manager.prepareCurrentSpace() }
         }
@@ -3405,7 +3894,7 @@ final class TabManager {
         undo.setActionName("Move Space to \(target.name)")
         space.profileID = profileID
         let store = dataStore(for: space)
-        for tab in space.tabs { tab.rebuildWebView(with: store) }
+        for tab in space.tabs { tab.rebuildWebView(with: own[tab.id].map(ProfileStore.dataStore(for:)) ?? store) }
         // the favourite it showed belongs to the profile it left
         space.selectedEssentialID = nil
         for manager in mainWindows {
@@ -3429,9 +3918,10 @@ final class TabManager {
     func adoptProfiles(_ incoming: [ProfileData]) {
         undo.disableUndoRegistration()
         defer { undo.enableUndoRegistration() }
-        for data in incoming where core.profile(data.id) == nil {
+        for data in incoming where core.profile(data.id) == nil && !ProfileStore.isDeleted(data.id) {
             profiles.append(Self.makeProfile(from: data))
         }
+        SitePermissionStore.copyOwedBlocks(into: profiles)
         scheduleSave()
     }
 
@@ -3451,6 +3941,10 @@ final class TabManager {
         where manager.kind != .main && manager.browses(in: profile.id) {
             BrowserWindows.shared.window(of: manager)?.close()
         }
+        for manager in mainWindows where manager.peekTab?.profileID == profile.id { manager.closePeek() }
+        for space in spaces where space.profileID != profile.id {
+            for tab in space.tabs where tab.profileID == profile.id { tab.rebuildWebView(with: dataStore(for: space)) }
+        }
         for space in spaces where space.profileID == profile.id {
             setProfile(Profile.defaultID, for: space)
         }
@@ -3468,6 +3962,7 @@ final class TabManager {
         AgentBridge.shared.powers[profile.id] = nil
         // before the jar goes: an extension controller still holding it keeps it on disk
         ExtensionManager.shared.profileDeleted(profile.id)
+        SitePermissionStore.forgetOwedBlocks(of: profile.id)
         profile.discardFiles()
         ProfileStore.destroy(profile.id)
         // what ⌘Z holds could name its tabs and jar
@@ -3475,46 +3970,18 @@ final class TabManager {
         scheduleSave()
     }
 
-    /// the page the web card shows: from swipe release, the incoming space's tab,
-    /// so the content moves with the slide; otherwise `selectedTab`
-    var displayedContentTab: BrowserTab? { contentOverride ?? selectedTab }
-    /// `displayedContentTab`, but nil while that is a locked space's own page
+    /// `selectedTab`, but nil while that is a locked space's own page
     var unlockedContentTab: BrowserTab? {
-        SpaceLock.shared.unlocked(displayedContentTab, in: currentSpace)
-    }
-    private var contentOverride: BrowserTab?
-
-    /// at swipe release: show the incoming space's already-mounted page until
-    /// `selectedTab` catches up at settle
-    func beginContentSwitch(toSpaceAt index: Int) {
-        guard spaces.indices.contains(index) else { return }
-        let space = spaces[index]
-        contentSpaceID = space.id
-        // a locked space shows none of its own pages: its lock screen takes over at settle
-        guard essential(in: space) != nil || !SpaceLock.shared.isLocked(space) else {
-            contentOverride = nil
-            return
-        }
-        let incoming = shownPage(in: space)
-        activateSplit(for: incoming, in: space)
-        contentOverride = incoming
+        SpaceLock.shared.unlocked(selectedTab, in: currentSpace)
     }
 
-    /// the space whose page is shown ahead of the switch committing (a swipe
-    /// released, or a run of quick swipes), or nil when it is the current one
-    private(set) var contentSpaceID: Space.ID?
-
-    /// a swipe came back to the current space: show its own page again
-    func endContentSwitch() {
-        contentOverride = nil
-        contentSpaceID = nil
-    }
+    /// the open Peek, or the page behind it
+    var frontPage: BrowserTab? { peekTab ?? unlockedContentTab }
 
     /// the current space and its neighbours, the only spaces whose pages stay
     /// mounted; each web view costs 200 MB+
     func neighborSpaceIDs() -> Set<Space.ID> {
-        let center = contentSpaceID ?? selectedSpaceID
-        guard let i = spaces.firstIndex(where: { $0.id == center }) else { return [] }
+        guard let i = spaces.firstIndex(where: { $0.id == selectedSpaceID }) else { return [] }
         var ids: Set<Space.ID> = [spaces[i].id]
         for j in [i - 1, i + 1] where spaces.indices.contains(j) { ids.insert(spaces[j].id) }
         return ids
@@ -3523,8 +3990,7 @@ final class TabManager {
     /// load the neighbouring spaces' active pages once a switch settles, so a
     /// later swipe mounts nothing mid-transition
     func hydrateNeighbors() {
-        let center = contentSpaceID ?? selectedSpaceID
-        guard let i = spaces.firstIndex(where: { $0.id == center }) else { return }
+        guard let i = spaces.firstIndex(where: { $0.id == selectedSpaceID }) else { return }
         for j in [i - 1, i + 1] where spaces.indices.contains(j) {
             activateSplit(for: shownPage(in: spaces[j]), in: spaces[j])
         }
@@ -3537,6 +4003,20 @@ final class TabManager {
             ContinuousClock.now - start < .seconds(1) {
             try? await Task.sleep(for: .milliseconds(4))
         }
+        #if ARTEMIS_LAB
+            if ContinuousClock.now - start >= .seconds(1) { Bench.markOnce("window never reported visible") }
+        #endif
+    }
+
+    /// the page `makeLaunchPageOnceVisible` makes takes this process for its first load
+    func asksSpareProcessForLaunchPage() {
+        guard PerfFlags.startsLaunchPageEarly, PerfFlags.startsLaunchProcessEarly, kind == .main,
+            SpaceLock.shared.unlocked(selectedTab ?? currentSpace.firstOpenTab, in: currentSpace) != nil
+        else { return }
+        BrowserTab.prewarmWebProcess()
+        #if ARTEMIS_LAB
+            Bench.mark("launch: spare web process asked")
+        #endif
     }
 
     /// the page launch will show gets its web view, unloaded, once a window is on screen (or
@@ -3579,14 +4059,11 @@ final class TabManager {
     // MARK: - Split view
 
     /// the split shown in the content area, or nil for the single-tab view. shown
-    /// only when the focused space tab belongs to a group and nothing is
-    /// overriding the view (a focused favourite, or an in-flight space swipe)
+    /// only when the focused space tab belongs to a group and no favourite is focused
     var displayedSplitGroup: SplitGroup? {
-        guard activeEssentialID == nil, contentOverride == nil,
-            let sel = selectedTabID(in: currentSpace)
-        else { return nil }
-        return currentSpace.splitGroup(containing: sel)
+        shownSplit(in: currentSpace)
     }
+
 
     /// `displayedSplitGroup`, but nil while it is a locked space's
     var unlockedSplitGroup: SplitGroup? { unlockedContentTab == nil ? nil : displayedSplitGroup }
@@ -3598,7 +4075,7 @@ final class TabManager {
     }
 
     /// tabs marked with ⌘/⇧-click in the sidebar, the target of every bulk action
-    var selection: Set<BrowserTab.ID> = []
+    var selection: Set<BrowserTab.ID> = [] { didSet { if selection != oldValue { tellPanels() } } }
 
     /// the selected tabs in list order, so a bulk action happens top to bottom; none while the space is locked
     var selectedTabs: [BrowserTab] {
@@ -3678,13 +4155,15 @@ final class TabManager {
         clearSelection()
     }
 
-    /// put the selection to sleep now, sparing whatever is on screen
+    /// put the selection to sleep now, sparing whatever is on screen or in use; what stays awake stays selected
     func hibernateSelection() {
-        let keep = visibleTabIDs
-        for tab in selectedTabs where !keep.contains(tab.id) && tab.canHibernate {
-            tab.hibernate()
+        let tabs = selectedTabs
+        Task {
+            for tab in tabs {
+                await tab.sleepIfIdle(asked: true) { [weak self] in self?.visibleTabIDs.contains(tab.id) == false }
+                if tab.pendingURL != nil { selection.remove(tab.id) }
+            }
         }
-        clearSelection()
     }
 
     func moveSelection(to space: Space) {
@@ -4018,7 +4497,7 @@ final class TabManager {
                 return
             }
             // a favourite on screen can't tile, and the tab under it may be a pane
-            guard activeEssentialID == nil, contentOverride == nil,
+            guard activeEssentialID == nil,
                 let focused = selectedTab(in: currentSpace), !focused.isEssential
             else { return }
             let tabs = currentSpace.tabs
@@ -4352,19 +4831,27 @@ final class TabManager {
             if !tab.isPrivate {
                 closed[id] = .init(
                     url: tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL, title: tab.title, name: tab.customName,
-                    state: tab.persistableInteractionState)
+                    state: tab.persistableInteractionState,
+                    profile: overrideStore(of: tab) == nil ? nil : tab.profileID, keepsLoaded: tab.keepsLoaded,
+                    homeLanding: tab.homeLanding)
             }
             discard(tab)
         }
         for (id, page) in change.opened where live[id] == nil {
+            let own = TabProfiles.isOn ? page.profile : nil
             guard let owner = to.lists.first(where: { $0.value.contains(.tab(id)) })?.key.owner,
-                let store = spaces.first(where: { $0.id == owner }).map(dataStore(for:))
+                let store = own.map({ core.profile($0)?.dataStore })
+                    ?? spaces.first(where: { $0.id == owner }).map(dataStore(for:))
                     ?? core.profile(owner)?.dataStore
             else { continue }
             let tab =
                 page.url.map { BrowserTab(id: id, restoring: $0, pinned: false, dataStore: store) }
                 ?? BrowserTab(id: id, configuration: BrowserTab.defaultConfiguration(dataStore: store))
             tab.customName = page.name
+            tab.keepsLoaded = page.keepsLoaded
+            // the anchor first: setting it clears the landing
+            tab.pinnedURL = to.anchors[id]
+            tab.homeLanding = page.homeLanding
             tab.adopt(restoredTitle: page.title)
             tab.adopt(interactionState: page.state)
             tab.hasUnsavedState = true
@@ -4413,10 +4900,11 @@ final class TabManager {
                 case .tab(let id):
                     guard let tab = live[id] else { return false }
                     guard !space.tabs.contains(where: { $0 === tab }) else { return true }
+                    let own = change.opened[id]?.profile == nil ? overrideStore(of: tab) : tab.dataStore
                     for other in spaces { other.tabs.removeAll { $0 === tab } }
                     lifted.removeAll { $0.1 === tab }
                     tab.isEssential = false
-                    tab.rebuildWebView(with: dataStore(for: space))
+                    tab.rebuildWebView(with: own ?? dataStore(for: space))
                     space.tabs.append(tab)
                     return true
                 case .folder(let id):
@@ -4529,6 +5017,8 @@ final class TabManager {
     /// called on every navigation, tab move and space switch
     func save() {
         SessionStore.saveInBackground(sessionSnapshot())
+        EaselPages.notePlaces()
+        if TabProfiles.isOn { TabProfiles.save(profileOverrides()) }
         saveTabStates()
         SpotlightIndex.scheduleRefresh()
     }
@@ -4537,6 +5027,7 @@ final class TabManager {
     /// with the process
     func saveNow() {
         SessionStore.save(sessionSnapshot())
+        if TabProfiles.isOn { TabProfiles.save(profileOverrides(), now: true) }
         saveTabStates(immediately: true)
     }
 
@@ -4544,7 +5035,8 @@ final class TabManager {
     /// backup restore has written it, in every browser window
     func reloadFromDisk() {
         guard let session = SessionStore.load(), !session.spaces.isEmpty else { return }
-        let rebuilt = session.spaces.map(Self.makeSpace(from:))
+        let stores = TabProfiles.restoredStores(live: Set(session.profiles.map(\.id)))
+        let rebuilt = session.spaces.map { Self.makeSpace(from: $0, tabStores: stores) }
         let old = spaces.flatMap(\.tabs) + core.allEssentials
         if let shown = miniPlayer.tab, old.contains(where: { $0 === shown }) { miniPlayer.dismiss() }
         // a close's teardown, less TabStateStore.remove: a restored tab can carry the same id
@@ -4556,6 +5048,7 @@ final class TabManager {
         }
 
         profiles = session.profiles.map(Self.makeProfile(from:))
+        SitePermissionStore.copyOwedBlocks(into: profiles)
         spaces = rebuilt
         selectedSpaceID = session.selectedSpaceID.flatMap { id in
             rebuilt.contains { $0.id == id } ? id : nil
@@ -4571,9 +5064,9 @@ final class TabManager {
         TabStateStore.sweep(keeping: Set((spaces.flatMap(\.tabs) + core.allEssentials).map(\.id)))
         for tab in restored { ExtensionManager.shared.tabDidOpen(tab) }
         for window in mainWindows {
+            window.closeAddressEdit()
             window.essentialBySpace = rememberedEssentials
-            window.endContentSwitch()
-            window.shownTabBySpace = [:]
+            for box in window.panels.values { box.id = nil }
             if !spaces.contains(where: { $0.id == window.selectedSpaceID }) { window.selectedSpaceID = selectedSpaceID }
             // nothing animates a restore, so the carousel and the backdrop have to be
             // put on the restored slot by hand or they park on the old one
@@ -4583,7 +5076,7 @@ final class TabManager {
             }
             window.prepareCurrentSpace()
         }
-        ProfileStore.reconcile(keeping: Set(profiles.map(\.id)))
+        if !SessionStore.awaitsRecovery() { ProfileStore.reconcile(keeping: Set(profiles.map(\.id))) }
         LiveRefresh.shared.reschedule()
         clearAllUndo()
     }
@@ -4595,16 +5088,17 @@ final class TabManager {
             let source = spaces.first(where: { space in space.tabs.contains { $0.id == tab.id } }),
             source.id != destination.id
         else { return }
+        let own = overrideStore(of: tab)
         recordingLayout("Move Tab") {
             // windows that showed it land where closing it would leave them: by their own pick,
             // or through the space's shared one
             let successor = source.successor(of: tab.id)
             let shownHere = selectedTab(in: source)?.id == tab.id
-            let shownElsewhere = BrowserWindows.shared.allManagers.filter { $0 !== self && $0.shownTabBySpace[source.id] == tab.id }
+            let shownElsewhere = BrowserWindows.shared.allManagers.filter { $0 !== self && $0.panel(source.id).id == tab.id }
             detachFromSplit(tab)
             let wasSelected = source.selectedTabID == tab.id
             source.tabs.removeAll { $0.id == tab.id }
-            for manager in shownElsewhere { manager.shownTabBySpace[source.id] = successor }
+            for manager in shownElsewhere { manager.panel(source.id).id = successor }
             if shownHere { setSelectedTab(successor, in: source) } else if wasSelected { source.selectedTabID = successor }
 
             // a pinned tab lands in the destination's pinned run
@@ -4614,7 +5108,7 @@ final class TabManager {
             destination.normalizeTree()
             showEssential(nil, in: destination)
             setSelectedTab(tab.id, in: destination)
-            tab.rebuildWebView(with: dataStore(for: destination))
+            tab.rebuildWebView(with: own ?? dataStore(for: destination))
             tab.touch()
             if selectedSpaceID == source.id { prepareCurrentSpace() }
             scheduleSave()
@@ -4720,7 +5214,15 @@ final class TabManager {
         }
     }
 
+    #if ARTEMIS_LAB
+    /// scheduleSave calls, each a disk and sync write
+    @ObservationIgnored var saveRequests = 0
+    #endif
+
     func scheduleSave() {
+        #if ARTEMIS_LAB
+        saveRequests += 1
+        #endif
         saveTask?.cancel()
         saveTask = Task {
             try? await Task.sleep(for: .seconds(1))
@@ -4758,7 +5260,8 @@ final class TabManager {
         return profile
     }
 
-    static func makeSpace(from data: SpaceData) -> Space {
+    /// `tabStores` holds the jars of tabs browsing in another profile than the space's
+    static func makeSpace(from data: SpaceData, tabStores: [UUID: WKWebsiteDataStore] = [:]) -> Space {
         // resolve the space's jar up front so its restored tabs are born in it
         let profileID = data.profileID ?? Profile.defaultID
         let store = ProfileStore.dataStore(for: profileID)
@@ -4769,7 +5272,7 @@ final class TabManager {
             let tab = BrowserTab(
                 id: record.id, restoring: url, pinned: record.isPinned,
                 pinnedURL: record.pinnedURL.flatMap(URL.init(string:)),
-                lastAccessed: record.lastAccessed, dataStore: store)
+                lastAccessed: record.lastAccessed, dataStore: tabStores[record.id] ?? store)
             if record.isPinned { tab.homeLanding = record.landing.flatMap(URL.init(string:)) }
             tab.keepsLoaded = record.keepsLoaded
             tab.customName = record.name
@@ -4943,6 +5446,10 @@ private struct LayoutChange {
         let title: String
         let name: String?
         let state: Any?
+        /// its own profile, when not its space's
+        let profile: Profile.ID?
+        let keepsLoaded: Bool
+        let homeLanding: URL?
     }
 
     let from: SidebarLayout

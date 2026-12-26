@@ -106,6 +106,23 @@ extension SelfTest {
         record(
             "import flow: sealed Chromium bookmarks keep their macOS line, with nothing said about reading them",
             sealed == "Readable once macOS allows it", sealed)
+        put(#"{"sidebar": {"cont"#, "\(support)/Arc/StorableSidebar.json")
+        put(#"{"items": ["#, "\(support)/Arc/StorableArchiveItems.json")
+        put("{}", "\(support)/Arc/User Data/Default/Preferences")
+        let arc = ArcImport.detect(home: home).first?.profiles.map(ImportSheet.contents) ?? []
+        put(
+            #"{"sidebar": {"containers": [{"spaces": ["S", {"title": "Work", "profile": {"custom": {"_0": {"directoryBasename": "Profile 1"}}}}]}]}}"#,
+            "\(support)/Arc/StorableSidebar.json")
+        let split = ArcImport.detect(home: home).first?.profiles ?? []
+        try? files.removeItem(at: home.appending(path: "\(support)/Arc"))
+        record(
+            "import flow: an Arc whose sidebar and archive files don't read says so, not that there's nothing to import",
+            arc == ["Couldn't read spaces and archived tabs"], "\(arc)")
+        record(
+            "import flow: an Arc archive file that doesn't read is named on every profile's row, and once in the result",
+            split.map(ImportSheet.contents) == ["Couldn't read archived tabs", "1 space · couldn't read archived tabs"]
+                && [split, split.filter { !$0.isDefault }].map(ImportModel.unread) == Array(repeating: "Couldn't read archived tabs", count: 2),
+            "\(split.map(ImportSheet.contents)), \(ImportModel.unread(split.filter { !$0.isDefault }) ?? "nothing said")")
         put("", "\(support)/Orion RC/Defaults/history")
         put(#"<?xml version="1.0"?><plist version="1.0"><dict/></plist>"#, "Library/SafariTechnologyPreview/Bookmarks.plist")
         let channels = (OrionImport.detect(home: home) + SafariImport.detect(home: home)).map { "\($0.name) \($0.bundleID)" }
@@ -169,7 +186,6 @@ extension SelfTest {
             "import flow: an archived tab carries the id of the imported space it came from, so that space's lock covers it",
             stamped == [shut.spaces.first?.id], "\(stamped)")
 
-        // History used days ago; Yab, used last, is never chosen unasked
         func used(_ name: String, _ bundleID: String, _ family: Family, days: Double) -> ImportedBrowser {
             let history = home.appending(path: "used-\(name)")
             FileManager.default.createFile(atPath: history.path, contents: Data())
@@ -188,7 +204,7 @@ extension SelfTest {
         }
         record(
             "import flow: the default browser is chosen first, else the one whose history changed last",
-            picks == ["Firefox", "Chrome", "Chrome"], "\(picks)")
+            picks == ["Firefox", "Yab", "Yab"], "\(picks)")
         let extensions = home.appending(path: "store-profile/Extensions")
         let store = "abcdefghijklmnopabcdefghijklmnop", unlisted = "ponmlkjihgfedcbaponmlkjihgfedcba"
         for (id, manifest) in [
@@ -224,7 +240,7 @@ extension SelfTest {
             CREATE TABLE password_notes(id INTEGER PRIMARY KEY, parent_id INTEGER, key TEXT, value BLOB, date_created INTEGER);
             INSERT INTO password_notes VALUES (1, 1, '', CAST('door code 42' AS BLOB), 0);
             """)
-        let noted = ChromiumData.logins([loginData], key: Data(count: 16))
+        let noted = ChromiumData.logins([loginData], key: Data(count: 16)).logins
         let notedCSV = PasswordStore.csv(noted.map { ($0.title, $0.url, $0.username, $0.password, "", $0.notes) })
         record(
             "import flow: a Chromium password's note comes across with it",
@@ -233,15 +249,32 @@ extension SelfTest {
             notedCSV)
 
         manager.importer = nil
-        ImportModel.open(in: manager, found: [usedBrowsers[2], usedBrowsers[0]])
+        ImportModel.open(in: manager, found: [usedBrowsers[2], usedBrowsers[0]], home: home)
         let opened = manager.importer
         manager.importer = nil
         record(
             "import flow: the sheet opens at once on browsers already found, the likeliest chosen",
-            opened?.looking == false && opened?.browser?.name == "Firefox", "\(opened?.browser?.name ?? "no sheet")")
+            opened?.looking == false && opened?.browser?.name == "Yab", "\(opened?.browser?.name ?? "no sheet")")
+
+        let contained = home.appending(path: "contained")
+        put(#"{"spaces": []}"#, "contained/Library/Containers/com.orriginal.browsa/Data/Library/Application Support/Browser/state.json")
+        let early = Importers.detect(home: contained, inContainers: false).filter { $0.family == .browsa }
+        ImportModel.open(in: manager, found: [], home: contained)
+        let sheet = manager.importer
+        for _ in 0..<50 where sheet?.browser == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        manager.importer = nil
+        record(
+            "import flow: another app's container is looked in once the sheet opens, not before",
+            early.isEmpty && sheet?.browser?.family == .browsa, "\(early.count), \(sheet?.browser?.name ?? "none")")
 
         testReimport(manager: manager, home: home)
         await testKeyless(manager: manager, home: home, put: put)
+        await testSealedLogins(manager: manager, home: home)
+        await testUnreadBeside(manager: manager, home: home)
+        await testShutBookmarks(manager: manager, home: home, put: put)
+        await testSafariUnread(manager: manager, home: home)
+        await testCutExport(home: home)
+        await testOddExport(home: home)
         await testKeptCookies(manager: manager, home: home)
         await testWebData(manager: manager, home: home)
         await testSafariExport(manager: manager, home: home)
@@ -366,7 +399,7 @@ extension SelfTest {
                 """, nil, nil, nil)
             sqlite3_close(db)
         }
-        let fox = GeckoImport.permissions(moz)
+        let fox = GeckoImport.permissions(moz)[0] ?? [:]
         record(
             "import flow: Firefox's lasting answers come across per origin; session, container and other kinds stay behind",
             fox == [
@@ -909,6 +942,33 @@ extension SelfTest {
         record(
             "import flow: a Safari export file that doesn't read is named, and the rest still comes",
             exportRead == "1 page · couldn't read Zahlungskarten.json", exportRead)
+
+        let rows = "Title,URL,Username,Password,Notes,OTPAuth\nExport,https://export.selftest.example/,ann,pw,,\n"
+        let chosen = home.appending(path: "chosen-logins.csv")
+        try? Data(rows.replacingOccurrences(of: "export.selftest", with: "chosen.selftest").utf8).write(to: chosen)
+        guard let logins = zipped(["Passwoerter.csv": Data(rows.utf8)], in: home, name: "safari-export-logins"),
+            let plain = await SafariImport.readExport(logins)
+        else { return record("import flow: a Safari export holding only passwords reads", false) }
+        var only = ImportedProfile(id: UUID(), key: "only", name: "Only", folder: home)
+        only.logins = .csvOnly(hint: "")
+        let needsFile = ImportedBrowser(name: "File", bundleID: "file", family: .safari, root: home, profiles: [only])
+        func passwords(_ browser: ImportedBrowser, file: URL? = nil) async -> [ImportModel.Line] {
+            let model = ImportModel(browsers: [browser])
+            model.choose(browser)
+            model.passwordFile = file
+            model.selection = [.passwords]
+            for each in browser.profiles { model.destinations[each.id] = profile.id }
+            await land(model, manager)
+            return doneLines(model)
+        }
+        let fresh = await passwords(plain), repeated = await passwords(plain)
+        let again = [await passwords(needsFile, file: chosen), await passwords(needsFile, file: chosen)].last ?? []
+        try? FileManager.default.removeItem(at: plain.root)
+        let nothingNew = [ImportModel.Line.ok("0 passwords into Artemis Passwords (1 already there or unusable). Now delete the exported file")]
+        record(
+            "import flow: an export read with passwords in it comes with the advice to delete it, also when it brought nothing new",
+            fresh == [.ok("1 password into Artemis Passwords. Now delete the exported file")] && repeated == nothingNew && again == nothingNew,
+            "\(fresh) \(repeated) \(again)")
     }
 
     /// Chrome's site searches and saved addresses; a keyword already taken here keeps its engine
@@ -1019,6 +1079,250 @@ extension SelfTest {
         guard sqlite3_open(file.path, &db) == SQLITE_OK else { return }
         sqlite3_exec(db, sql, nil, nil, nil)
         sqlite3_close(db)
+    }
+
+    /// logins the key opens land; the ones it doesn't are counted, once however many files hold them
+    private static func testSealedLogins(manager: TabManager, home: URL) async {
+        let (profile, drop) = scratch(manager, "Sealed Self-Test")
+        // Chromium wrote the plain ones unsealed, which any key opens
+        BrowserKeychain.labPassphrase = Data("lab".utf8)
+        defer {
+            BrowserKeychain.labPassphrase = nil
+            drop()
+        }
+        /// a profile holding `plain` logins the key opens, `sealed` it doesn't, and one saved without a password
+        func source(_ name: String, plain: Int, sealed: Int) -> ImportedProfile {
+            let files = ["Login Data", "Login Data For Account"].map { home.appending(path: "sealed/\(name)/\($0)") }
+            let open = (0..<plain).map { "('https://\(name)\($0).example/', 'ann', CAST('pw' AS BLOB), 'https://\(name)\($0).example/', 0)" }
+            let shut = (0..<sealed).map {
+                "('https://\(name)shut\($0).example/', 'ann', X'7631300102030405060708090a0b0c0d0e0f10', 'https://\(name)shut\($0).example/', 0)"
+            }
+            let rows = (open + shut + ["('https://none.example/', 'ann', X'', 'https://none.example/', 0)"]).joined(separator: ", ")
+            for file in files {
+                sqlite(
+                    file,
+                    """
+                    CREATE TABLE logins(origin_url TEXT, username_value TEXT, password_value BLOB, signon_realm TEXT,
+                      blacklisted_by_user INTEGER);
+                    INSERT INTO logins VALUES \(rows);
+                    """)
+            }
+            return ImportedProfile(
+                id: UUID(), key: name, name: name, folder: home, logins: .chromium(files), loginCount: ChromiumData.loginCount(files))
+        }
+        func run(_ profiles: [ImportedProfile]) async -> [ImportModel.Line] {
+            let browser = ImportedBrowser(name: "Sealed", bundleID: "sealed", family: .chromium, root: home, profiles: profiles)
+            let model = ImportModel(browsers: [browser])
+            model.choose(browser)
+            model.selection = [.passwords]
+            for each in profiles { model.destinations[each.id] = profile.id }
+            await land(model, manager)
+            return doneLines(model)
+        }
+        let some = await run([source("part", plain: 3, sealed: 2)])
+        record(
+            "import flow: passwords the key didn't open are counted in the result, as a warning",
+            some == [.warning("3 passwords into Artemis Passwords, 2 couldn't be opened")], "\(some)")
+        let beside = await run([source("whole", plain: 1, sealed: 0), source("shut", plain: 0, sealed: 4)])
+        record(
+            "import flow: a profile whose passwords all stay shut is counted beside one whose came in",
+            beside == [.warning("1 password into Artemis Passwords, 4 couldn't be opened")], "\(beside)")
+        var gone = source("gone", plain: 0, sealed: 0)
+        gone.logins = .csv(home.appending(path: "sealed/gone.csv"))
+        let named = await run([source("other", plain: 1, sealed: 0), gone])
+        record(
+            "import flow: a profile whose password file can't be read is named beside one whose came in",
+            named == [.warning("1 password into Artemis Passwords, none from gone")], "\(named)")
+        let all = await run([source("good", plain: 2, sealed: 0)])
+        record("import flow: a login saved without a password is no fault", all == [.ok("2 passwords into Artemis Passwords")], "\(all)")
+    }
+
+    /// a Safari export cut short after its first file
+    private static func testCutExport(home: URL) async {
+        var noise = SystemRandomNumberGenerator()
+        let history = Data(
+            #"{"metadata": {"data_type": "history"}, "history": [{"url": "https://cut.example/", "time_usec": 1.7e15}]}"#.utf8)
+        let rest = Data((0..<200_000).map { _ in UInt8.random(in: 0...255, using: &noise) })
+        guard let zip = zipped(["a.json": history, "b.bin": rest], in: home, name: "cut"), let bytes = try? Data(contentsOf: zip) else {
+            return record("import flow: the cut Safari export fixture is made", false)
+        }
+        let whole = await SafariImport.readExport(zip)
+        try? bytes.prefix(bytes.count / 2).write(to: zip)
+        let cut = await SafariImport.readExport(zip)
+        for each in [whole, cut] { each.map { try? FileManager.default.removeItem(at: $0.root) } }
+        record(
+            "import flow: a Safari export that only unpacks in part says so",
+            whole?.profiles.first?.unreadable == [] && cut?.profiles.first?.unreadable == ["all of cut.zip"]
+                && cut?.profiles.first?.historyCount == 1,
+            "\(String(describing: whole?.profiles.first?.unreadable)) \(String(describing: cut?.profiles.first?.unreadable))")
+    }
+
+    /// a Safari export holding a link to a file outside it, and one of more files than an export has
+    private static func testOddExport(home: URL) async {
+        let files = FileManager.default, source = home.appending(path: "linked-src"), zip = home.appending(path: "linked.zip")
+        let outside = home.appending(path: "outside.json")
+        func history(_ host: String) -> Data {
+            Data(#"{"metadata": {"data_type": "history"}, "history": [{"url": "https://\#(host)/", "time_usec": 1.7e15}]}"#.utf8)
+        }
+        try? files.createDirectory(at: source, withIntermediateDirectories: true)
+        try? history("outside.example").write(to: outside)
+        try? history("inside.example").write(to: source.appending(path: "a.json"))
+        try? files.createSymbolicLink(at: source.appending(path: "b.json"), withDestinationURL: outside)
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-c", "-k", "--norsrc", source.path, zip.path]
+        try? ditto.run()
+        ditto.waitUntilExit()
+        let read = await SafariImport.readExport(zip)
+        let pages = (read?.profiles ?? []).flatMap { ($0.history.map(Importers.history) ?? []).map(\.url) }
+        read.map { try? files.removeItem(at: $0.root) }
+        record(
+            "import flow: a link in a Safari export is named as unread, never read through",
+            pages == ["https://inside.example/"] && read?.profiles.first?.unreadable == ["b.json"],
+            "\(pages) \(String(describing: read?.profiles.first?.unreadable))")
+
+        var many = ["a.json": history("many.example")]
+        for n in 0..<600 { many["\(n).txt"] = Data([0]) }
+        guard let big = zipped(many, in: home, name: "many") else { return record("import flow: the crowded Safari export fixture is made", false) }
+        let unpacked = { Set((try? files.contentsOfDirectory(atPath: SafariImport.exports.path)) ?? []) }
+        let before = unpacked(), crowd = await SafariImport.readExport(big)
+        crowd.map { try? files.removeItem(at: $0.root) }
+        record(
+            "import flow: a Safari export of more files than any export holds is not read, and nothing of it stays unpacked",
+            crowd == nil && unpacked() == before, "\(crowd?.profiles.count ?? 0) profiles, left \(unpacked().subtracting(before))")
+    }
+
+    /// a Safari whose SafariTabs.db is damaged, beside bookmarks that read
+    private static func testSafariUnread(manager: TabManager, home: URL) async {
+        let files = FileManager.default, root = home.appending(path: "safari-unread")
+        let marks = root.appending(path: "Library/Safari/Bookmarks.plist")
+        let groups = root.appending(path: "Library/Containers/com.apple.Safari/Data/Library/Safari/SafariTabs.db")
+        for file in [marks, groups] {
+            try? files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        let leaf: [String: Any] = [
+            "WebBookmarkType": "WebBookmarkTypeLeaf", "URLString": "https://bar.example/", "URIDictionary": ["title": "Bar"],
+        ]
+        let tree: [String: Any] = ["Children": [["Title": "BookmarksBar", "WebBookmarkType": "WebBookmarkTypeList", "Children": [leaf]]]]
+        try? PropertyListSerialization.data(fromPropertyList: tree, format: .binary, options: 0).write(to: marks)
+        let whole = SafariImport.detect(home: root).first?.profiles.first?.unreadable
+        try? Data(repeating: 0x5A, count: 8192).write(to: groups)
+        guard let browser = SafariImport.detect(home: root).first, let only = browser.profiles.first else {
+            return record("import flow: the damaged Safari fixture is found", false)
+        }
+        let (profile, drop) = scratch(manager, "Safari Unread Self-Test")
+        defer { drop() }
+        let model = ImportModel(browsers: [browser])
+        model.choose(browser)
+        model.selection = [.favourites]
+        model.destinations[only.id] = profile.id
+        await land(model, manager)
+        let lines = doneLines(model)
+        record(
+            "import flow: a damaged file of Safari's tab groups is named in the row and the result, and a missing one isn't",
+            whole == [] && only.unreadable == ["tab groups"]
+                && lines == [.warning("Couldn't read tab groups"), .ok("1 favourite")],
+            "\(String(describing: whole)) \(only.unreadable) \(model.phase)")
+    }
+
+    /// sealed bookmarks that the key doesn't open, with no plain file beside them
+    private static func testShutBookmarks(manager: TabManager, home: URL, put: (String, String) -> Void) async {
+        let folder = "Library/Application Support/Chromium/Default"
+        put("{}", "\(folder)/Preferences")
+        put("sealed", "\(folder)/EncryptedBookmarks2")
+        let (profile, drop) = scratch(manager, "Shut Bookmarks Self-Test")
+        BrowserKeychain.labPassphrase = Data("lab".utf8)
+        defer {
+            BrowserKeychain.labPassphrase = nil
+            try? FileManager.default.removeItem(at: home.appending(path: "\(folder)/EncryptedBookmarks2"))
+            drop()
+        }
+        guard let source = ChromiumImport.detect(home: home).first(where: { $0.name == "Chromium" }) else {
+            return record("import flow: the Chromium fixture with sealed bookmarks is found", false)
+        }
+        let model = ImportModel(browsers: [source])
+        model.choose(source)
+        model.selection = [.bookmarks]
+        for each in source.profiles { model.destinations[each.id] = profile.id }
+        let before = source.profiles.map(\.unreadable)
+        await land(model, manager)
+        record(
+            "import flow: bookmarks the key doesn't open are named in the result",
+            before == [[]] && doneLines(model).contains(.warning("Couldn't read bookmarks")), "\(before) \(model.phase)")
+    }
+
+    /// two profiles, one whose cookies and history read and one whose don't
+    private static func testUnreadBeside(manager: TabManager, home: URL) async {
+        let (profile, drop) = scratch(manager, "Beside Self-Test")
+        BrowserKeychain.labPassphrase = Data("lab".utf8)
+        defer {
+            BrowserKeychain.labPassphrase = nil
+            drop()
+        }
+        let far = Int64((Date().timeIntervalSince1970 + 11_644_473_600 + 86_400 * 30) * 1_000_000)
+        func jar(_ name: String, _ value: String?) -> URL {
+            let file = home.appending(path: "beside/\(name)/Cookies")
+            let row = value.map { "INSERT INTO cookies VALUES ('.\(name).example', 'a', \($0), '/', \(far), 1, 0, 1, 0);" } ?? ""
+            sqlite(
+                file,
+                """
+                CREATE TABLE cookies(host_key TEXT, name TEXT, encrypted_value BLOB, value TEXT, path TEXT, expires_utc INTEGER,
+                  is_secure INTEGER, is_httponly INTEGER, has_expires INTEGER, samesite INTEGER);
+                \(row)
+                """)
+            return file
+        }
+        func visits(_ name: String, filled: Bool) -> URL {
+            let file = home.appending(path: "beside/\(name)/History")
+            let row = filled ? "INSERT INTO urls VALUES (1, 'https://\(name).example/', 'Page', 1, 1, 13400000000000000, 0);" : ""
+            sqlite(
+                file,
+                """
+                CREATE TABLE urls(id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, typed_count INTEGER,
+                  last_visit_time INTEGER, hidden INTEGER);
+                \(row)
+                """)
+            return file
+        }
+        /// `cookies` nil is a file that gives no rows though one was counted
+        func source(_ name: String, cookies: String?, history: Bool) -> ImportedProfile {
+            ImportedProfile(
+                id: UUID(), key: name, name: name, folder: home, history: .chromium(visits(name, filled: history)),
+                cookies: [.chromium(jar(name, cookies))], historyCount: 1, cookieCount: 1)
+        }
+        let opened = LabHome().osCrypt([0x31], passphrase: Data("lab".utf8)).map { String(format: "%02x", $0) }.joined()
+        let profiles = [
+            source("Home", cookies: "X'\(opened)', ''", history: true), source("Work", cookies: nil, history: false),
+            source("Shut", cookies: "X'7631300102030405060708090a0b0c0d0e0f10', ''", history: true),
+        ]
+        let browser = ImportedBrowser(name: "Beside", bundleID: "beside", family: .chromium, root: home, profiles: profiles)
+        let model = ImportModel(browsers: [browser])
+        model.choose(browser)
+        model.selection = [.cookies, .history]
+        for each in profiles { model.destinations[each.id] = profile.id }
+        await land(model, manager)
+        let warnings = doneLines(model).filter { if case .warning = $0 { true } else { false } }
+        record(
+            "import flow: a profile whose cookies or history didn't come in is named beside one whose did",
+            warnings == [
+                .warning("Work's cookies couldn't be read. Quit Beside and import again to bring them."),
+                .warning("Beside's key didn't open any of Shut's cookies"), .warning("Work's history couldn't be read"),
+            ] && doneLines(model).contains(.ok("2 pages of history")), "\(model.phase)")
+
+        var mixed = source("Mixed", cookies: "X'', '1'", history: true)
+        mixed.cookies.append(.chromium(jar("Sealed", "X'7631300102030405060708090a0b0c0d0e0f10', ''")))
+        let plain = [source("Plain", cookies: "X'', '1'", history: true), mixed]
+        let unopened = ImportedBrowser(name: "Beside", bundleID: "beside", family: .chromium, root: home, profiles: plain)
+        let second = ImportModel(browsers: [unopened])
+        second.choose(unopened)
+        second.selection = [.cookies]
+        for each in plain { second.destinations[each.id] = profile.id }
+        await land(second, manager)
+        let lines = doneLines(second)
+        record(
+            "import flow: cookies that were never sealed come in though the key opened none, and the profile it failed on is named",
+            lines.contains(.warning("Beside's key didn't open any of Mixed's cookies")) && lines.contains(.ok("2 cookies, so you stay signed in"))
+                && !lines.contains { if case .failed = $0 { true } else { false } }, "\(lines)")
     }
 
     /// plain-text Chromium cookies into a profile that already holds `a`: `a` keeps its value

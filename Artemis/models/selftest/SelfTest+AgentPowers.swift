@@ -4,6 +4,7 @@
 #if ARTEMIS_LAB
 import AppKit
 import WebKit
+import os
 
 extension SelfTest {
     /// a place for agent files outside Artemis's own data, which agents never reach
@@ -174,6 +175,69 @@ extension SelfTest {
             waited.text.contains("waiting for the user") && !started && contents().count == after.count, "\(waited.text) | started \(started)")
     }
 
+    /// download_url carries sign-ins only to its tab's own site, never across sites or past a redirect off it
+    static func testAgentDownloadSignIns(manager: TabManager) async {
+        let bridge = AgentBridge.shared, disk = FileManager.default
+        let enabled = bridge.isEnabled, approved = bridge.approved, allowed = bridge.allowedSpaceIDs
+        let advanced = bridge.powers, folder = bridge.filesFolder, previous = manager.selectedTabID
+        let files = labFiles("selftest-agent-download-signins")
+        try? disk.removeItem(at: files)
+        try? disk.createDirectory(at: files, withIntermediateDirectories: true)
+        let attachment = Data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"x.bin\"\r\nContent-Length: 5\r\n\r\nbytes".utf8)
+        let page = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\n\r\n<title>Signs</title>x".utf8)
+        guard let file = LiveLoopback(reply: { _, _ in attachment }), let served = LiveLoopback(reply: { _, _ in page }),
+            let hop = LiveLoopback(reply: { _, _ in Data("HTTP/1.1 302 Found\r\nLocation: http://localhost:\(file.port)/\r\nContent-Length: 0\r\n\r\n".utf8) })
+        else { return record("agent download sign-ins: the files are served", false) }
+        let elsewhere = manager.newTab(url: URL(string: "http://localhost:\(served.port)/")!, select: true)
+        bridge.approved.append("Self-test — /selftest")
+        bridge.allowedSpaceIDs.insert(manager.currentSpace.id)
+        bridge.isEnabled = true
+        bridge.powers = [:]
+        bridge.filesFolder = files
+        let fd = agentConnect(task: nil)
+        let downloaded = Set(DownloadManager.shared.items.map(\.id))
+        let jar = elsewhere.dataStore.httpCookieStore
+        let planted = ["127.0.0.1", "localhost"].compactMap {
+            HTTPCookie(properties: [.domain: $0, .path: "/", .name: "selftest_sid", .value: "signed-in"])
+        }
+        var opened: [BrowserTab] = [elsewhere]
+        defer {
+            fd.map { _ = close($0) }
+            [file, served, hop].forEach { $0.close() }
+            for item in DownloadManager.shared.items where !downloaded.contains(item.id) { DownloadManager.shared.remove(item) }
+            opened.forEach { manager.close($0) }
+            manager.selectedTabID = previous
+            bridge.isEnabled = enabled
+            bridge.approved = approved
+            bridge.allowedSpaceIDs = allowed
+            bridge.powers = advanced
+            bridge.filesFolder = folder
+            try? disk.removeItem(at: files)
+            Task { for cookie in planted { await jar.deleteCookie(cookie) } }
+        }
+        for cookie in planted { await jar.setCookie(cookie) }
+        await elsewhere.settle()
+        guard let fd, let profile = elsewhere.profileID else { return record("agent download sign-ins: an outside client attaches", false) }
+        func signed(from tab: BrowserTab, _ url: String) async -> String {
+            let before = file.heads.count
+            let reply = await agentCall(fd, "download_url", ["tab": tab.id.uuidString, "url": url, "timeout_ms": 5000])
+            guard let head = file.heads.dropFirst(before).first else { return "unsent: \(reply.text.prefix(80))" }
+            return head.contains("selftest_sid=signed-in") ? "signed" : "signed out"
+        }
+        let home = manager.newTab(url: URL(string: "http://127.0.0.1:\(served.port)/")!, select: true)
+        opened.append(home)
+        await home.settle()
+        bridge.powers = [profile: AgentPower.stops[2]]
+        let own = await signed(from: home, "http://127.0.0.1:\(file.port)/")
+        bridge.powers = [profile: AgentPower.stops[4]]
+        let across = await signed(from: elsewhere, "http://127.0.0.1:\(file.port)/")
+        let hopped = await signed(from: home, "http://127.0.0.1:\(hop.port)/")
+        record(
+            "agent download sign-ins: download_url signs in only to its tab's own site, never across sites even with Act as you and the site open, nor past a redirect off it",
+            own == "signed" && across == "signed out" && hopped == "signed out",
+            "own site \(own) | across, site open \(across) | redirected off \(hopped)")
+    }
+
     /// cookie reads and writes, never httpOnly values and never another site's
     static func testAgentCookies(manager: TabManager) async {
         let bridge = AgentBridge.shared
@@ -262,7 +326,7 @@ extension SelfTest {
         twin.holdsAgentFill = true
         let siteGet = await agentCall(fd, "get_cookies", ["tab": id])
         let siteSet = await agentCall(fd, "set_cookies", ["tab": id, "cookies": [["name": "new_selftest", "value": "late"]]])
-        twin.holdsAgentFill = false
+        twin.labForgetFills()
         manager.close(twin)
         let unchanged = await value("new_selftest")
         record(
@@ -353,7 +417,7 @@ extension SelfTest {
                 shutdown(socket, SHUT_RDWR)
                 close(socket)
             }
-            tab.holdsAgentFill = false
+            tab.labForgetFills()
             manager.close(tab)
             manager.close(ghost)
             manager.selectedTabID = previous
@@ -442,6 +506,13 @@ extension SelfTest {
                 && named.failed && linked.failed && !listing.text.contains("Login Data") && outside.failed && keys.failed && unlink.failed,
             "\(made.text) | \(again.text) | q \(quarantined) | \(named.text) | \(linked.text) | \(listing.text) | \(outside.text) | \(keys.text) | \(unlink.text)")
 
+        let cut = await repl("fs.readFile('\(files.path)/Login Data\\u0000.txt')")
+        let short = await repl("fs.writeFile('\(files.path)/cut\\u0000.txt', 'agent')")
+        record(
+            "agent repl: a path with a control character in it is refused, not cut short there",
+            cut.failed && !cut.text.contains("not for agents") && short.failed && !disk.fileExists(atPath: files.appendingPathComponent("cut").path),
+            "\(cut.text) | \(short.text)")
+
         let out = labFiles("selftest-agent-repl-out"), nested = out.appendingPathComponent("inner")
         try? disk.removeItem(at: out)
         try? disk.createDirectory(at: nested, withIntermediateDirectories: true)
@@ -479,7 +550,7 @@ extension SelfTest {
         tab.holdsAgentFill = true
         let filled = await repl("await fetch('http://127.0.0.1:\(echo.port)/', { tab: '\(id)' })")
         let inner = await repl("await call('screenshot', { tab: '\(id)' })")
-        tab.holdsAgentFill = false
+        tab.labForgetFills()
         record(
             "agent repl: fetch goes only to web addresses on every hop, sends a tab's cookies but drops Authorization off its origin, and hides Set-Cookie",
             !signed.failed && signed.text.contains("GET /hop") && signed.text.contains("repl_selftest=jar-value") && !signed.text.contains("agent-token")
@@ -498,6 +569,40 @@ extension SelfTest {
             traced.failed && !echoed.failed && echoed.text.contains("repl_selftest=jar-value") && !echoed.text.contains("httponly-jar-secret")
                 && echoed.text.contains("[httpOnly]") && !echoed.text.contains("echoed_selftest") && unshared.failed && unsigned.text == "200",
             "\(traced.text.prefix(80)) | \(echoed.text.prefix(400)) | \(unshared.text.prefix(120)) | \(unsigned.text)")
+
+        // the 8 MB outlast the socket's buffers, so the server is still sending when the headers are read
+        if let huge = LiveLoopback(reply: { _, _ in
+            Data("HTTP/1.1 200 OK\r\nContent-Length: 500000000\r\nConnection: close\r\n\r\n".utf8) + Data(count: 8 << 20)
+        }) {
+            let refused = await repl("await fetch('http://127.0.0.1:\(huge.port)/', { credentials: 'omit' })")
+            huge.close()
+            record("agent repl: a reply that says it is over 16 MB is refused before its body is read", refused.failed && refused.text.contains("16 MB"), refused.text)
+        } else {
+            record("agent repl: the server with the large reply starts", false)
+        }
+
+        let own = OSAllocatedUnfairLock<AgentRepl?>(initialState: nil)
+        let counted = AgentRepl(call: { _, _ in "\(own.withLock { $0 }?.held ?? -1)" }, cookies: { _, _ in nil }, proxy: { _ in [] })
+        own.withLock { $0 = counted }
+        let held = await counted.run("for (let i = 0; i < 50; i++) await call('tick'); return await call('tick')", files: [], timeout: 20).text
+        counted.close()
+        own.withLock { $0 = nil }
+        record("agent repl: a run lets go of each call once it is answered", held == "1", "held \(held)")
+
+        if let inbox = LiveLoopback(reply: { _, _ in Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8) }) {
+            func post(_ body: String) async -> Bool {
+                await repl("await fetch('http://127.0.0.1:\(inbox.port)/', { method: 'POST', credentials: 'omit', bodyBase64: '\(body)' })").failed
+            }
+            let broken = await post("not base64!"), unsent = inbox.heads.isEmpty
+            let whole = await post("aGVsbG8=")
+            inbox.close()
+            record(
+                "agent repl: a bodyBase64 that isn't base64 is refused and nothing is sent; a good one arrives whole",
+                broken && unsent && !whole && inbox.heads.count == 1 && inbox.heads[0].lowercased().contains("content-length: 5"),
+                "refused \(broken), unsent \(unsent) | \(inbox.heads)")
+        } else {
+            record("agent repl: the server for posts starts", false)
+        }
 
         if let gate = LiveLoopback(reply: { _, _ in Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8) }) {
             let vpn: [String: Any] = ["mode": "fixed_servers", "rules": ["singleProxy": ["scheme": "http", "host": "127.0.0.1", "port": Int(gate.port)]]]
@@ -545,7 +650,7 @@ extension SelfTest {
         tab.holdsAgentFill = true
         let bareMarkup = await agentCall(fd, "page_content", ["tab": id])
         let bareValues = await agentCall(fd, "locate", ["tab": id, "selector": "input", "attribute": "value"])
-        tab.holdsAgentFill = false
+        tab.labForgetFills()
         record(
             "agent repl: page_content and locate's attributes need scripts allowed, and never show a password field's value or any field's in a filled tab",
             unscripted.failed && attributeOff.failed && !plain.failed && plain.text.contains("\"uid\"")

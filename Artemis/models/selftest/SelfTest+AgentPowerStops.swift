@@ -6,7 +6,7 @@ import AppKit
 import SwiftUI
 
 extension SelfTest {
-    /// the five-stop slider and the switch per power behind it
+    /// the slider of stops and the switch per part behind it
     static func testAgentPowers(manager: TabManager) async {
         let bridge = AgentBridge.shared, defaults = UserDefaults.standard
         let enabled = bridge.isEnabled, approved = bridge.approved, allowed = bridge.allowedSpaceIDs, kept = bridge.powers
@@ -106,6 +106,13 @@ extension SelfTest {
                 && migrated[other]?.isDisjoint(with: [.anySite, .httpOnly]) == true,
             "\(migrated) \(granted.symmetricDifference(before))")
 
+        let (scripts, fills) = (bridge.allowsScripts, defaults.bool(forKey: AgentBridge.fillsSavedKey))
+        defer {
+            bridge.allowsScripts = scripts
+            defaults.set(fills, forKey: AgentBridge.fillsSavedKey)
+        }
+        bridge.allowsScripts = false
+        defaults.set(false, forKey: AgentBridge.fillsSavedKey)
         let custom: Set<AgentPower> = [.frames, .repl]
         let shots = URL.homeDirectory.appending(path: ".cache/artemis/prs/shots")
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
@@ -128,7 +135,7 @@ extension SelfTest {
                 host.cacheDisplay(in: host.bounds, to: bitmap)
                 try? bitmap.representation(using: .png, properties: [:])?.write(to: shots.appending(path: "pr11-powers-\(name).png"))
             }
-            labels.append(AgentPower.stops.firstIndex(of: powers).map { AgentPower.stopNames[$0] } ?? "Custom")
+            labels.append(PowersEditor.sentence(AgentReach(powers: powers)).name)
         }
         record(
             "agent powers: switches that match no stop show Custom, and the slider keeps them as they are",
@@ -152,7 +159,7 @@ extension SelfTest {
         // top first, in the editor's order: one per power
         func toggle(_ power: AgentPower) -> NSSwitch? {
             let all = switches(host).sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
-            return all.count == AgentPower.allCases.count ? all[AgentPower.allCases.firstIndex(of: power)!] : nil
+            return all.count == AgentPower.allCases.count + 2 ? all[AgentPower.allCases.firstIndex(of: power)!] : nil
         }
         let power = AgentPower.allCases.first { !custom.contains($0) && $0.needs == nil }!
         final class Asked: @unchecked Sendable { var shown = false }
@@ -169,6 +176,132 @@ extension SelfTest {
             "agent powers: a power switched on then cancelled shows off, as the profile has it",
             asked.shown && bridge.powers[profile] == custom && shown == .off,
             "\(power.rawValue) asked \(asked.shown) shown \(String(describing: shown?.rawValue)) of \(switches(host).count) has \(bridge.powers[profile]?.contains(power) == true)")
+
+        // the slider over every part: the top stop allowed, then the leftmost
+        bridge.powers = [profile: []]
+        try? await Task.sleep(for: .milliseconds(300))
+        func sliders(_ view: NSView) -> [NSSlider] { [view as? NSSlider].compactMap { $0 } + view.subviews.flatMap(sliders) }
+        let slider = sliders(host).first
+        /// whether it asked
+        func move(to stop: Int, allow: Bool) async -> Bool {
+            let asked = Asked()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                asked.shown = NSApp.modalWindow != nil
+                guard asked.shown else { return }
+                guard allow else { return NSApp.abortModal() }
+                NSApp.stopModal(withCode: .alertFirstButtonReturn)
+                // the modal loop sees the stop only on its next event
+                NSApp.postEvent(
+                    NSEvent.otherEvent(
+                        with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0,
+                        data2: 0)!, atStart: true)
+            }
+            slider?.integerValue = stop
+            // as a drag does: outside any main-queue block, so the dismissal above can run inside the alert's loop
+            RunLoop.main.perform {
+                MainActor.assumeIsolated {
+                    if let slider { _ = slider.sendAction(slider.action, to: slider.target) }
+                }
+            }
+            try? await Task.sleep(for: .seconds(1))
+            return asked.shown
+        }
+        func parts() -> (powers: Set<AgentPower>, scripts: Bool, fills: Bool) {
+            (bridge.powers[profile] ?? [], bridge.allowsScripts, defaults.bool(forKey: AgentBridge.fillsSavedKey))
+        }
+        let ticks = slider?.numberOfTickMarks ?? 0
+        let askedUp = await move(to: ticks - 1, allow: true), top = parts()
+        let askedDown = await move(to: 0, allow: true), bottom = parts()
+        record(
+            "agent powers: the slider's top stop, asked for and allowed, also runs scripts in pages and fills saved ones, and its leftmost turns every part off unasked",
+            ticks == 7 && askedUp && top.powers == AgentPower.stops[4] && top.scripts && top.fills
+                && !askedDown && bottom.powers.isEmpty && !bottom.scripts && !bottom.fills,
+            "\(ticks) ticks; up asked \(askedUp): \(top.powers.count) powers, scripts \(top.scripts), fill \(top.fills); "
+                + "down asked \(askedDown): \(bottom.powers.count) powers, scripts \(bottom.scripts), fill \(bottom.fills)")
+
+        func words(_ e: NSObject, _ depth: Int = 0) -> [String] {
+            guard depth < 40 else { return [] }
+            func ax(_ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+            return [ax("accessibilityLabel") as? String, ax("accessibilityValue") as? String].compactMap { $0 }
+                + (ax("accessibilityChildren") as? [Any] ?? []).compactMap { $0 as? NSObject }.flatMap { words($0, depth + 1) }
+        }
+        var wrongStops: [String] = []
+        for (index, stop) in PowersEditor.stops.enumerated() {
+            _ = await move(to: index, allow: true)
+            let now = parts(), said = PowersEditor.sentence(stop.reach), shown = words(host)
+            if now.powers != stop.reach.powers || now.scripts != stop.reach.scripts || now.fills != stop.reach.fills || said.name != stop.name
+                || !shown.contains(stop.name) || !shown.contains(said.text) {
+                wrongStops.append("\(index) \(stop.name): \(now.powers.count) \(now.scripts) \(now.fills) \(said.name) shown \(shown.contains(stop.name))")
+            }
+        }
+        record(
+            "agent powers: each stop sets exactly its parts, and under the slider names it and says in words all it allows",
+            wrongStops.isEmpty && PowersEditor.stops.map(\.name) == ["Basic tools", "See more", "Act more", "Saved fill", "Files and code", "Act as you", "Scripts in pages"],
+            "\(wrongStops) \(PowersEditor.stops.map(\.name))")
+
+        // a profile from before the ladder: basic powers with scripts in pages on
+        _ = await move(to: 0, allow: true)
+        bridge.allowsScripts = true
+        try? await Task.sleep(for: .milliseconds(500))
+        let preLadder = parts(), legacySaid = PowersEditor.sentence(AgentReach(powers: preLadder.powers, scripts: preLadder.scripts))
+        try? await Task.sleep(for: .seconds(1))
+        let untouched = parts() == preLadder && preLadder.scripts && preLadder.powers.isEmpty
+        let askedCancelled = await move(to: 1, allow: false)
+        let afterCancel = parts()
+        record(
+            "agent powers: switches from before the ladder read Custom, the stop they hold plus what's beyond it, and nothing changes until a stop is chosen and allowed",
+            legacySaid.name == "Custom" && legacySaid.text.contains("Also: run scripts in pages") && words(host).contains(legacySaid.text) && slider?.integerValue == 0
+                && untouched && askedCancelled && afterCancel == preLadder,
+            "\(legacySaid) at \(slider?.integerValue ?? -1); untouched \(untouched); cancel asked \(askedCancelled) kept \(afterCancel == preLadder)")
+    }
+
+    /// the real Settings window at Powers, light and dark, on a stop and off the ladder; shotd takes the screen
+    static func stageAgentPowersShots(manager: TabManager) async {
+        let bridge = AgentBridge.shared, addons = Addons.shared, defaults = UserDefaults.standard
+        func settingsWindow() -> NSWindow? { NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true } }
+        let had = addons.installed, paneBefore = defaults.string(forKey: SettingsView.paneKey)
+        let (enabled, kept, scripts, fills) = (bridge.isEnabled, bridge.powers, bridge.allowsScripts, defaults.bool(forKey: AgentBridge.fillsSavedKey))
+        defer {
+            NSApp.appearance = nil
+            settingsWindow()?.level = .normal
+            settingsWindow()?.close()
+            defaults.set(paneBefore, forKey: SettingsView.paneKey)
+            bridge.isEnabled = enabled
+            bridge.powers = kept
+            bridge.allowsScripts = scripts
+            defaults.set(fills, forKey: AgentBridge.fillsSavedKey)
+            if !had.contains(.agent) { addons.uninstall(.agent) }
+        }
+        await addons.install(.agent)
+        guard let profile = BrowserCore.shared.profiles.first?.id else { return record("agent powers shots: a profile", false) }
+        bridge.isEnabled = true
+        let requests = URL.homeDirectory.appending(path: ".cache/artemis/orch/shotreq")
+        let out = URL.homeDirectory.appending(path: ".cache/artemis/discord-shots/agentslider")
+        var missed: [String] = []
+        for (name, powers, scripts) in [("act-more", AgentPower.stops[2], false), ("custom", AgentPower.stops[1], true)] {
+            bridge.powers = [profile: powers]
+            bridge.allowsScripts = scripts
+            defaults.set(false, forKey: AgentBridge.fillsSavedKey)
+            for dark in [false, true] {
+                NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+                SettingsSpotlight.shared.reveal(.agentAdvanced)
+                await settle(.seconds(10)) { settingsWindow()?.title == SettingsPane.addon(.agent).rawValue }
+                guard let window = settingsWindow() else { missed.append(name); continue }
+                window.level = .floating
+                window.orderFrontRegardless()
+                // past the reveal's glow
+                try? await Task.sleep(for: .seconds(3.5))
+                let rect = window.frame, top = NSScreen.screens[0].frame.maxY - rect.maxY
+                let shot = out.appending(path: "\(name)-\(dark ? "dark" : "light").png"), request = requests.appending(path: "agentslider-\(name)-\(dark)")
+                try? "\(Int(rect.minX)),\(Int(top)),\(Int(rect.width)),\(Int(rect.height)) \(shot.path)".write(to: request, atomically: true, encoding: .utf8)
+                let done = URL(fileURLWithPath: request.path + ".done"), failed = URL(fileURLWithPath: request.path + ".err")
+                await settle(.seconds(20)) { FileManager.default.fileExists(atPath: done.path) || FileManager.default.fileExists(atPath: failed.path) }
+                if !FileManager.default.fileExists(atPath: done.path) { missed.append("\(name) \(dark) \((try? String(contentsOf: failed, encoding: .utf8)) ?? "no answer")") }
+                try? FileManager.default.removeItem(at: done)
+                try? FileManager.default.removeItem(at: failed)
+            }
+        }
+        record("agent powers shots: Settings at Powers, on a stop and off the ladder, light and dark", missed.isEmpty, "\(missed)")
     }
 }
 #endif

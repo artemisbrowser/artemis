@@ -36,8 +36,10 @@ extension SelfTest {
         else { return record("library overlay: the window and its sidebar are up", false) }
         let defaults = UserDefaults.standard
         let saved = (defaults.object(forKey: WindowChrome.sidebarOnRightKey), defaults.object(forKey: LibraryMode.storageKey))
+        let savedKind = defaults.object(forKey: ArchiveKind.storageKey)
         let wasCollapsed = manager.isSidebarCollapsed, wasSelected = manager.selectedTabID
-        defaults.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
+        defaults.set(LibraryMode.archive.rawValue, forKey: LibraryMode.storageKey)
+        defaults.set(ArchiveKind.history.rawValue, forKey: ArchiveKind.storageKey)
         let seedURL = URL(string: "https://library-overlay.selftest.example/row")!
         manager.history.record(url: seedURL, title: "selftest-overlay")
         var pages: [BrowserTab] = []
@@ -59,6 +61,7 @@ extension SelfTest {
             manager.history.forget { $0.url == seedURL }
             defaults.set(saved.0, forKey: WindowChrome.sidebarOnRightKey)
             defaults.set(saved.1, forKey: LibraryMode.storageKey)
+            defaults.set(savedKind, forKey: ArchiveKind.storageKey)
         }
 
         func rect(_ view: NSView) -> CGRect { view.convert(view.bounds, to: nil) }

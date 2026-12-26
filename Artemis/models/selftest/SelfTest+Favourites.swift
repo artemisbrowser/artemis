@@ -146,7 +146,7 @@ extension SelfTest {
         let size = CGSize(width: 72, height: metrics.essentialTileHeight)
         let pastIcon = size.width / 2 + metrics.essentialFaviconSize / 2 + 8
         let host = NSHostingView(
-            rootView: EssentialTile(tab: favourite)
+            rootView: SelectedTile(tab: favourite)
                 .frame(width: size.width, height: size.height)
                 .environment(manager)
                 .environment(SidebarDragState())
@@ -229,7 +229,7 @@ extension SelfTest {
         }
         let awayDrawn = await drawn(host)
         let slashed = NSHostingView(
-            rootView: EssentialTile(tab: favourite)
+            rootView: SelectedTile(tab: favourite)
                 .overlay { OffHomeSlash().offset(x: metrics.essentialFaviconSize / 2 + 8) }
                 .frame(width: size.width, height: size.height)
                 .environment(manager)
@@ -389,8 +389,11 @@ extension SelfTest {
             func press(_ id: String, _ flags: NSEvent.ModifierFlags = []) async {
                 let cover = "document.getElementById('\(id)').style.cssText = 'position:fixed;inset:0;z-index:9'; 1"
                 _ = try? await linked.webView.evaluateJavaScript(cover)
+                // a plain press on a window that isn't key goes to the window, not the page
+                NSApp.activate(ignoringOtherApps: true)
                 SelfTest.mainWindow()?.makeKeyAndOrderFront(nil)
                 manager.selectedTabID = linked.id
+                await settle { linked.webView.window?.isKeyWindow == true }
                 await pressNatively(on: linked.webView, flags)
                 try? await Task.sleep(for: .milliseconds(800))
             }
@@ -420,11 +423,12 @@ extension SelfTest {
                 behind.first?.lastAttemptedURL == elsewhere && manager.peekTab == nil && linked.url == siteHome,
                 "new \(behind.map { $0.lastAttemptedURL?.absoluteString ?? "nil" }), peek \(manager.peekTab != nil)")
             await press("blank")
+            let isKey = linked.webView.window?.isKeyWindow == true
             let popups = manager.allTabs.filter { !before.contains($0.id) }
             record(
                 "favourites: a link to another site that asks for a new window gets one, not Peek",
                 popups.count == behind.count + 1 && manager.peekTab == nil && linked.url == siteHome,
-                "\(popups.count - behind.count) opened, peek \(manager.peekTab != nil)")
+                "\(popups.count - behind.count) opened, peek \(manager.peekTab != nil), window key \(isKey)")
             popups.forEach { manager.close($0) }
             manager.closePeek()
 
@@ -521,19 +525,6 @@ extension SelfTest {
             "favourites: a round trip through another profile's space comes back to the favourite",
             onForeign && manager.selectedTab === favourite, "\(foreignDetail); \(shown())")
 
-        let siblingIndex = manager.spaces.firstIndex { $0 === sibling } ?? 0
-        manager.beginContentSwitch(toSpaceAt: siblingIndex)
-        let swipedOut = manager.displayedContentTab === siblingTab
-        manager.endContentSwitch()
-        manager.selectSpace(sibling, animatePosition: false)
-        let startIndex = manager.spaces.firstIndex { $0 === start } ?? 0
-        manager.beginContentSwitch(toSpaceAt: startIndex)
-        let swipedBack = manager.displayedContentTab === favourite
-        manager.endContentSwitch()
-        record(
-            "favourites: a swipe shows the page the incoming space remembers before it settles",
-            swipedOut && swipedBack, "out \(swipedOut), back \(swipedBack)")
-
         manager.selectedTabID = favourite.id
         manager.selectSpace(start, animatePosition: false)
         let snapshot = try? JSONEncoder().encode(manager.sessionSnapshot())
@@ -567,5 +558,13 @@ extension SelfTest {
             "favourites: reloading the session lands the space on the favourite it showed",
             manager.selectedSpaceID == start.id && manager.activeEssentialID == favourite.id, shown())
     }
+}
+
+/// a tile hosted alone, lit as the grid would light it
+private struct SelectedTile: View {
+    @Environment(TabManager.self) private var tabManager
+    let tab: BrowserTab
+
+    var body: some View { EssentialTile(tab: tab, isSelected: tabManager.selectedTab?.id == tab.id) }
 }
 #endif

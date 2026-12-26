@@ -61,7 +61,7 @@ nonisolated enum CommandMatcher {
     }
 
     /// where `needle` next occurs in `text`, at or after `start`
-    private static func offset(
+    static func offset(
         of needle: UnsafeBufferPointer<UInt8>, in text: UnsafeBufferPointer<UInt8>, from start: Int
     ) -> Int? {
         let n = text.count, m = needle.count

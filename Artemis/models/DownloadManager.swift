@@ -3,6 +3,7 @@
 
 import AppKit
 import SwiftUI
+import os
 import WebKit
 
 /// a single in-flight or completed download
@@ -14,7 +15,9 @@ final class DownloadItem: NSObject, Identifiable {
 
     let id = UUID()
     private(set) var filename = "Download"
-    private(set) var state: State = .downloading
+    private(set) var state: State = .downloading {
+        didSet { if state != .downloading { letGo() } }
+    }
     private(set) var fractionCompleted: Double = 0
     /// bytes so far, while the server hasn't said how many are coming
     private(set) var unsizedBytes: Int64?
@@ -29,46 +32,61 @@ final class DownloadItem: NSObject, Identifiable {
     @ObservationIgnored private var download: WKDownload?
     /// an agent's download, saved here without a panel
     @ObservationIgnored let agentFolder: URL?
-    func isFrom(_ webView: WKWebView) -> Bool { download?.webView === webView }
+    /// the page that started it, known after the download has ended too
+    @ObservationIgnored private weak var source: WKWebView?
+    func isFrom(_ webView: WKWebView) -> Bool { source === webView }
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
     @ObservationIgnored private var bytesObservation: NSKeyValueObservation?
     /// the name the requester chose, over the one the response suggests
     @ObservationIgnored private let preferredFilename: String?
-    /// where WebKit writes until the download finishes: `name.download`, so Finder,
+    /// where WebKit writes until the download finishes: `name.tag.download`, so Finder,
     /// Spotlight and launchers never offer a half-written file under its real name
-    @ObservationIgnored private var partial: URL?
+    @ObservationIgnored private var partial: URL? {
+        didSet { if let oldValue, partial == nil { stopTracking(oldValue) } }
+    }
+    @ObservationIgnored private var fileObservation: NSKeyValueObservation?
     /// `destination` came from a save panel, which has already confirmed replacing a file there
     @ObservationIgnored private var replacesDestination = false
 
-    init(download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
+    init(download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil, isPrivate: Bool) {
         self.download = download
+        source = download.webView
         preferredFilename = filename
         self.agentFolder = agentFolder
-        isPrivate = download.webView.map { !$0.configuration.websiteDataStore.isPersistent } ?? false
+        self.isPrivate = isPrivate
         isBlocked = false
         super.init()
         download.delegate = self
         // whole percents only: every view showing progress redraws per update
-        var sent = -1.0
         progressObservation = download.progress.observe(
             \.fractionCompleted, options: [.initial, .new]
         ) { [weak self] progress, _ in
             let fraction = progress.fractionCompleted
-            guard fraction - sent >= 0.01 || fraction >= 1 else { return }
-            sent = fraction
             DispatchQueue.main.async {
-                self?.fractionCompleted = fraction
+                guard let self, fraction - self.fractionCompleted >= 0.01 || (fraction >= 1 && self.fractionCompleted < 1) else { return }
+                self.fractionCompleted = fraction
             }
         }
         // whole MB only, for the same reason
-        var counted: Int64 = -(1 << 20)
         bytesObservation = download.progress.observe(\.completedUnitCount) { [weak self] progress, _ in
             let bytes = progress.completedUnitCount
-            guard progress.totalUnitCount < 0, bytes - counted >= 1 << 20 else { return }
-            counted = bytes
-            DispatchQueue.main.async { self?.unsizedBytes = bytes }
+            guard progress.totalUnitCount < 0 else { return }
+            DispatchQueue.main.async {
+                guard let self, bytes - (self.unsizedBytes ?? -(1 << 20)) >= 1 << 20 else { return }
+                self.unsizedBytes = bytes
+            }
         }
     }
+
+    private func letGo() {
+        progressObservation = nil
+        bytesObservation = nil
+        download = nil
+    }
+
+    #if ARTEMIS_LAB
+        var holdsDownload: Bool { download != nil || progressObservation != nil || bytesObservation != nil }
+    #endif
 
     /// how far it has got: a percentage, or the bytes so far while the size is unknown
     var progressText: String {
@@ -100,16 +118,20 @@ final class DownloadItem: NSObject, Identifiable {
     }
 
     func cancel() {
+        let running = download
         state = .cancelled
-        download?.cancel()
+        running?.cancel()
         // the path stays known, so a finish WebKit already had in flight is deleted too
-        if let partial { try? FileManager.default.removeItem(at: partial) }
+        if let partial {
+            try? FileManager.default.removeItem(at: partial)
+            stopTracking(partial)
+        }
         DownloadManager.shared.changed(self)
     }
 
     func open() {
         guard state == .finished, let destination else { return }
-        NSWorkspace.shared.open(destination)
+        FileNotice.open(destination)
     }
 
     /// marks a finished download as a web download, as Safari does, so Gatekeeper
@@ -127,6 +149,23 @@ final class DownloadItem: NSObject, Identifiable {
         do { try file.setResourceValues(values) } catch { debugLog("download quarantine failed: \(error)") }
     }
 
+    /// lists `partial` once bytes arrive, as WebKit makes the file only then
+    private func track(_ partial: URL, of download: WKDownload) {
+        fileObservation = download.progress.observe(\.completedUnitCount, options: .new) { [weak self] _, _ in
+            guard let entry = UnfinishedDownloads.Entry(partial.path) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.fileObservation != nil else { return }
+                self.fileObservation = nil
+                UnfinishedDownloads.add(entry)
+            }
+        }
+    }
+
+    private func stopTracking(_ partial: URL) {
+        fileObservation = nil
+        UnfinishedDownloads.forget(partial)
+    }
+
     private func discardPartial() {
         if let partial { try? FileManager.default.removeItem(at: partial) }
         partial = nil
@@ -134,7 +173,7 @@ final class DownloadItem: NSObject, Identifiable {
 
     func revealInFinder() {
         guard let destination else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([destination])
+        FileNotice.reveal(destination)
     }
 
     /// moves a finished `partial` to `destination`, over a file already there when `replacing`, else to a
@@ -165,15 +204,22 @@ final class DownloadItem: NSObject, Identifiable {
         throw POSIXError(.EEXIST)
     }
 
-    private static let agentPartials = AppStorageLocation.directory.appendingPathComponent("Agent downloads", isDirectory: true)
+    /// where `url`'s file waits until it is whole: beside it, under a name no other download is given and, when
+    /// private, that says nothing of `url`'s
+    static func partial(of url: URL, isPrivate: Bool) -> URL {
+        let name = isPrivate ? "" : "\(url.lastPathComponent.prefix(200))."
+        return url.deletingLastPathComponent().appendingPathComponent("\(name)\(UUID().uuidString.prefix(8)).download")
+    }
 
-    /// `url`, or a numbered sibling of it: never a name anything, even a dangling link, already has
-    static func uniqueURL(for url: URL) -> URL {
+    nonisolated static let agentPartials = AppStorageLocation.directory.appendingPathComponent("Agent downloads", isDirectory: true)
+
+    /// `url`, or a numbered sibling of it: never one of `taken`, nor a name anything, even a dangling link, already has
+    static func uniqueURL(for url: URL, besides taken: Set<URL> = []) -> URL {
         var candidate = url
         let base = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension
         var counter = 2
-        while (try? FileManager.default.attributesOfItem(atPath: candidate.path)) != nil {
+        while taken.contains(candidate) || (try? FileManager.default.attributesOfItem(atPath: candidate.path)) != nil {
             let name = ext.isEmpty ? "\(base) (\(counter))" : "\(base) (\(counter)).\(ext)"
             candidate = url.deletingLastPathComponent().appendingPathComponent(name)
             counter += 1
@@ -193,6 +239,10 @@ extension DownloadItem: WKDownloadDelegate {
         suggestedFilename: String,
         completionHandler: @escaping (URL?) -> Void
     ) {
+        #if ARTEMIS_LAB
+            let began = ContinuousClock.now
+            defer { Bench.span("download destination", since: began) }
+        #endif
         if let agentFolder {
             let name = Self.plainName(preferredFilename ?? suggestedFilename)
             return start(at: Self.uniqueURL(for: agentFolder.appendingPathComponent(name)), download, completionHandler)
@@ -221,27 +271,36 @@ extension DownloadItem: WKDownloadDelegate {
         }
     }
 
-    /// a non-clashing name in the chosen folder, or where a save panel says when asking each time,
+    /// a non-clashing name in the chosen folder, or where a save panel says when asking each time or `asking`,
     /// `picked` then meaning the panel already confirmed replacing; nil when the panel is cancelled
     static func chooseDestination(
-        for name: String, in window: NSWindow?, _ chosen: @escaping (URL?, _ picked: Bool) -> Void
+        for name: String, in window: NSWindow?, asking: Bool = false, _ chosen: @escaping (URL?, _ picked: Bool) -> Void
     ) {
         let name = plainName(name)
         // a test run's downloads never land in a folder the user picked
         let folder = AppStorageLocation.isTestRun ? DownloadManager.defaultFolder : DownloadManager.folder
-        guard DownloadManager.asksEachTime, !AppStorageLocation.isTestRun else {
+        guard DownloadManager.asksEachTime || asking, !AppStorageLocation.isTestRun else {
             return chosen(uniqueURL(for: folder.appendingPathComponent(name)), false)
         }
         let panel = NSSavePanel()
         panel.directoryURL = folder
         panel.nameFieldStringValue = name
-        let answered: (NSApplication.ModalResponse) -> Void = { chosen($0 == .OK ? panel.url : nil, true) }
+        let answered: (NSApplication.ModalResponse) -> Void = {
+            let (url, picked) = Self.answer($0 == .OK ? panel.url : nil)
+            chosen(url, picked)
+        }
         // a sheet on the page's window can't open behind it or on another Space
         if let window, window.attachedSheet == nil {
             panel.beginSheetModal(for: window, completionHandler: answered)
         } else {
             panel.begin(completionHandler: answered)
         }
+    }
+
+    /// a save panel's answer as `chosen` takes it. The panel asks about replacing only a file that is there
+    /// as it answers, so only then is `picked` true
+    static func answer(_ url: URL?) -> (url: URL?, picked: Bool) {
+        (url, url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
     }
 
     private func start(at url: URL, _ download: WKDownload, _ completionHandler: @escaping (URL?) -> Void) {
@@ -254,9 +313,10 @@ extension DownloadItem: WKDownloadDelegate {
             try? FileManager.default.createDirectory(at: Self.agentPartials, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
         let partial = agentFolder == nil
-            ? Self.uniqueURL(for: url.appendingPathExtension("download"))
+            ? Self.partial(of: url, isPrivate: isPrivate)
             : Self.agentPartials.appendingPathComponent("\(UUID().uuidString).download")
         self.partial = partial
+        if agentFolder == nil, !isPrivate { track(partial, of: download) }
         debugLog("download destination chosen: \(url.path)")
         completionHandler(partial)
     }
@@ -273,18 +333,18 @@ extension DownloadItem: WKDownloadDelegate {
     func downloadDidFinish(_ download: WKDownload) {
         guard state != .cancelled else { return discardPartial() }
         if let partial, let destination {
+            // before the move, so the file never has its real name unmarked
+            Self.quarantine(partial, from: isPrivate ? nil : download.originalRequest?.url)
             do {
                 let target = try agentFolder.map { try Self.place(partial, into: $0, as: destination.lastPathComponent) }
                     ?? Self.place(partial, at: destination, replacing: replacesDestination)
                 self.destination = target
                 filename = target.lastPathComponent
             } catch {
-                self.destination = partial
-                filename = partial.lastPathComponent
-                debugLog("download rename failed: \(error)")
-            }
-            if let final = self.destination {
-                Self.quarantine(final, from: isPrivate ? nil : download.originalRequest?.url)
+                // the whole file stays under its unfinished name
+                self.partial = nil
+                self.destination = nil
+                return fail(error)
             }
             self.partial = nil
         }
@@ -304,6 +364,10 @@ extension DownloadItem: WKDownloadDelegate {
             return
         }
 
+        fail(error)
+    }
+
+    private func fail(_ error: Error) {
         state = .failed
         errorText = error.localizedDescription
         DownloadManager.shared.changed(self)
@@ -372,36 +436,50 @@ final class DownloadManager {
         return ByteCountFormatter.string(fromByteCount: running.compactMap(\.unsizedBytes).reduce(0, +), countStyle: .file)
     }
 
-    func register(_ download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
+    func register(_ download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil, isPrivate: Bool) {
         debugLog("download registered: \(download.originalRequest?.url?.absoluteString ?? "nil")")
-        let item = DownloadItem(download: download, filename: filename, into: agentFolder)
+        let item = DownloadItem(download: download, filename: filename, into: agentFolder, isPrivate: isPrivate)
         items.insert(item, at: 0)
         shelf.insert(item, at: 0)
         updateDock()
     }
 
-    /// the PDF viewer's save: a file the page already holds, written where a download would go
-    func save(_ data: Data, as name: String, from source: URL?, in webView: WKWebView) {
-        let isPrivate = !webView.configuration.websiteDataStore.isPersistent
-        DownloadItem.chooseDestination(for: name.isEmpty ? "Download" : name, in: webView.window) { [weak self] url, _ in
-            guard let self, let url else { return }
-            let source = isPrivate ? nil : source
-            Task {
-                // off main: a network or iCloud volume can take seconds
-                let error = await Task.detached { () -> Error? in
-                    do {
-                        try data.write(to: url, options: .atomic)
-                        DownloadItem.quarantine(url, from: source)
-                        return nil
-                    } catch { return error }
-                }.value
-                if error == nil { DownloadFlight.launch(filename: url.lastPathComponent, from: webView) }
-                let item = DownloadItem(saved: url, isPrivate: isPrivate, error: error)
-                self.items.insert(item, at: 0)
-                self.shelf.insert(item, at: 0)
-                self.changed(item)
+    /// a file a page or an extension already holds, written where a download would go and put on the shelf;
+    /// `view` is where it flies from. nil when the user cancels, false when the write fails
+    @discardableResult
+    func save(_ data: Data, as name: String, from source: URL?, isPrivate: Bool, in view: NSView?, asking: Bool = false) async -> Bool? {
+        let (url, picked) = await withCheckedContinuation { chosen in
+            DownloadItem.chooseDestination(for: name.isEmpty ? "Download" : name, in: view?.window, asking: asking) {
+                chosen.resume(returning: ($0, $1))
             }
         }
+        guard var url else { return nil }
+        let source = isPrivate ? nil : source, partial = DownloadItem.partial(of: url, isPrivate: isPrivate)
+        // off main: a network or iCloud volume can take seconds
+        var error = await Task.detached { () -> Error? in
+            do {
+                try data.write(to: partial, options: .atomic)
+                DownloadItem.quarantine(partial, from: source)
+                return nil
+            } catch { return error }
+        }.value
+        if error == nil {
+            do { url = try DownloadItem.place(partial, at: url, replacing: picked) } catch let failed {
+                error = failed
+                try? FileManager.default.removeItem(at: partial)
+            }
+        }
+        if error == nil { DownloadFlight.launch(filename: url.lastPathComponent, from: view) }
+        let item = DownloadItem(saved: url, isPrivate: isPrivate, error: error)
+        items.insert(item, at: 0)
+        shelf.insert(item, at: 0)
+        changed(item)
+        return error == nil
+    }
+
+    /// at a quit: nothing picks a download up again, so none leaves its unfinished file
+    func cancelRunning() {
+        for item in items where item.state == .downloading { item.cancel() }
     }
 
     /// a download the site's Block setting stopped, shown on the shelf as blocked
@@ -442,6 +520,13 @@ final class DownloadManager {
         case .failed, .downloading:
             updateDock()
         }
+        forgetPrivate()
+    }
+
+    /// with no incognito window open, no private download that has ended stays listed; its file stays
+    func forgetPrivate() {
+        guard Diagnostics.privateWindows.withLock({ $0 }) == 0 else { return }
+        for item in items where item.isPrivate && item.state != .downloading { remove(item) }
     }
 
     /// the Dock icon counts what's still arriving

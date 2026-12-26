@@ -17,7 +17,7 @@ extension EaselCanvas {
         if !pictures.isEmpty { return addPictures(from: pictures, at: point) }
         if let data = [NSPasteboard.PasteboardType.png, .tiff].lazy.compactMap { board.data(forType: $0) }.first {
             let assets = easel.assets
-            land(at: point) { EaselDocument.store(data, in: assets).map { [$0] } ?? [] }
+            land(1, at: point) { EaselDocument.store(data, in: assets).map { [$0] } ?? [] }
             return true
         }
         let links = urls.filter { Self.address($0.absoluteString) != nil }
@@ -33,20 +33,32 @@ extension EaselCanvas {
 
     @discardableResult func addPictures(from files: [URL], at point: CGPoint) -> Bool {
         let assets = easel.assets
-        land(at: point) { files.compactMap { file in autoreleasepool { (try? Data(contentsOf: file)).flatMap { EaselDocument.store($0, in: assets) } } } }
+        land(files.count, at: point) {
+            files.compactMap { file in
+                // a regular file within the cap, wherever a link to it points
+                let values = try? file.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                guard values?.isRegularFile == true, values?.fileSize ?? .max <= EaselDocument.maxBytes else { return nil }
+                return autoreleasepool { (try? Data(contentsOf: file)).flatMap { EaselDocument.store($0, in: assets) } }
+            }
+        }
         return !files.isEmpty
     }
 
-    /// `store` runs off the main thread; what it stored lands in a column from `point` as one undo step
-    private func land(at point: CGPoint, _ store: @escaping @Sendable () -> [(asset: String, size: CGSize)]) {
+    /// `store` runs off the main thread; what it stored of the `asked` pictures lands in a column from `point` as one undo step
+    private func land(_ asked: Int, at point: CGPoint, _ store: @escaping @Sendable () -> [(asset: String, size: CGSize)]) {
         Task {
-            let stored = await Task.detached(priority: .userInitiated) { store() }.value
-            var at = point
-            add(stored.map { stored in
-                let item = EaselItem.image(asset: stored.asset, size: stored.size, at: at)
-                at.y = item.frame.maxY + 24
-                return item
-            })
+            await easel.storing(store) { stored in
+                // an easel with no room for them says so itself
+                if stored.count < asked, easel.items.count + stored.count <= EaselDocument.maxItems, !easel.forgotten {
+                    EaselDocument.sayLost(asked - stored.count, asked)
+                }
+                var at = point
+                add(stored.map { stored in
+                    let item = EaselItem.image(asset: stored.asset, size: stored.size, at: at)
+                    at.y = item.frame.maxY + 24
+                    return item
+                })
+            }
         }
     }
 
@@ -133,22 +145,41 @@ extension EaselCanvas {
         pasteboard.setData(png, forType: .png)
     }
 
+    /// writes an export; a sheet says so when it can't
+    func export(_ data: Data, to url: URL) {
+        do { try data.write(to: url, options: .atomic) } catch {
+            let alert = NSAlert()
+            alert.messageText = "The easel couldn't be exported."
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            if let window { alert.beginSheetModal(for: window) }
+        }
+    }
+
     func save(as type: UTType) {
         guard let window, let data = type == .pdf ? pdf() : png() else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [type]
         panel.nameFieldStringValue = easel.file.name
-        panel.beginSheetModal(for: window) { answer in
-            if answer == .OK, let url = panel.url { try? data.write(to: url, options: .atomic) }
+        panel.beginSheetModal(for: window) { [weak self] answer in
+            panel.orderOut(nil)
+            if answer == .OK, let url = panel.url { self?.export(data, to: url) }
         }
     }
 
-    func share(from anchor: NSView) {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            .appendingPathComponent(easel.file.name.replacingOccurrences(of: "/", with: "-") + ".png")
-        guard let png = png(), (try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)) != nil,
+    /// the picture as a file to share, in place of the one shared before it
+    func shareFile() -> URL? {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Shared Easel", isDirectory: true)
+        try? FileManager.default.removeItem(at: folder)
+        let file = folder.appendingPathComponent(easel.file.name.replacingOccurrences(of: "/", with: "-") + ".png")
+        guard let png = png(), (try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)) != nil,
             (try? png.write(to: file)) != nil
-        else { return }
+        else { return nil }
+        return file
+    }
+
+    func share(from anchor: NSView) {
+        guard let file = shareFile() else { return }
         NSSharingServicePicker(items: [file]).show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .maxY)
     }
 

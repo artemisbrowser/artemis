@@ -43,6 +43,8 @@ extension SelfTest {
             .write(to: root.appendingPathComponent("manifest.json"))
         try? "document.documentElement.dataset.escalationProbe = (document.documentElement.dataset.escalationProbe || '') + '1';"
             .write(to: root.appendingPathComponent("cs.js"), atomically: true, encoding: .utf8)
+        try? "<!DOCTYPE html><head><title>page</title></head><body></body>"
+            .write(to: root.appendingPathComponent("page.html"), atomically: true, encoding: .utf8)
 
         guard let ext = try? await manager.installFromDisk(root) else {
             record("escalation: the probe extension installs", false, "install threw")
@@ -196,6 +198,8 @@ extension SelfTest {
                 && elsewhere.permissionStatus(for: sneakyURL) != .grantedExplicitly
                 && ext.context.permissionStatus(for: optional) != .grantedExplicitly)
 
+        await testGivenUpAccess(ext, elsewhere: elsewhere, optional: optional, site: sneakyURL, kept: strayURL)
+
         // a content script's sites come with the install, as in Chrome, never asked page by page
         let scriptedURL = URL(string: "https://scripted.example/page")!
         record(
@@ -238,12 +242,109 @@ extension SelfTest {
             unanswered.0.isEmpty && manager.escalationsAskedForTesting == 1 && ext.scriptSitesAllowed == true,
             "\(unanswered.0.count) granted, \(manager.escalationsAskedForTesting) asked, answer \(String(describing: ext.scriptSitesAllowed))")
 
+        ext.scriptSitesAllowed = nil
+        manager.escalationAnswerForTesting = .deny
+        manager.askAboutScriptSites(ext)
+        for _ in 0..<50 where ext.scriptSitesAllowed == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        let declined = ext.scriptSitesAllowed
+        manager.askAboutScriptSites(ext)
+        manager.escalationAnswerForTesting = .allow
+        manager.resetExtraAccess(ext)
+        for _ in 0..<50 where ext.scriptSitesAllowed != true { try? await Task.sleep(for: .milliseconds(100)) }
+        record(
+            "escalation: refused script sites stay refused until Reset, which asks again",
+            declined == false && ext.scriptSitesAllowed == true && manager.escalationsAskedForTesting == 3
+                && ext.context.permissionStatus(for: scriptedURL) == .grantedExplicitly,
+            "\(String(describing: declined)) then \(String(describing: ext.scriptSitesAllowed)), \(manager.escalationsAskedForTesting) asked")
+
         // an extension the manager doesn't know gets nothing, rather than
         // everything it asked for
         let orphan = WKWebExtensionContext(for: ext.webExtension)
         let nothing = await manager.webExtensionController(
             manager.controller, promptForPermissions: [declared], in: nil, for: orphan)
         record("escalation: an unknown context is granted nothing", nothing.0.isEmpty)
+    }
+
+    /// `chrome.permissions.remove()`: access given up stays gone in every profile and after a reload,
+    /// until the user allows it again
+    private static func testGivenUpAccess(
+        _ ext: InstalledExtension, elsewhere: WKWebExtensionContext, optional: WKWebExtension.Permission, site: URL, kept: URL
+    ) async {
+        let manager = ExtensionManager.shared
+        typealias Notice = WKWebExtensionContext
+        func ask() async -> [Bool] {
+            let permissions = await manager.webExtensionController(
+                manager.controller, promptForPermissions: [optional], in: nil, for: ext.context).0
+            let sites = await manager.webExtensionController(
+                manager.controller, promptForPermissionToAccess: [site], in: nil, for: ext.context).0
+            return [permissions == [optional], sites == [site]]
+        }
+        func reach(_ context: WKWebExtensionContext) -> [Bool] {
+            [context.permissionStatus(for: optional), context.permissionStatus(for: site), context.permissionStatus(for: kept)]
+                .map { $0 == .grantedExplicitly }
+        }
+        func stored() -> ExtensionRecord? {
+            UserDefaults.standard.data(forKey: "extensionRecordsV1")
+                .flatMap { try? JSONDecoder().decode([ExtensionRecord].self, from: $0) }?.first { $0.id == ext.id }
+        }
+        manager.escalationAnswerForTesting = .allow
+        _ = await ask()
+        _ = await manager.webExtensionController(
+            manager.controller, promptForPermissionToAccess: [kept], in: nil, for: ext.context)
+        let allowed = (ext.extraPermissions, ext.extraSites), reached = [reach(ext.context), reach(elsewhere)]
+
+        if let pattern = allowed.1.compactMap({ try? WKWebExtension.MatchPattern(string: $0) }).first(where: { $0.matches(site) }) {
+            NotificationCenter.default.post(
+                name: Notice.grantedPermissionMatchPatternsWereRemovedNotification, object: ext.context,
+                userInfo: [Notice.NotificationUserInfoKey.matchPatterns: Set([pattern])])
+        }
+        await settle(.seconds(1)) { ext.extraSites != allowed.1 }
+        record(
+            "escalation: a grant for one tab that lapses leaves the site allowed",
+            allowed.1.count == 2 && ext.extraSites == allowed.1, "\(allowed.1.sorted()) then \(ext.extraSites.sorted())")
+
+        var answer = "no page"
+        if let configuration = ext.context.pageConfiguration {
+            let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 200, height: 200), configuration: configuration)
+            page.load(URLRequest(url: ext.context.baseURL.appendingPathComponent("page.html")))
+            await settle(.seconds(10)) { page.title == "page" }
+            answer = await (try? page.callAsyncJavaScript(
+                """
+                try { return String(await chrome.permissions.remove({ permissions: ['tabs'], origins: ['https://sneaky.example/*'] })); }
+                catch (error) { return String(error); }
+                """, contentWorld: .page) as? String) ?? "failed"
+        }
+        await settle(.seconds(5)) { ext.extraPermissions.isEmpty && ext.extraSites.count == 1 }
+        let saved = stored()
+        record(
+            "escalation: access an extension gives up leaves Settings and its record, the rest stays",
+            reached == [[true, true, true], [true, true, true]] && answer == "true" && ext.extraPermissions.isEmpty
+                && ext.extraSites == ["*://stray.example/*"] && saved?.extraPermissions?.isEmpty != false
+                && saved?.extraSites == ["*://stray.example/*"],
+            "reached \(reached), gave up \(answer), left \(ext.extraPermissions.sorted()) \(ext.extraSites.sorted()), "
+                + "stored \(String(describing: saved?.extraPermissions)) \(String(describing: saved?.extraSites))")
+
+        // switching it off and on grants what the record holds, as a launch does
+        manager.setEnabled(ext, false)
+        manager.setEnabled(ext, true)
+        await settle(.seconds(5)) { ext.context.isLoaded }
+        let after = [reach(ext.context), reach(elsewhere)]
+        record(
+            "escalation: access given up doesn't come back with the next load, in any profile",
+            after == [[false, false, true], [false, false, true]], "\(after)")
+
+        manager.escalationAnswerForTesting = .deny
+        manager.escalationsAskedForTesting = 0
+        let refused = await ask()
+        let asked = manager.escalationsAskedForTesting
+        ext.refusesMoreSites = false
+        manager.escalationAnswerForTesting = .allow
+        let again = await ask()
+        record(
+            "escalation: access given up is asked for again, and allowed again it works",
+            refused == [false, false] && asked == 2 && again == [true, true] && reach(ext.context) == [true, true, true],
+            "refused \(refused) after \(asked) questions, then \(again)")
+        manager.resetExtraAccess(ext)
     }
 }
 #endif

@@ -29,8 +29,19 @@ nonisolated enum ChromiumData {
         SQLiteCopy.count(file, "SELECT count(*) FROM urls WHERE hidden = 0 AND last_visit_time > 0;")
     }
 
-    static func cookieCount(_ file: URL) -> Int {
-        SQLiteCopy.count(file, "SELECT count(*) FROM cookies;")
+    /// the unpartitioned cookies `cookies` brings, or those a site set while embedded in another
+    static func cookieCount(_ file: URL, partitioned: Bool = false) -> Int {
+        SQLiteCopy.reading(file) { db in
+            SQLiteCopy.scalar(db, "SELECT count(*) FROM cookies WHERE \(kept(SQLiteCopy.columns(db, "cookies"))) = \(partitioned ? 0 : 1);")
+        } ?? 0
+    }
+
+    /// true for a row `cookies` brings: unpartitioned, or partitioned under its own site with no cross-site frame above it
+    private static func kept(_ columns: Set<String>) -> String {
+        let key = "COALESCE(\(SQLiteCopy.column("top_frame_site_key", columns)), '')"
+        let site = "substr(\(key), instr(\(key), '://') + 3)", host = "ltrim(host_key, '.')"
+        let ancestor = "COALESCE(\(SQLiteCopy.column("has_cross_site_ancestor", columns)), 0)"
+        return "(\(key) = '' OR (\(ancestor) = 0 AND (\(host) = \(site) OR \(host) LIKE '%.' || \(site))))"
     }
 
     static func loginCount(_ files: [URL]) -> Int {
@@ -175,18 +186,42 @@ nonisolated enum ChromiumData {
 
     /// One jar's cookies, shaped for a `WKHTTPCookieStore`. Without `key` only
     /// plaintext values come back; a value that won't unseal is dropped.
-    static func cookies(_ file: URL, key: Data?, now: Date = Date()) -> ImportedCookies {
+    static func cookies(_ file: URL, key: Data?, now: Date = Date()) -> ImportedCookies { jar(file, key: key, now: now).read }
+
+    /// several jars as one: for each host, name and path the most recently used cookie wins, then the earlier jar
+    static func cookies(_ files: [URL], key: Data?) -> ImportedCookies {
+        var out = ImportedCookies(), best: [String: (used: Int64, cookie: HTTPCookie)] = [:], order: [String] = []
+        for file in files {
+            let (read, used) = jar(file, key: key, now: Date())
+            out.rows += read.rows
+            out.sealed += read.sealed
+            out.unsealed += read.unsealed
+            for (cookie, time) in zip(read.cookies, used) {
+                let id = "\(cookie.domain)\u{1}\(cookie.name)\u{1}\(cookie.path)"
+                if let old = best[id], old.used >= time { continue }
+                if best[id] == nil { order.append(id) }
+                best[id] = (time, cookie)
+            }
+        }
+        out.cookies = order.compactMap { best[$0]?.cookie }
+        return out
+    }
+
+    /// each cookie with its last_access_utc
+    private static func jar(_ file: URL, key: Data?, now: Date) -> (read: ImportedCookies, used: [Int64]) {
         SQLiteCopy.withDatabase(at: file) { db in
-            var read = ImportedCookies()
+            var read = ImportedCookies(), used: [Int64] = []
             var seen: Set<String> = []
             // unpartitioned rows first, then https: a site's cookie can exist several
             // times over, split by partition, scheme and port, and Artemis stores one
             let columns = SQLiteCopy.columns(db, "cookies")
             let sql = """
                 SELECT host_key, name, encrypted_value, value, path, expires_utc, is_secure,
-                       is_httponly, has_expires, \(SQLiteCopy.column("samesite", columns))
+                       is_httponly, has_expires, \(SQLiteCopy.column("samesite", columns)),
+                       \(SQLiteCopy.column("last_access_utc", columns))
                 FROM cookies
-                ORDER BY (\(SQLiteCopy.column("top_frame_site_key", columns)) = '') DESC,
+                WHERE \(kept(columns))
+                ORDER BY (COALESCE(\(SQLiteCopy.column("top_frame_site_key", columns)), '') = '') DESC,
                          \(SQLiteCopy.column("source_scheme", columns)) DESC;
                 """
             SQLiteCopy.rows(db, sql) { row in
@@ -195,6 +230,7 @@ nonisolated enum ChromiumData {
                     seen.insert("\(host)\u{1}\(name)\u{1}\(SQLiteCopy.text(row, 4) ?? "")").inserted
                 else { return }
                 let sealed = SQLiteCopy.blob(row, 2)
+                if !sealed.isEmpty { read.sealed += 1 }
                 let value: String
                 if sealed.isEmpty {
                     value = SQLiteCopy.text(row, 3) ?? ""
@@ -220,17 +256,21 @@ nonisolated enum ChromiumData {
                 case 2: properties[.sameSitePolicy] = HTTPCookieStringPolicy.sameSiteStrict.rawValue
                 default: break
                 }
-                if let cookie = HTTPCookie(properties: properties) { read.cookies.append(cookie) }
+                if let cookie = HTTPCookie(properties: properties) {
+                    read.cookies.append(cookie)
+                    used.append(sqlite3_column_int64(row, 10))
+                }
             }
-            return read
-        } ?? ImportedCookies()
+            return (read, used)
+        } ?? (ImportedCookies(), [])
     }
 
     // MARK: - Saved passwords
 
-    /// every file's logins, deduped on realm, user and password
-    static func logins(_ files: [URL], key: Data) -> [ImportedLogin] {
+    /// every file's logins, deduped on realm, user and password, and how many more `key` didn't open
+    static func logins(_ files: [URL], key: Data) -> (logins: [ImportedLogin], unopened: Int) {
         var seen: Set<String> = []
+        var unopened: Set<String> = []
         var out: [ImportedLogin] = []
         for file in files {
             SQLiteCopy.withDatabase(at: file) { db in
@@ -244,13 +284,15 @@ nonisolated enum ChromiumData {
                     """
                 ) { row in
                     let sealed = SQLiteCopy.blob(row, 2)
-                    guard !sealed.isEmpty, let password = try? BrowserKeychain.decrypt(sealed, key: key),
-                        !password.isEmpty
-                    else { return }
+                    guard !sealed.isEmpty else { return }
                     let origin = SQLiteCopy.text(row, 0) ?? ""
                     let realm = SQLiteCopy.text(row, 3) ?? ""
                     let username = SQLiteCopy.text(row, 1) ?? ""
-                    guard seen.insert("\(realm)\u{1}\(username)\u{1}\(password)").inserted else { return }
+                    guard let password = try? BrowserKeychain.decrypt(sealed, key: key) else {
+                        unopened.insert("\(realm)\u{1}\(username)\u{1}\(sealed.base64EncodedString())")
+                        return
+                    }
+                    guard !password.isEmpty, seen.insert("\(realm)\u{1}\(username)\u{1}\(password)").inserted else { return }
                     let address = origin.isEmpty ? realm : origin
                     out.append(
                         ImportedLogin(
@@ -260,7 +302,7 @@ nonisolated enum ChromiumData {
                 }
             }
         }
-        return out
+        return (out, unopened.count)
     }
 
     /// Chromium counts microseconds from 1601-01-01

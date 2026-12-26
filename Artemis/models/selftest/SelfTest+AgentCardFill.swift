@@ -6,7 +6,7 @@ import AppKit
 import WebKit
 
 extension SelfTest {
-    /// a saved card the built-in agent fills never brings its security code, and the agent's text keeps the code's digits
+    /// a saved card the built-in agent fills never brings its security code, and its tab shows the agent no text
     static func testAgentCardFill(manager: TabManager) async {
         let page = """
             <html><head><title>Checkout</title></head><body>
@@ -75,10 +75,37 @@ extension SelfTest {
             !filled.failed && values == "Ada Lovelace|4242424242424242|04/29|" && checks.count == 1
                 && !filled.text.contains("737"),
             "\(filled.text) | \(values) | \(checks)")
-        let scrubbed = task.scrub("number 4242 4242 4242 4242, code 737")
+        // as on a tab Artemis filled nothing in
+        tab.labForgetFills()
+        func waited(_ text: String) async -> (text: String, failed: Bool) {
+            await agentCall(fd, "wait_for", ["tab": tab.id.uuidString, "text": text, "timeout_ms": 300])
+        }
+        let right = await waited("4242 4242 4242 4242"), wrong = await waited("4000 0566 5566 5556")
+        tab.holdsAgentFill = true
         record(
-            "agent card fill: the agent's text hides the filled number and leaves the code's digits alone",
-            scrubbed == "number [secret], code 737", scrubbed)
+            "agent card fill: text the agent sends comes back the same whether or not it is the filled number",
+            right.failed && wrong.failed
+                && right.text.replacing("4242 4242 4242 4242", with: "#") == wrong.text.replacing("4000 0566 5566 5556", with: "#"),
+            "\(right.text) | \(wrong.text)")
+        _ = await holdCall(tab, "document.body.insertAdjacentHTML('beforeend', `<p>Paying with ${document.querySelector('[name=cardnumber]').value}</p>`); return '';")
+        let outline = await agentCall(fd, "take_snapshot", ["tab": tab.id.uuidString])
+        let sought = await waited("Paying with")
+        record(
+            "agent card fill: the filled tab shows the task its controls but no text, title or path, and won't be searched for text",
+            !outline.failed && outline.text.contains("[uid=") && !outline.text.contains("- text ") && !outline.text.contains("4242")
+                && !outline.text.contains("Checkout") && sought.failed && sought.text.contains("Artemis filled a saved"),
+            "\(outline.text.suffix(400)) | \(sought.text)")
+        _ = await holdCall(tab, """
+            const n = document.querySelector('[name=cardnumber]').value.replace(/(\\d{4})(?=\\d)/g, '$1 ');
+            document.body.insertAdjacentHTML('beforeend', `<h2>Card ${n}</h2><button>Pay with ${n}</button><a href="/card/${n}">Card</a>`);
+            return '';
+            """)
+        let named = await agentCall(fd, "take_snapshot", ["tab": tab.id.uuidString])
+        record(
+            "agent card fill: in the filled tab no control's name shows a run of digits, no link its address, no heading its words",
+            !named.failed && named.text.contains("button \"Pay with [digits hidden]\"") && !named.text.contains("4242")
+                && !named.text.contains("/card/") && !named.text.contains("heading \"Card"),
+            String(named.text.suffix(400)))
     }
 }
 #endif

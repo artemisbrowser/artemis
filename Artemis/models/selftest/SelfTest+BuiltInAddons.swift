@@ -67,10 +67,11 @@ extension SelfTest {
         let started = ContinuousClock.now
         for id in builtIns { await addons.install(id) }
         let took = ContinuousClock.now - started
+        let settledWith = await Addons.settled()
         record(
             "built-in add-ons: each adds at once with nothing to download, and settles at launch only while added",
-            gone && builtIns.allSatisfy { addons.installed.contains($0) && Addons.added.contains($0) && !addons.failed.contains($0) }
-                && took < .seconds(1) && Addons.settled().isSuperset(of: builtIns)
+            gone && builtIns.allSatisfy { addons.installed.contains($0) && Addons.added.contains($0) && addons.failed[$0] == nil }
+                && took < .seconds(1) && settledWith.isSuperset(of: builtIns)
                 && !FileManager.default.fileExists(atPath: Addons.folder(.agent).path),
             "\(took)")
 
@@ -91,9 +92,10 @@ extension SelfTest {
         // Intelligence
         addons.uninstall(.intelligence)
         let intelligenceRows: [SettingID] = [.onDeviceModel, .addEngine, .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .askHistory, .rulesFromWords, .sortTabs]
+        let settledWithout = await Addons.settled()
         record(
             "built-in add-ons: without Intelligence no feature runs, its settings and index entries hide, and its page is unlisted while Agent's stays",
-            Addons.intelligence == nil && !Addons.canRun(IntelligenceKeys.askPage) && !Addons.settled().contains(.intelligence)
+            Addons.intelligence == nil && !Addons.canRun(IntelligenceKeys.askPage) && !settledWithout.contains(.intelligence)
                 && intelligenceRows.allSatisfy { !$0.isAvailable } && !SettingsPane.addon(.intelligence).isListed && SettingsPane.addon(.agent).isListed)
         let askOffers = await offers(.intelligence, "Ask About This Page…")
         record(
@@ -114,7 +116,7 @@ extension SelfTest {
         let running = manager.isAgentPanelVisible && manager.agentTask != nil
             && FileManager.default.fileExists(atPath: AgentSocket.path)
         addons.uninstall(.agent)
-        let agentRows: [SettingID] = [.builtInAgent, .agentFillsSaved, .agentsEnabled, .agentSetup, .agentSpaces, .connectedAgents]
+        let agentRows: [SettingID] = [.builtInAgent, .agentFillsSaved, .agentsEnabled, .agentConnect, .agentSetup, .agentSpaces, .connectedAgents]
         record(
             "built-in add-ons: removing Agent ends the open task, hides its panel, closes the socket coding agents use, and hides its settings",
             running && !manager.isAgentPanelVisible && manager.agentTask == nil && !AgentTask.isEnabled

@@ -4,6 +4,33 @@
 import AppKit
 import SwiftUI
 
+extension EnvironmentValues {
+    /// the most of its box a button's highlight covers: all of it, unless the button shares its glass
+    @Entry fileprivate var highlightSize = CGSize(width: SidebarMetrics.glassSide, height: SidebarMetrics.glassSide)
+    /// how strongly a `ChromeButtonFace` inks its glyph, for a glyph that draws its own colour
+    @Entry var chromeGlyphOpacity = 1.0
+    /// the pointer is on the enabled `ChromeButtonFace` around this glyph
+    @Entry var isChromeHovered = false
+}
+
+extension View {
+    /// the buttons inside share one `glassSide` glass: each highlight stays 4 pt clear of its edge. `width` is
+    /// the room a button narrower than the glass is tall has
+    func sharesGlass(_ shares: Bool = true, width: CGFloat = SidebarMetrics.glassSide - 8) -> some View {
+        let side = SidebarMetrics.glassSide
+        return environment(\.highlightSize, shares ? CGSize(width: width, height: side - 8) : CGSize(width: side, height: side))
+    }
+}
+
+/// a button's highlight, centred in its box
+struct ButtonHighlight<S: Shape>: View {
+    @Environment(\.highlightSize) private var size
+    let shape: S
+    let fill: Color
+
+    var body: some View { shape.fill(fill).frame(maxWidth: size.width, maxHeight: size.height) }
+}
+
 /// the face every sidebar icon button wears: hit box, glyph tint and highlight.
 /// a `standalone` button is its own glass circle; one inside a pill or a row
 /// keeps a flat highlight, so glass never stacks on glass
@@ -13,7 +40,7 @@ struct ChromeButtonFace: ViewModifier {
     var enabled = true
     var standalone = false
     var boxSize: CGFloat = 28
-    /// sits in the url bar: drawn and hit across the bar's whole circle, for a button laid out by `urlBarButton()`
+    /// sits in the url bar: hit across the bar's whole circle, for a button laid out by `urlBarButton()`
     var inUrlBar = false
     /// sits at a sidebar row's end: a rounded square, its corners the row's less the gap between them
     var inRow = false
@@ -21,7 +48,9 @@ struct ChromeButtonFace: ViewModifier {
     var tint: Color?
 
     func body(content: Content) -> some View {
-        let glyph = tint ?? ink.opacity(enabled ? (isHovering ? 1 : 0.8) : 0.3)
+        let opacity = enabled ? (isHovering ? 1 : 0.8) : 0.3
+        let glyph = tint ?? ink.opacity(opacity)
+        let content = content.environment(\.chromeGlyphOpacity, opacity).environment(\.isChromeHovered, isHovering && enabled)
         let fill = ink.opacity(isHovering && enabled ? 0.13 : 0)
         if standalone {
             content
@@ -41,7 +70,7 @@ struct ChromeButtonFace: ViewModifier {
             content
                 .foregroundStyle(glyph)
                 .frame(width: side, height: side)
-                .background(face.fill(fill))
+                .background(ButtonHighlight(shape: face, fill: fill))
                 .contentShape(face)
                 .animation(Motion.hover, value: isHovering)
         }
@@ -62,6 +91,8 @@ struct RowHighlight: View {
     let opacity: Double
     var isSelected = false
     var radius: CGFloat = Radius.row
+    /// mounts the pane dark rather than on selection, for a row whose lit state flips mid-swipe
+    var keepsPane = false
     static let glassBleed: CGFloat = 4
     /// from selection until the pane has faded out
     @State private var paneMounted = false
@@ -71,7 +102,7 @@ struct RowHighlight: View {
         if PerfFlags.animatesLitPaneInLayer {
             shape.fill(ink.opacity(isSelected ? 0 : opacity))
                 .background {
-                    if isSelected || paneMounted {
+                    if isSelected || paneMounted || keepsPane {
                         LitPane(lit: isSelected, ink: ink, radius: radius) { paneMounted = false }
                             .transition(.identity)
                     }
@@ -94,12 +125,23 @@ private struct LitPane: NSViewRepresentable {
     let ink: Color
     let radius: CGFloat
     let faded: () -> Void
+    /// panes no row wears, dark and out of any window
+    private static var spares: [NSGlassEffectView] = []
+    private static let spareCount = 4
 
     func makeNSView(context: Context) -> NSGlassEffectView {
-        let view = NSGlassEffectView()
+        let view = Self.spares.popLast() ?? NSGlassEffectView()
         view.wantsLayer = true
         view.alphaValue = 0
         return view
+    }
+
+    static func dismantleNSView(_ view: NSGlassEffectView, coordinator: ()) {
+        guard spares.count < spareCount else { return }
+        view.layer?.removeAllAnimations()
+        view.alphaValue = 0
+        view.removeFromSuperview()
+        spares.append(view)
     }
 
     func updateNSView(_ view: NSGlassEffectView, context: Context) {
@@ -120,6 +162,8 @@ private struct LitPane: NSViewRepresentable {
         fade.keyPath = "opacity"
         fade.fromValue = from
         fade.toValue = Float(target)
+        // the render server can draw a frame timed just before the fade begins
+        fade.fillMode = .backwards
         CATransaction.begin()
         // a fade replaced by a re-selection still completes; only a pane left dark is done
         CATransaction.setCompletionBlock { [weak view] in if view?.alphaValue == 0 { faded() } }

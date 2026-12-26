@@ -18,7 +18,7 @@ struct UnlockPicker: View {
 
     var body: some View {
         SettingsPopUp(
-            title: kind.rawValue.capitalized, info: info,
+            title: kind.name.capitalized, info: info,
             selection: Binding(get: { shown }, set: { choice in Task<Void, Never> { await choose(choice) } }),
             options: options.map { ($0, $0.title) })
     }
@@ -30,13 +30,13 @@ struct UnlockPicker: View {
         guard choice.isLooser(than: policy) else { return policy = choice }
         if choice == .never {
             let alert = NSAlert()
-            alert.messageText = "Never ask before using \(kind.rawValue)?"
-            alert.informativeText = "Anyone using this Mac could use your saved \(kind.rawValue)."
+            alert.messageText = "Never ask before using your \(kind.name)?"
+            alert.informativeText = "Anyone using this Mac could use your saved \(kind.name)."
             alert.addButton(withTitle: "Never Ask")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        guard await OwnerUnlock.authenticate(kind, "ask less often before using your \(kind.rawValue)") else { return }
+        guard await OwnerUnlock.authenticate(kind, "ask less often before using your \(kind.name)") else { return }
         policy = choice
     }
 }

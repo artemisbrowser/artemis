@@ -13,6 +13,7 @@ import WebKit
 /// and the dropdown grid
 private struct ExtensionActionButton: View {
     @Environment(ExtensionManager.self) private var extensions
+    @Environment(TabManager.self) private var tabManager
     @Environment(\.chromeInk) private var chromeInk
     let ext: InstalledExtension
     var boxSize: CGFloat = 26
@@ -40,7 +41,9 @@ private struct ExtensionActionButton: View {
                 .overlay(alignment: .bottomTrailing) { badge }
                 .overlay(alignment: .bottomLeading) { pinBadge }
                 .frame(width: side, height: side)
-                .background(plate.fill(ink.opacity(tileFill)))
+                .background {
+                    if tile { plate.fill(ink.opacity(tileFill)) } else { ButtonHighlight(shape: plate, fill: ink.opacity(tileFill)) }
+                }
                 .contentShape(plate)
         }
         .onHover { isHovering = $0 }
@@ -50,7 +53,7 @@ private struct ExtensionActionButton: View {
         .contextMenu { contextMenu }
         .popover(isPresented: $showPopup, arrowEdge: .bottom) {
             if let popupAction {
-                ExtensionPopupContainer(action: popupAction) { showPopup = false }
+                ExtensionPopupContainer(action: popupAction, window: tabManager) { showPopup = false }
             }
         }
         // closing the popover must close the popup page, or its web view and any
@@ -139,7 +142,8 @@ private struct ExtensionActionButton: View {
         let action = extensions.action(for: ext)
         if action?.presentsPopup == true {
             // a click is the gesture that grants activeTab; Chrome grants it before the popup opens
-            if let tab = extensions.actionTab { ext.context.userGesturePerformed(in: tab) }
+            if let tab = extensions.actionTab(for: ext.context) { ext.context.userGesturePerformed(in: tab) }
+            ExtensionAPIBridge.shared.gestured(ext.context)
             popupAction = action
             showPopup = true
         } else {
@@ -155,13 +159,18 @@ private struct ExtensionActionButton: View {
 /// this polls. `onClose` runs when the extension closes the popup itself
 struct ExtensionPopupContainer: View {
     let action: WKWebExtension.Action
+    /// the window it opened over
+    let window: TabManager
     let onClose: () -> Void
     @State private var webView: WKWebView?
+    @State private var closeWatch: PopupCloseWatch?
     @State private var failed = false
 
     var body: some View {
         if let webView {
             ExtensionPopupView(webView: webView, owner: action.webExtensionContext?.uniqueIdentifier, onClose: onClose)
+                // the state can be gone by the time this runs
+                .onDisappear { [closeWatch] in closeWatch?.popoverClosed() }
         } else if failed {
             Text("This extension's popup didn't open.")
                 .foregroundStyle(.secondary)
@@ -171,15 +180,13 @@ struct ExtensionPopupContainer: View {
                 .controlSize(.small)
                 .frame(width: 360, height: 460)
                 .task {
-                    for poll in 0..<100 {
-                        guard action.webExtensionContext?.isLoaded == true else { break }
-                        if let view = action.loadedPopupWebView, poll >= 20 || PopupWebViewHost.isLaidOut(view) {
-                            webView = view
-                            return
-                        }
-                        try? await Task.sleep(for: .milliseconds(50))
-                    }
-                    if !Task.isCancelled { failed = true }
+                    guard let view = action.loadedPopupWebView else { return failed = true }
+                    // before any script of a page made just now has run
+                    let watch = PopupCloseWatch(view, of: action.webExtensionContext, over: window, onClose: onClose)
+                    closeWatch = watch
+                    for _ in 0..<20 where !PopupWebViewHost.isLaidOut(view) { try? await Task.sleep(for: .milliseconds(50)) }
+                    guard !Task.isCancelled else { watch?.popoverClosed(); return }
+                    if action.webExtensionContext?.isLoaded == true { webView = view } else { failed = true }
                 }
         }
     }
@@ -190,7 +197,6 @@ private struct ExtensionPopupView: View {
     let webView: WKWebView
     let owner: String?
     let onClose: () -> Void
-    @State private var closeWatch: PopupCloseWatch?
 
     var body: some View {
         PopupWebViewHost(webView: webView)
@@ -199,7 +205,6 @@ private struct ExtensionPopupView: View {
             .onDisappear { owner.map { _ = ExtensionManager.shared.shownPopups.remove($0) } }
             .onAppear {
                 owner.map { _ = ExtensionManager.shared.shownPopups.insert($0) }
-                closeWatch = PopupCloseWatch(webView, onClose: onClose)
                 // first responder so a popup's text field takes typing without a
                 // click; deferred, as the popover's window doesn't exist at onAppear
                 DispatchQueue.main.async {
@@ -229,18 +234,60 @@ private struct PopupWebViewHost: NSViewRepresentable {
 /// stands in as the popup's UI and navigation delegate, forwarding all to WebKit's own,
 /// to hear `window.close()` and a crashed page: WebKit then closes the web view but
 /// can't close the popover it doesn't own
-private final class PopupCloseWatch: NSObject, WKUIDelegate, WKNavigationDelegate {
+final class PopupCloseWatch: NSObject, WKUIDelegate, WKNavigationDelegate {
+    /// WebKit's own delegate of each popup page: `closePopup` leaves a page we presented alive, and the next
+    /// popup on its tab shows it again. A closed one keeps no delegate, so it opens nothing
+    private static let own = NSMapTable<WKWebView, NSObject>.weakToStrongObjects()
+    private static let holds = NSHashTable<Hold>.weakObjects()
     private let inner: NSObject
+    private let window: TabManager
+    private let hold: Hold?
     private let onClose: () -> Void
 
-    init?(_ webView: WKWebView, onClose: @escaping () -> Void) {
-        guard let inner = webView.uiDelegate as? NSObject else { return nil }
+    /// the incognito window a popup is over, and for two seconds more: its page outlives the popover, and what it
+    /// asked its worker for is still on the way
+    private final class Hold {
+        weak var context: WKWebExtensionContext?
+        let window: TabManager
+
+        init(_ context: WKWebExtensionContext?, _ window: TabManager) { (self.context, self.window) = (context, window) }
+    }
+
+    static func incognitoWindow(of context: WKWebExtensionContext) -> TabManager? {
+        holds.allObjects.first { $0.context === context }?.window
+    }
+
+    /// a popover that goes with its browser window has no close of its own
+    static func windowClosed(_ window: TabManager) {
+        for hold in holds.allObjects where hold.window === window { end(hold) }
+    }
+
+    private static func end(_ hold: Hold) {
+        Task {
+            try? await Task.sleep(for: .seconds(2))
+            holds.remove(hold)
+        }
+    }
+
+    fileprivate init?(
+        _ webView: WKWebView, of context: WKWebExtensionContext?, over window: TabManager, onClose: @escaping () -> Void
+    ) {
+        guard let inner = Self.own.object(forKey: webView) ?? webView.uiDelegate as? NSObject else { return nil }
+        Self.own.setObject(inner, forKey: webView)
         self.inner = inner
+        self.window = window
+        hold = window.kind == .incognito ? Hold(context, window) : nil
         self.onClose = onClose
         super.init()
+        if let hold {
+            for older in Self.holds.allObjects where older.context === context { Self.holds.remove(older) }
+            Self.holds.add(hold)
+        }
         webView.uiDelegate = self
         webView.navigationDelegate = self
     }
+
+    func popoverClosed() { hold.map(Self.end) }
 
     override func responds(to aSelector: Selector!) -> Bool {
         super.responds(to: aSelector) || inner.responds(to: aSelector)
@@ -253,17 +300,24 @@ private final class PopupCloseWatch: NSObject, WKUIDelegate, WKNavigationDelegat
         onClose()
     }
 
-    /// `window.open()` of a blank or own page: one the opener can still steer (Secure Shell sets its
-    /// `location`), as in Chrome. The configuration holds the popup to its extension, so sites stay WebKit's
+    /// a blank or own page is one the opener can still steer (Secure Shell sets its `location`), as in Chrome;
+    /// the configuration holds the popup to its extension, so sites stay WebKit's. Over incognito a site
+    /// opens in that window or not at all, and nothing can be steered
     func webView(
         _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
         for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        let steerable = navigationAction.request.url.map {
-            ["", "about:blank"].contains($0.absoluteString)
-                || ($0.scheme == webView.url?.scheme && $0.host() == webView.url?.host())
-        } ?? true
-        guard steerable, let tab = ExtensionManager.shared.actionTab, !tab.isPrivate, let tabs = tab.manager else {
+        let url = navigationAction.request.url
+        let isOwn = url.map { $0.scheme == webView.url?.scheme && $0.host() == webView.url?.host() } ?? false
+        if window.kind == .incognito {
+            guard BrowserWindows.shared.window(of: window) != nil, !SpaceLock.shared.isLocked(window.currentSpace) else { return nil }
+            if !isOwn {
+                if let url, ["http", "https"].contains(url.scheme) { window.newTab(url: url, byExtension: true) }
+                return nil
+            }
+        }
+        let steerable = isOwn || ["", "about:blank"].contains(url?.absoluteString ?? "")
+        guard steerable, window.kind != .incognito, let tab = ExtensionManager.shared.actionTab, !tab.isPrivate, let tabs = tab.manager else {
             return (inner as? WKUIDelegate)?.webView?(
                 webView, createWebViewWith: configuration, for: navigationAction, windowFeatures: windowFeatures)
         }

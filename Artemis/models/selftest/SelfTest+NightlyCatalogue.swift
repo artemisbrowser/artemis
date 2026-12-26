@@ -57,7 +57,7 @@ extension SelfTest {
             await settle(.seconds(60)) { addons.installed.contains(.devTools) && Addons.added.contains(.devTools) }
             record(
                 "nightly catalogue: Install in Settings › Add-ons downloads Developer tools from the site, checks and loads it",
-                pressed && addons.installed.contains(.devTools) && Addons.added.contains(.devTools) && !addons.failed.contains(.devTools),
+                pressed && addons.installed.contains(.devTools) && Addons.added.contains(.devTools) && addons.failed[.devTools] == nil,
                 "pressed \(pressed), installed \(addons.installed), added \(Addons.added), failed \(addons.failed)")
             NSApp.windows.first { $0.isVisible && $0.identifier?.rawValue.contains("Settings") == true }?.close()
             BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
@@ -131,12 +131,12 @@ extension SelfTest {
         let tamperedClean = await install(from: "tampered")
         record(
             "nightly catalogue: a tampered zip on the site is refused, says it didn't pass its check, and leaves nothing installed",
-            tamperedClean && !addons.installed.contains(.devTools) && addons.refused.contains(.devTools),
+            tamperedClean && !addons.installed.contains(.devTools) && addons.failed[.devTools] == .refused,
             addons.failure(.devTools) ?? "no failure")
         let emptyClean = await install(from: "empty")
         record(
             "nightly catalogue: with nothing on the site (404) the install fails as a connection failure and leaves nothing",
-            emptyClean && !addons.installed.contains(.devTools) && addons.failed.contains(.devTools) && !addons.refused.contains(.devTools),
+            emptyClean && !addons.installed.contains(.devTools) && addons.failed[.devTools] == .unreachable,
             addons.failure(.devTools) ?? "no failure")
         addons.forgive(.devTools)
     }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+import CryptoKit
 import Foundation
+import os
 import SQLite3
 
 /// one indexed page, as a search result
@@ -30,14 +32,56 @@ actor FullTextIndex {
 
     private let fileURL: URL
 
+    /// urls and times whose text is still on disk after a failed erase: no search shows them
+    private var owedURLs: Set<String> = []
+    private var owedTimes: [Range<Date>] = []
+    /// when `owedURLs` last grew
+    private var owedSince = Date.distantPast
+    /// rows are gone, but FTS5 may still hold their terms
+    private var owesScrub = false
+    private var retry: Task<Void, Never>?
+    /// SQLite called the file corrupt, or no database
+    private var isDamaged = false
+    /// what an earlier run still owed, until `open` has matched it to the rows
+    private var saved: OwedRecord?
+    private let savedKey: String
+
+    /// what is owed as the preferences keep it past a crash: a page by its address's salted hash
+    private nonisolated struct OwedRecord: Codable {
+        /// more pages than this are kept as all of the index
+        static let limit = 1000
+
+        var salt = Data((0..<16).map { _ in UInt8.random(in: .min ... .max) })
+        var pages: Set<Data> = []
+        var times: [Range<Date>] = []
+
+        func mark(_ url: String) -> Data { Data(SHA256.hash(data: salt + Data(url.utf8)).prefix(8)) }
+    }
+
+    /// the indexes that owe an erase, for a quit
+    private static let owing = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: FullTextIndex]())
+
     init(fileURL: URL) {
         self.fileURL = fileURL
+        savedKey = "pageTextOwed." + fileURL.pathComponents.suffix(2).joined(separator: "/")
+        if let kept = UserDefaults.standard.object(forKey: savedKey) {
+            // one that can't be read owes all of the index
+            saved = (kept as? Data).flatMap { try? JSONDecoder().decode(OwedRecord.self, from: $0) }
+                ?? OwedRecord(times: [.distantPast..<Date()])
+        }
     }
 
     // MARK: - Lifecycle
 
     private func open() -> OpaquePointer? {
         if isOpen { return db }
+        #if ARTEMIS_LAB
+            if Self.openFailures > 0 {
+                Self.openFailures -= 1
+                return nil
+            }
+        #endif
+        isDamaged = false
         var handle: OpaquePointer?
         guard sqlite3_open_v2(
             fileURL.path, &handle,
@@ -73,21 +117,46 @@ actor FullTextIndex {
             COMMIT;
             """)
         if !mapped { exec("ROLLBACK;") }
+        // before any read: a search would find what is owed
+        guard saved == nil || mapped && matchSaved() else {
+            closeDatabase()
+            return nil
+        }
         return db
+    }
+
+    /// `saved` turned into the rows it names; false when they couldn't all be read
+    private func matchSaved() -> Bool {
+        guard let saved else { return true }
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_prepare_v2(db, "SELECT url FROM urls;", -1, &statement, nil) == SQLITE_OK else { return failed() }
+        var step = sqlite3_step(statement)
+        while step == SQLITE_ROW {
+            if let url = sqlite3_column_text(statement, 0).map({ String(cString: $0) }), saved.pages.contains(saved.mark(url)) {
+                owedURLs.insert(url)
+            }
+            step = sqlite3_step(statement)
+        }
+        guard step == SQLITE_DONE else { return failed() }
+        owedTimes += saved.times
+        // a row already gone may have left its terms
+        owesScrub = true
+        self.saved = nil
+        return true
+    }
+
+    /// false, for a statement that failed; notes a file that is damaged rather than refusing
+    private func failed() -> Bool {
+        debugLog("fulltext: \(String(cString: sqlite3_errmsg(db)))")
+        if [SQLITE_CORRUPT, SQLITE_NOTADB].contains(sqlite3_errcode(db) & 0xff) { isDamaged = true }
+        return false
     }
 
     @discardableResult
     private func exec(_ sql: String) -> Bool {
         guard let db else { return false }
-        var error: UnsafeMutablePointer<CChar>?
-        guard sqlite3_exec(db, sql, nil, nil, &error) == SQLITE_OK else {
-            if let error {
-                debugLog("fulltext: \(String(cString: error))")
-                sqlite3_free(error)
-            }
-            return false
-        }
-        return true
+        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK || failed()
     }
 
     // MARK: - Writing
@@ -108,6 +177,10 @@ actor FullTextIndex {
         if !ok {
             exec("ROLLBACK;")
             return
+        }
+        if owedURLs.remove(key) != nil {
+            owesScrub = true
+            saveOwed()
         }
         pruneIfNeeded()
     }
@@ -151,12 +224,13 @@ actor FullTextIndex {
     func lead(of url: URL, limit: Int) -> String? {
         guard let db = open() else { return nil }
         var statement: OpaquePointer?
-        let sql = "SELECT substr(body, 1, ?2) FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);"
+        let sql = "SELECT substr(body, 1, ?2), visited FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);"
         guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, url.absoluteString)
         sqlite3_bind_int(statement, 2, Int32(limit))
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        guard sqlite3_step(statement) == SQLITE_ROW, !isOwed(url, visited: Date(timeIntervalSince1970: sqlite3_column_double(statement, 1)))
+        else { return nil }
         return sqlite3_column_text(statement, 0).map { String(cString: $0) }
     }
 
@@ -180,6 +254,11 @@ actor FullTextIndex {
         return hits(statement)
     }
 
+    /// whether a page's text only waits to be erased
+    private func isOwed(_ url: URL, visited: Date) -> Bool {
+        owedURLs.contains(url.absoluteString) || owedTimes.contains { $0.contains(visited) }
+    }
+
     private func hits(_ statement: OpaquePointer?) -> [PageTextHit] {
         var hits: [PageTextHit] = []
         while sqlite3_step(statement) == SQLITE_ROW {
@@ -187,12 +266,13 @@ actor FullTextIndex {
                 let url = URL(string: String(cString: raw))
             else { continue }
             let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
-            let visited = sqlite3_column_text(statement, 2).map { String(cString: $0) } ?? "0"
+            let visited = Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))
+            guard !isOwed(url, visited: visited) else { continue }
             let snippet = sqlite3_column_text(statement, 3).map { String(cString: $0) } ?? ""
             hits.append(
                 PageTextHit(
                     url: url, title: title.isEmpty ? (url.host() ?? url.absoluteString) : title,
-                    visited: Date(timeIntervalSince1970: Double(visited) ?? 0),
+                    visited: visited,
                     snippet: snippet.replacingOccurrences(of: "\n", with: " ")))
         }
         return hits
@@ -216,6 +296,34 @@ actor FullTextIndex {
 
     /// let go of the database, before its profile's files are deleted
     func close() {
+        closeDatabase()
+        retry?.cancel()
+        dropOwed()
+        saveOwed()
+        Self.owing.withLock { $0[ObjectIdentifier(self)] = nil }
+    }
+
+    private func dropOwed() { (owedURLs, owedTimes, owesScrub, saved) = ([], [], false, nil) }
+
+    /// keeps what is owed for the next launch, or drops the record once nothing is
+    private func saveOwed() {
+        guard isOwing else { return UserDefaults.standard.removeObject(forKey: savedKey) }
+        var record = saved ?? OwedRecord()
+        if owedURLs.count > OwedRecord.limit {
+            record.times.append(.distantPast..<owedSince)
+        } else {
+            record.pages.formUnion(owedURLs.map(record.mark))
+        }
+        record.times += owedTimes
+        UserDefaults.standard.set(try? JSONEncoder().encode(record), forKey: savedKey)
+    }
+
+    /// at launch: erases what an earlier run still owed
+    func eraseSaved() {
+        if isOwing { settle() }
+    }
+
+    private func closeDatabase() {
         if let db { sqlite3_close_v2(db) }
         db = nil
         isOpen = false
@@ -223,40 +331,119 @@ actor FullTextIndex {
 
     // a clear leaves no text behind: secure_delete zeroes freed pages, 'optimize' merges
     // away a deleted page's terms, which FTS5 otherwise keeps, and the checkpoint empties the log
-    func clear() {
-        guard open() != nil else { return }
-        exec("DELETE FROM pages; DELETE FROM urls; INSERT INTO pages(pages) VALUES('optimize');")
+    @discardableResult
+    func clear() -> Bool {
+        guard clear(since: .distantPast) else { return false }
         exec("VACUUM;")
         exec("PRAGMA wal_checkpoint(TRUNCATE);")
+        return true
     }
 
-    /// drops the rows for `urls`; when one was held, no text of it stays in the index or its log
-    func forget(_ urls: [URL]) {
-        guard let db = open(), exec("BEGIN;") else { return }
+    /// drops the rows for `urls`; no text of one stays in the index or its log. false when some may still be on
+    /// disk, tried again until it isn't
+    @discardableResult
+    func forget(_ urls: [URL]) -> Bool {
+        owedURLs.formUnion(urls.map(\.absoluteString))
+        owedSince = Date()
+        return settle()
+    }
+
+    private var isOwing: Bool { !owedURLs.isEmpty || !owedTimes.isEmpty || owesScrub || saved != nil }
+
+    /// erases everything owed, or tries again later. a damaged file goes whole
+    @discardableResult
+    private func settle() -> Bool {
+        saveOwed()
+        forgetOwed()
+        // over a copy: an erase that opens the file adds what `saved` owed
+        let erased = owedTimes.filter(erase)
+        owedTimes.removeAll(where: erased.contains)
+        if isDamaged, isOwing, removeFiles() { dropOwed() }
+        saveOwed()
+        let isOwing = isOwing
+        Self.owing.withLock { $0[ObjectIdentifier(self)] = isOwing ? self : nil }
+        guard isOwing else { return true }
+        if retry == nil {
+            retry = Task {
+                try? await Task.sleep(for: .seconds(30))
+                retry = nil
+                if !Task.isCancelled { settle() }
+            }
+        }
+        return false
+    }
+
+    /// tries every owed erase again for a quit, waited on for at most 2 s
+    nonisolated static func settleNow() {
+        let indexes = owing.withLock { Array($0.values) }
+        guard !indexes.isEmpty else { return }
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            for index in indexes { await index.settle() }
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 2)
+    }
+
+    private var hasFile: Bool { isOpen || FileManager.default.fileExists(atPath: fileURL.path) }
+
+    private func forgetOwed() {
+        guard hasFile else {
+            dropOwed()
+            return
+        }
+        guard !owedURLs.isEmpty || owesScrub || saved != nil, !Self.clearFails, let db = open(), exec("BEGIN;") else { return }
         let before = sqlite3_total_changes(db)
-        for url in urls {
-            run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", url.absoluteString)
-            run("DELETE FROM urls WHERE url = ?1;", url.absoluteString)
+        let ok = owedURLs.allSatisfy {
+            run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", $0) && run("DELETE FROM urls WHERE url = ?1;", $0)
+        } && exec("COMMIT;")
+        guard ok else {
+            exec("ROLLBACK;")
+            return
         }
-        exec("COMMIT;")
-        if sqlite3_total_changes(db) > before {
-            exec("INSERT INTO pages(pages) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);")
-        }
+        owedURLs = []
+        if sqlite3_total_changes(db) > before { owesScrub = true }
+        if owesScrub { owesScrub = !exec("INSERT INTO pages(pages) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);") }
     }
 
-    /// a self-test's stand-in for a full disk: `clear(since:)` fails while it's set
+    /// a self-test's stand-in for a full disk: every erase fails while it's set
     nonisolated(unsafe) static var clearFails = false
+    #if ARTEMIS_LAB
+        /// how many of the next opens fail
+        nonisolated(unsafe) static var openFailures = 0
+    #endif
 
-    /// drops everything indexed since `date`; false when some of it may still be on disk
+    /// drops everything indexed since `date`; false when some of it may still be on disk, tried again until it isn't
     func clear(since date: Date) -> Bool {
-        guard !Self.clearFails, open() != nil else { return false }
-        return exec(
+        let times = date..<max(date, Date())
+        owedTimes.append(times)
+        saveOwed()
+        // by value: opening the file may have added what `saved` owed after it
+        if erase(date ..< .distantFuture), let index = owedTimes.firstIndex(of: times) { owedTimes.remove(at: index) }
+        return settle()
+    }
+
+    /// for `.distantPast` a database that can't run the delete is removed instead
+    private func erase(_ times: Range<Date>) -> Bool {
+        guard hasFile else { return true }
+        guard !Self.clearFails else { return false }
+        if open() != nil, exec(
             """
-            DELETE FROM pages WHERE CAST(visited AS REAL) >= \(date.timeIntervalSince1970);
+            DELETE FROM pages WHERE CAST(visited AS REAL) >= \(times.lowerBound.timeIntervalSince1970)
+                AND CAST(visited AS REAL) < \(times.upperBound.timeIntervalSince1970);
             DELETE FROM urls WHERE id NOT IN (SELECT id FROM pages_docsize);
             INSERT INTO pages(pages) VALUES('optimize');
             PRAGMA wal_checkpoint(TRUNCATE);
             """)
+        { return true }
+        return times.lowerBound == .distantPast && removeFiles()
+    }
+
+    private func removeFiles() -> Bool {
+        closeDatabase()
+        let files = ["", "-wal", "-shm"].map { fileURL.path + $0 }
+        for file in files { try? FileManager.default.removeItem(atPath: file) }
+        return !files.contains(where: FileManager.default.fileExists)
     }
 
     // MARK: - Helpers
@@ -270,17 +457,10 @@ actor FullTextIndex {
     private func run(_ sql: String, _ values: String...) -> Bool {
         guard let db else { return false }
         var statement: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
-            debugLog("fulltext: \(String(cString: sqlite3_errmsg(db)))")
-            return false
-        }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return failed() }
         defer { sqlite3_finalize(statement) }
         for (index, value) in values.enumerated() { bind(statement, Int32(index + 1), value) }
-        guard sqlite3_step(statement) == SQLITE_DONE else {
-            debugLog("fulltext: \(String(cString: sqlite3_errmsg(db)))")
-            return false
-        }
-        return true
+        return sqlite3_step(statement) == SQLITE_DONE || failed()
     }
 
     /// the first column of a one-row query, or 0

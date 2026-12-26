@@ -29,10 +29,10 @@ enum MediaCommand: String {
 final class MediaStateReporter: NSObject, WKScriptMessageHandler {
     private static let messageName = "artemisMediaState"
 
-    /// (webView that sent it, its frame, frame key, is that frame playing, its controllable media)
-    private let onChange: (WKWebView, WKFrameInfo, AnyHashable, Bool, PageMedia?) -> Void
+    /// (webView that sent it, its frame, frame key, is that frame playing, is it making sound, its controllable media)
+    private let onChange: (WKWebView, WKFrameInfo, AnyHashable, Bool, Bool, PageMedia?) -> Void
 
-    init(onChange: @escaping (WKWebView, WKFrameInfo, AnyHashable, Bool, PageMedia?) -> Void) {
+    init(onChange: @escaping (WKWebView, WKFrameInfo, AnyHashable, Bool, Bool, PageMedia?) -> Void) {
         self.onChange = onChange
     }
 
@@ -56,7 +56,7 @@ final class MediaStateReporter: NSObject, WKScriptMessageHandler {
                 title: s["title"] as? String ?? "",
                 hasTracks: s["tracks"] as? Bool ?? false)
         }
-        onChange(webView, message.frameInfo, frame, playing, media)
+        onChange(webView, message.frameInfo, frame, playing, body["audible"] as? Bool ?? false, media)
     }
 
     private static let source = """
@@ -67,13 +67,23 @@ final class MediaStateReporter: NSObject, WKScriptMessageHandler {
       function post(state){
         try { window.webkit.messageHandlers.artemisMediaState.postMessage(state); } catch (e) {}
       }
-      function anyPlaying(){
-        var els = document.querySelectorAll('video,audio');
+      // sound can reach the speakers: unmuted, above zero volume, and an <audio> or a video with an audio track
+      function audible(m){
+        if (m.muted || m.volume === 0) return false;
+        if (m.tagName === 'AUDIO') return true;
+        var s = m.srcObject;
+        if (s && s.getAudioTracks) return s.getAudioTracks().length > 0;
+        return !m.audioTracks || m.audioTracks.length > 0;
+      }
+      function playing(){
+        var els = document.querySelectorAll('video,audio'), any = false;
         for (var i = 0; i < els.length; i++) {
           var m = els[i];
-          if (!m.paused && !m.ended && m.readyState >= 2) return true;
+          if (m.paused || m.ended || m.readyState < 2) continue;
+          if (audible(m)) return {any: true, loud: true};
+          any = true;
         }
-        return false;
+        return {any: any, loud: false};
       }
       // the element a Now Playing control acts on: unmuted, playing or paused mid-track
       function session(){
@@ -93,7 +103,8 @@ final class MediaStateReporter: NSObject, WKScriptMessageHandler {
           s = {playing: !m.paused, title: (md && md.title) || '',
                tracks: !!(handlers.previoustrack || handlers.nexttrack)};
         }
-        return {playing: anyPlaying(), session: s};
+        var p = playing();
+        return {playing: p.any, audible: p.loud, session: s};
       }
       function report(){
         timer = null;
@@ -141,7 +152,7 @@ final class MediaStateReporter: NSObject, WKScriptMessageHandler {
       });
       // a page can be torn down mid-playback without ever firing 'pause'
       window.addEventListener('pagehide', function(){
-        var gone = {playing: false, session: null}, key = JSON.stringify(gone);
+        var gone = {playing: false, audible: false, session: null}, key = JSON.stringify(gone);
         if (last !== null && last !== key) { last = key; post(gone); }
       });
     })();

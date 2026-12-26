@@ -241,9 +241,14 @@ struct TabPreviewHover: ViewModifier {
     let tab: BrowserTab
     /// written on every move, read when a card shows: a box, so the writes redraw nothing
     @State private var spot = Spot()
+    /// this row's card is pending or up: only then does the row watch selection, space and drags
+    @State private var watching = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        #if ARTEMIS_LAB
+            let _ = Bench.tick("TabPreviewHover")
+        #endif
         if tab.isPinned || tab.isEssential {
             content
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { spot.frame = $0 }
@@ -255,18 +260,19 @@ struct TabPreviewHover: ViewModifier {
                         guard !spot.hovering else { return }
                         spot.hovering = true
                         guard drag?.isDragging != true else { return }
+                        watching = true
                         TabPreviews.shared.enter(tab, in: manager) { [spot, drag] in
                             spot.place(sidebar: drag?.sidebarFrame)
                         }
                     case .ended:
                         spot.hovering = false
                         TabPreviews.shared.leave(tab.id)
+                        watching = TabPreviews.shared.shown?.tab == tab.id
                     }
                 }
-                .onChange(of: manager.selectedTab?.id == tab.id || drag?.isDragging == true) { _, gone in
-                    if gone { drop() }
+                .background {
+                    if watching { DismissWatch(tab: tab, drop: drop) }
                 }
-                .onChange(of: manager.currentSpace.id) { drop() }
                 .onDisappear {
                     spot.hovering = false
                     drop()
@@ -277,8 +283,24 @@ struct TabPreviewHover: ViewModifier {
     }
 
     private func drop() {
+        watching = false
         TabPreviews.shared.leave(tab.id)
         TabPreviews.shared.dismiss(tab.id)
+    }
+
+    private struct DismissWatch: View {
+        @Environment(TabManager.self) private var manager
+        @Environment(SidebarDragState.self) private var drag: SidebarDragState?
+        let tab: BrowserTab
+        let drop: () -> Void
+
+        var body: some View {
+            Color.clear
+                .onChange(of: manager.selectedTab?.id == tab.id || drag?.isDragging == true, initial: true) { _, gone in
+                    if gone { drop() }
+                }
+                .onChange(of: manager.currentSpace.id) { drop() }
+        }
     }
 
     private final class Spot {

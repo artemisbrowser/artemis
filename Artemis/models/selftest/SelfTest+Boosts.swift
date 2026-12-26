@@ -80,12 +80,21 @@ extension SelfTest {
         if let incognito = await Scripting.openWindow(incognito: true), let window = BrowserWindows.shared.window(of: incognito) {
             let made = Boost(host: "incognito-" + host)
             BoostStore.shared.put(made, unsaved: true)
+            var kept = Boost(host: "kept-incognito-" + host)
+            BoostStore.shared.put(kept, unsaved: true)
+            kept.css = "p { color: red }"
+            BoostStore.shared.put(kept, unsaved: false)
             window.close()
             await settle { incognito.privateSpace == nil }
             record(
                 "boosts: a Boost made in incognito is gone once the last incognito window closes",
                 !BoostStore.shared.boosts.contains { $0.id == made.id } && BoostStore.shared.unsaved.isEmpty,
                 "\(BoostStore.shared.boosts.map(\.host))")
+            let stored = AppStorageLocation.loadRows([Boost].self, from: AppStorageLocation.file("boosts.json")) ?? []
+            record(
+                "boosts: a Boost made in incognito and then changed in a normal window is kept",
+                [stored, BoostStore.shared.boosts].allSatisfy { $0.first { $0.id == kept.id }?.css == kept.css })
+            BoostStore.shared.remove(kept)
         } else {
             record("boosts: an incognito window opens", false)
         }
@@ -103,6 +112,33 @@ extension SelfTest {
             typed != nil && written.map(BoostInjection.isTrusted) == true && arrived.map(BoostInjection.isTrusted) == false,
             "typed \(written.map(BoostInjection.isTrusted) ?? false) arrived \(arrived.map(BoostInjection.isTrusted) ?? true)")
         [arrived, written].compactMap { $0 }.forEach(BoostStore.shared.remove)
+        var titled = Boost(host: "named-" + host)
+        (titled.zaps, titled.zapNames) = (["#inbox"], ["#inbox": "“Private page text”"])
+        let bare = BoostStore.file(of: titled), whole = try? JSONEncoder().encode(titled)
+        for (file, what) in [(bare, "a Boost's file leaves out the page text its zaps are named by, and imports"), (whole, "a file with zap names still imports")] {
+            let took = file.map(BoostStore.shared.importFile) == true
+            let landed = BoostStore.shared.boosts.first { $0.host == titled.host }
+            let quotes = file.map { String(decoding: $0, as: UTF8.self).contains("Private page text") } ?? true
+            record("boosts: \(what)", took && landed?.zaps == ["#inbox"] && landed?.isEnabled == false && quotes == (file == whole), "took \(took) quotes \(quotes)")
+            landed.map(BoostStore.shared.remove)
+        }
+        BoostStore.shared.merge([Boost(host: Boost.everySite, css: "p { margin: 1px }", js: "document.title = 'hidden'")])
+        if var every = BoostStore.shared.boosts.first(where: { $0.host == Boost.everySite }) {
+            BoostInjection.trust(every)
+            every.css = "p { margin: 2px }"
+            BoostStore.shared.save(every)
+            let stays = BoostStore.shared.boosts.first { $0.id == every.id }.map(BoostInjection.isTrusted) == true
+            every.host = "moved-" + host
+            BoostStore.shared.save(every)
+            let moved = BoostStore.shared.boosts.first { $0.id == every.id }
+            record(
+                "boosts: moving every site's Boost to one site asks for a review of the script it came with",
+                stays && moved?.host == "moved-" + host && moved.map(BoostInjection.isTrusted) == false,
+                "CSS edit kept approval \(stays), then \(moved?.host ?? "nil") approved \(moved.map(BoostInjection.isTrusted) ?? true)")
+            BoostStore.shared.remove(every)
+        } else {
+            record("boosts: every site's Boost to move", false)
+        }
 
         // `parsed`: the body's margin as the page's own parser-time script saw it, before first paint
         func load(_ tab: BrowserTab, _ site: String) async -> (title: String?, margin: String?, parsed: String?) {
@@ -132,13 +168,7 @@ extension SelfTest {
             let gone = serveFiles([:])
         else { return record("boosts: the loopback servers start", false) }
         close(gone.socket)
-        let channels: [String?] = [nil, "nightly", "beta", "release"]
-        record(
-            "boosts: offered on local and nightly builds, not on beta or release",
-            channels.map(BoostInjection.offers) == [true, true, false, false], "\(channels.map(BoostInjection.offers))")
-        let offered = BoostInjection.offered
         defer {
-            BoostInjection.offered = offered
             close(good.socket)
             close(bad.socket)
             Addons.shared.uninstall(.boosts)
@@ -153,12 +183,12 @@ extension SelfTest {
             seen.margin == "8px" && !SettingID.boosts.isAvailable && SettingID.boostsAddon.isAvailable, "\(seen)")
         Addons.base = URL(string: "http://127.0.0.1:\(gone.port)/")!
         await Addons.shared.install(.boosts)
-        let offline = Addons.shared.failed.contains(.boosts) && !Addons.shared.installed.contains(.boosts)
+        let offline = Addons.shared.failed[.boosts] != nil && !Addons.shared.installed.contains(.boosts)
         Addons.base = URL(string: "http://127.0.0.1:\(bad.port)/")!
         await Addons.shared.install(.boosts)
         record(
             "boosts: offline, or with a file whose hash doesn't match, the add-on fails cleanly and stores nothing",
-            offline && Addons.shared.failed.contains(.boosts) && !Addons.shared.installed.contains(.boosts)
+            offline && Addons.shared.failed[.boosts] != nil && !Addons.shared.installed.contains(.boosts)
                 && !FileManager.default.fileExists(atPath: editor.path))
         Addons.base = URL(string: "http://127.0.0.1:\(good.port)/")!
         await Addons.shared.install(.boosts)
@@ -166,20 +196,31 @@ extension SelfTest {
             "boosts: installing the add-on stores its verified files",
             Addons.shared.installed.contains(.boosts) && Addons.data(.boosts, "editor.js") == payload)
 
-        BoostInjection.offered = false
-        BoostInjection.refresh()
-        seen = await load(tab, "www." + host)
+        func review(_ edit: (inout Boost) -> Void) -> String {
+            var boost = Boost(host: "example.com")
+            edit(&boost)
+            let shown = BoostReview(boost: boost) {}
+            return shown.power + " " + shown.reach
+        }
+        let told = [
+            review { $0.js = "1" }, review { ($0.css, $0.js) = ("p {}", "1") }, review { ($0.js, $0.inPrivate) = ("1", true) },
+            review { $0.css = "p {}" }, review { ($0.host, $0.css, $0.js) = (Boost.everySite, "p {}", "1") },
+        ]
+        let frames = "It also runs where another site shows example.com inside its own page."
         record(
-            "boosts: a release or beta build has no Boosts row or setting, and an installed Boost never applies",
-            seen.margin == "8px" && !SettingID.boostsAddon.isAvailable && !SettingID.boostsEnabled.isAvailable
-                && !SettingID.boosts.isAvailable, "\(seen)")
-        BoostInjection.offered = true
-        BoostInjection.refresh()
+            "boosts: a review names the subdomains, the frames and the incognito windows its code reaches",
+            told[0].hasPrefix("It can read and change everything on example.com and its subdomains, including what you type there.") && told[0].hasSuffix(frames)
+                && told[1].hasSuffix(frames + " Its CSS also applies in incognito windows, but its script doesn't.")
+                && told[2].hasSuffix(frames + " Also runs in incognito windows.")
+                && told[3...].allSatisfy { $0.hasSuffix(" It also applies in incognito windows.") && !$0.contains("inside its own page") },
+            told.joined(separator: " | "))
+
         if let exported {
             let asked = BackupIO.restoreAlert(for: exported).informativeText
             record(
-                "boosts: the restore dialog says how many Boosts arrive, and that they arrive switched off",
-                asked.contains("\(exported.boosts.count) Boost") && asked.contains("switched off"), asked)
+                "boosts: the restore dialog says how many Boosts arrive, that they arrive switched off, and where to turn them on",
+                asked.contains("\(exported.boosts.count) Boost") && asked.contains("switched off") && asked.contains("in Settings › Boosts."),
+                asked)
         }
 
         seen = await load(tab, "www." + host)
@@ -193,14 +234,6 @@ extension SelfTest {
             seen.parsed == "31px" && seen.margin == "31px" && seen.title == "planted", "\(seen)")
         seen = await load(tab, "other-" + host)
         record("boosts: a site that only ends in the Boost's host is untouched", seen.margin == "8px" && seen.title == "Clean", "\(seen)")
-        BoostInjection.offered = false
-        BoostInjection.refresh()
-        seen = await load(tab, host)
-        record(
-            "boosts: in a release or beta build an approved script never runs",
-            seen.title == "Clean" && seen.margin == "8px", "\(seen)")
-        BoostInjection.offered = true
-        BoostInjection.refresh()
         let incognito = BrowserTab(configuration: BrowserTab.defaultConfiguration(dataStore: .nonPersistent()))
         seen = await load(incognito, host)
         record("boosts: incognito takes the style, never the script", seen.margin == "31px" && seen.title == "Clean", "\(seen)")
@@ -264,7 +297,7 @@ extension SelfTest {
         record("boosts: an approved script never runs on an extension store page or a subdomain of one", stores == "ok ok ", stores)
         do {
             let planted = Boost(host: "co.uk", css: "body { margin: 31px }")
-            BoostStore.shared.put(planted)
+            BoostStore.shared.put(planted, unsaved: false)
             BoostInjection.trust(planted)
             seen = await load(tab, "planted.co.uk")
             record("boosts: a Boost on a public suffix applies nowhere", seen.margin == "8px", "\(seen)")
@@ -273,7 +306,7 @@ extension SelfTest {
         do {
             var moving = Boost(host: "from-" + host, js: "document.title = 'planted'")
             moving.zaps = ["p.ad"]
-            BoostStore.shared.put(moving)
+            BoostStore.shared.put(moving, unsaved: false)
             BoostInjection.trust(moving)
             func shown(_ site: String) async -> String {
                 let seen = await load(tab, site)
@@ -281,7 +314,7 @@ extension SelfTest {
                 return "\(seen.title ?? "-") \(ad ?? "-")"
             }
             let before = await shown(moving.host)
-            BoostStore.shared.edit(moving) { $0.host = "to-" + host }
+            BoostStore.shared.edit(moving, unsaved: false) { $0.host = "to-" + host }
             let left = await shown("from-" + host)
             let arrived = await shown("to-" + host)
             record(
@@ -336,7 +369,7 @@ extension SelfTest {
                 refused && kept == "two." + host && store.boosts.filter { $0.host == "one." + host }.count == 1,
                 "\(refused) \(kept ?? "nil")")
             var snapshot = first
-            store.edit(first) { $0.zaps = ["p.ad"] }
+            store.edit(first, unsaved: false) { $0.zaps = ["p.ad"] }
             snapshot.css = "p { color: red }"
             store.save(snapshot)
             let saved = store.boosts.first { $0.id == first.id }
@@ -528,6 +561,7 @@ extension SelfTest {
         await testBoostMedia(manager: manager, host: host)
         await testBoostRecolour(manager: manager, host: host)
         await testBoostDarkJudge(manager: manager, host: host)
+        await testBoostDormantPin(manager: manager)
         await testBoostDarkScopes(manager: manager, host: host)
         // only when named: it holds a page open for minutes
         if groups.contains("boostsrest") { await testBoostRecolourRest(manager: manager, host: host) }
@@ -537,11 +571,11 @@ extension SelfTest {
             let deep = URL(string: "https://www.deep.\(host)/a")
             var draft = Boost(host: "deep." + host)
             draft.style = BoostStyle(brightness: 0.8)
-            BoostStore.shared.put(draft, saving: false)
+            BoostStore.shared.put(draft, saving: false, unsaved: false)
             let onDisk = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))
             seen = await load(tab, "deep." + host)
             let previewed = await page(tab, "getComputedStyle(document.documentElement).filter")
-            BoostStore.shared.put(draft)
+            BoostStore.shared.put(draft, unsaved: false)
             let kept = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))
             record(
                 "boosts: the panel edits the closest Boost for the page's site, previews without saving, then saves",
@@ -555,14 +589,8 @@ extension SelfTest {
             manager.isAgentPanelVisible = true
             manager.toggleBoostPanel()
             let swapped = manager.isBoostPanelVisible && !manager.isAgentPanelVisible
-            BoostInjection.offered = false
             manager.toggleBoostPanel()
-            manager.toggleBoostPanel()
-            manager.zap()
-            record(
-                "boosts: the Boost panel takes the agent panel's place, and neither it nor Zap opens in a release or beta build",
-                swapped && !manager.isBoostPanelVisible && !manager.isZapping)
-            BoostInjection.offered = true
+            record("boosts: the Boost panel takes the agent panel's place", swapped && !manager.isBoostPanelVisible)
             if var shared = create(host) {
                 shared.css = "body { margin: 31px }"
                 shared.js = "document.title = 'shared'"
@@ -598,7 +626,7 @@ extension SelfTest {
                 owned.js = "document.title = 'owned'"
                 BoostStore.shared.update(owned)
                 BoostInjection.trust(owned)
-                BoostStore.shared.edit(owned) { $0.js = "document.title = 'mine'" }
+                BoostStore.shared.edit(owned, unsaved: false) { $0.js = "document.title = 'mine'" }
                 let edited = BoostStore.shared.boosts.first { $0.id == owned.id }
                 BoostStore.shared.update(owned)
                 record(
@@ -647,7 +675,7 @@ extension SelfTest {
         var busy = Boost(host: host)
         busy.zaps = (0..<199).map { "div.z\($0)" } + ["p.ad"]
         busy.style = BoostStyle(lineSpacing: 1.7, width: 60)
-        BoostStore.shared.put(busy)
+        BoostStore.shared.put(busy, unsaved: false)
         let rows = String(repeating: "<div><span>row</span><p>text</p></div>", count: 10_000)
         tab.webView.loadHTMLString(
             "<html><body><main><section><span>target</span></section>\(rows)<p class=ad>ad</p></main></body></html>",
@@ -689,7 +717,7 @@ extension SelfTest {
 
         let live = manager.newTab(url: nil, select: true)
         _ = await load(live, host)
-        BoostStore.shared.put(Boost(host: host, isEnabled: false))
+        BoostStore.shared.put(Boost(host: host, isEnabled: false), unsaved: false)
         manager.isBoostPanelVisible = false
         manager.zap()
         let opened = manager.isBoostPanelVisible && manager.boostPane == .zap && manager.isZapping
@@ -721,8 +749,8 @@ extension SelfTest {
             Boost.zapName("body > div:nth-of-type(3) > aside"), Boost.zapName(#"button[aria-label="Close"]"#),
         ]
         record(
-            "boosts: a zap is listed by a name read off the element, kept in its .artemisboost file, and a zap without one is named from its selector",
-            names == ["Ad “ad”", "Ad “ad”", "Cookie banner", "Sidebar", "“Close”"], "\(names)")
+            "boosts: a zap is listed by a name read off the element, and one from an .artemisboost file or without a name is named from its selector",
+            names == ["Ad “ad”", "Ad", "Cookie banner", "Sidebar", "“Close”"], "\(names)")
 
         func display() async -> String? { await page(live, "getComputedStyle(document.querySelector('.ad')).display") }
         func rings() async -> Int? {
@@ -740,7 +768,7 @@ extension SelfTest {
         }
         let peekedSaved = await peek()
 
-        BoostStore.shared.edit(BoostStore.shared.covering(host) ?? Boost(host: host)) { ($0.zaps, $0.zapNames) = (nil, nil) }
+        BoostStore.shared.edit(BoostStore.shared.covering(host) ?? Boost(host: host), unsaved: false) { ($0.zaps, $0.zapNames) = (nil, nil) }
         await settle { await display() == "block" }
         manager.zap(keep: false)
         await clickAd(in: live)
@@ -820,7 +848,7 @@ extension SelfTest {
 
         if var away = BoostStore.shared.covering(host) {
             away.profile = UUID()
-            BoostStore.shared.put(away)
+            BoostStore.shared.put(away, unsaved: false)
         }
         let scopedAway: Set<String> = await shownMarks("site-settings")
         record(
@@ -938,7 +966,7 @@ extension SelfTest {
         UserDefaults.standard.removeObject(forKey: BoostInjection.enabledKey)
         if var arrived = BoostStore.shared.covering(host) {
             arrived.css = "body { margin: 31px }"
-            BoostStore.shared.put(arrived)
+            BoostStore.shared.put(arrived, unsaved: false)
             manager.boostPane = .code
             try? await Task.sleep(for: .milliseconds(500))
             arrived.css = ""
@@ -962,19 +990,16 @@ extension SelfTest {
         }
         let rowsOn: Set<String> = Set(barRows(""))
         let named: Bool = barRows("manage boosts").contains("boosts")
-        BoostInjection.offered = false
-        let rowsOff: [String] = barRows("")
-        BoostInjection.offered = true
         record(
-            "boosts: ⌘T offers Manage Boosts, and Boost This Site on a web page, and neither in a release or beta build",
-            rowsOn.isSuperset(of: ["boosts", "boost-site"]) && named && rowsOff.isEmpty, "\(rowsOn.sorted()) \(named) \(rowsOff)")
+            "boosts: ⌘T offers Manage Boosts, and Boost This Site on a web page",
+            rowsOn.isSuperset(of: ["boosts", "boost-site"]) && named, "\(rowsOn.sorted()) \(named)")
 
-        BoostStore.shared.put(Boost(host: host))
+        BoostStore.shared.put(Boost(host: host), unsaved: false)
         let toggle = bar.items(input: "", scope: .actions, textHits: [], suggestions: []).lazy.compactMap { item -> CommandAction? in
             if case .action(let action) = item.kind, action.id == "boost-toggle" { return action }
             return nil
         }.first
-        BoostStore.shared.covering(host).map { BoostStore.shared.edit($0) { $0.zaps = ["p.late"] } }
+        BoostStore.shared.covering(host).map { BoostStore.shared.edit($0, unsaved: false) { $0.zaps = ["p.late"] } }
         toggle?.run()
         let toggled: Boost? = BoostStore.shared.covering(host)
         record(
@@ -994,15 +1019,12 @@ extension SelfTest {
         let declared: Bool = (Bundle.main.infoDictionary?["UTExportedTypeDeclarations"] as? [[String: Any]])?
             .contains { $0["UTTypeIdentifier"] as? String == "app.artemisbrowser.boost" } == true
         let routed: Bool = BoostFile.claims(goodFile) && !BoostFile.claims(plainFile) && BoostFile.read(hugeFile) == nil
-        BoostInjection.offered = false
-        let gated: Bool = !BoostFile.claims(goodFile)
-        BoostInjection.offered = true
         let filed: Bool = BoostFile.read(goodFile).map { BoostStore.shared.importFile($0.data) } == true
         let landed: Boost? = BoostStore.shared.boosts.first { $0.host == "file." + host }
         let held: Bool = landed?.isEnabled == false && landed.map(BoostInjection.isTrusted) == false
         record(
-            "boosts: a double-clicked .artemisboost is Artemis's own type, read under Import's 1 MB cap and taken in switched off and unapproved; in a release or beta build it opens as a page",
-            declared && routed && gated && filed && held, "\(declared) \(routed) \(gated) \(filed) \(held)")
+            "boosts: a double-clicked .artemisboost is Artemis's own type, read under Import's 1 MB cap and taken in switched off and unapproved",
+            declared && routed && filed && held, "\(declared) \(routed) \(filed) \(held)")
         landed.map(BoostStore.shared.remove)
         try? FileManager.default.removeItem(at: folder)
 

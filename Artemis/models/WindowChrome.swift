@@ -19,6 +19,7 @@ enum WindowChrome {
         TabLayout(onTop: UserDefaults.standard.bool(forKey: tabsOnTopKey), onRight: isSidebarOnRight)
     }
     static let defaultEdgeInset: Double = 10
+    static let defaultHoverArea: Double = 16
     /// 0 = full bleed; past ~16 the card starts looking lost on its backdrop
     static let range: ClosedRange<Double> = 0...16
 
@@ -26,10 +27,9 @@ enum WindowChrome {
     /// moves onto the page's leading edge
     static let minGrabWidth: Double = 6
 
-    /// the corner radius macOS 26 visibly clips a window to. never read it from
-    /// the theme frame's layer: that reports 22 or 0 depending on state, not
-    /// the 16 the mask uses
-    static let outerWindowRadius: Double = 16
+    /// the corner macOS visibly clips a window to, as the continuous radius nearest it. never read it
+    /// from the theme frame's layer, which reports 22 or 0 depending on state
+    static let outerWindowRadius: Double = 16.5
 
     /// the rim at which the card would square off; deliberately past `range`, so
     /// the widest rim still keeps a visible corner

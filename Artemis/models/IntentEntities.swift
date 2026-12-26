@@ -107,8 +107,9 @@ struct TabEntity: IndexedEntity {
 
     @MainActor init(_ tab: BrowserTab) {
         id = tab.id
-        title = tab.displayTitle
-        url = tab.url ?? tab.pendingURL ?? tab.lastAttemptedURL
+        let shown = tab.url ?? tab.pendingURL ?? tab.lastAttemptedURL
+        title = tab.scriptTitle
+        url = tab.isBare ? shown.flatMap { URL(string: "/", relativeTo: $0)?.absoluteURL } : shown
         space = Scripting.space(of: tab).map(SpaceEntity.init)
     }
 

@@ -3,6 +3,7 @@
 
 import AppKit
 import SwiftUI
+import WebKit
 
 /// the content area when a split is shown: its panes tiled from the split's tree,
 /// with resizable dividers between. clicking a pane focuses it and still reaches the page
@@ -15,9 +16,13 @@ struct SplitContentView: View {
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
     @AppStorage(SplitGap.innerCornersKey) private var innerCorners = true
     let group: SplitGroup
+    /// the space whose tabs fill the panes: mid-swipe, not yet the current one
+    let space: Space
+    let onRetile: () -> Void
 
     /// each pane's window-space frame, for hit-testing clicks to focus
-    @State private var paneFrames: [BrowserTab.ID: CGRect] = [:]
+    /// unobserved: a pane moving every frame of an animation costs no pass of this view
+    @State private var paneFrames = PaneFrames()
     @State private var focusMonitor: Any?
 
     private var accent: Color { tabManager.currentSpace.appearance.accent }
@@ -30,61 +35,55 @@ struct SplitContentView: View {
             let container = CGRect(origin: .zero, size: geo.size)
             let root = rearrange.previewRoot(for: group) ?? group.layoutRoot
             let gap = gapMatchesEdge ? edgeInset : customGap
-            let frames = root.paneFrames(in: container, gap: gap)
-            let dividers = root.dividers(in: container, gap: gap)
+            let fits = PaneFit.all(
+                of: root, in: container, gap: gap, radius: WindowChrome.visibleRadius(inset: edgeInset), inner: innerCorners)
 
             ZStack(alignment: .topLeading) {
-                ForEach(frames.filter { $0.tab != RearrangeDragState.placeholderTab }) { pane in
-                    if let t = tabManager.currentSpace.tabs.first(where: { $0.id == pane.tab }) {
+                ForEach(fits.filter { $0.tab != RearrangeDragState.placeholderTab }) { fit in
+                    if let t = space.tabs.first(where: { $0.id == fit.tab }) {
                         SplitPane(
-                            tab: t, group: group, isFocused: t.id == tabManager.selectedTabID, origin: pane.rect.origin,
-                            corners: corners(of: pane.rect, in: container),
+                            tab: t, group: group, isFocused: t.id == tabManager.selectedTab?.id, corners: fit.corners(1), origin: fit.rest.origin,
                             dimInactive: dimInactive, accent: accent, cardBase: cardBase,
-                            onFrameChange: { paneFrames[t.id] = $0 }
+                            onFrameChange: { paneFrames.frames[t.id] = $0 }
                         )
-                        .frame(width: pane.rect.width, height: pane.rect.height)
-                        .position(x: pane.rect.midX, y: pane.rect.midY)
+                        .frame(width: fit.rest.width, height: fit.rest.height)
+                        .position(x: fit.rest.midX, y: fit.rest.midY)
                     }
                 }
 
-                if let ph = frames.first(where: { $0.tab == RearrangeDragState.placeholderTab }) {
+                if let ph = fits.first(where: { $0.tab == RearrangeDragState.placeholderTab })?.rest {
                     PlaceholderPane(
                         tab: draggedTab, accent: tabManager.currentSpace.appearance.backdropMark,
                         ink: tabManager.currentSpace.appearance.chromeInk)
-                        .frame(width: ph.rect.width, height: ph.rect.height)
-                        .position(x: ph.rect.midX, y: ph.rect.midY)
+                        .frame(width: ph.width, height: ph.height)
+                        .position(x: ph.midX, y: ph.midY)
                 }
 
-                ForEach(dividers) { d in
-                    let columns = d.axis == .columns
-                    SplitDividerView(info: d, group: group, showsGrip: gap >= SplitGap.gripMinimum)
+                ForEach(root.dividers(in: container, gap: gap)) { info in
+                    let rect = info.rect, columns = info.axis == .columns
+                    SplitDividerView(info: info, group: group, showsGrip: gap >= SplitGap.gripMinimum)
                         .frame(
-                            width: columns ? max(d.rect.width, SplitGap.grabMinimum) : d.rect.width,
-                            height: columns ? d.rect.height : max(d.rect.height, SplitGap.grabMinimum))
-                        .position(x: d.rect.midX, y: d.rect.midY)
+                            width: columns ? max(rect.width, SplitGap.grabMinimum) : rect.width,
+                            height: columns ? rect.height : max(rect.height, SplitGap.grabMinimum))
+                        .position(x: rect.midX, y: rect.midY)
                 }
             }
             // a divider drag changes ratios, not these, so it stays instant
             .animation(Motion.pop, value: rearrange.isDragging)
             .animation(Motion.pop, value: rearrange.target)
         }
+        .onChange(of: rearrange.previewRoot(for: group) ?? group.layoutRoot) { onRetile() }
         .onAppear { startFocusMonitor() }
         .onDisappear { stopFocusMonitor() }
+    }
+
+    private final class PaneFrames {
+        var frames: [BrowserTab.ID: CGRect] = [:]
     }
 
     private var draggedTab: BrowserTab? {
         guard let id = rearrange.draggedID else { return nil }
         return tabManager.currentSpace.tabs.first { $0.id == id }
-    }
-
-    /// the card's rounding; with inner corners off, only corners on the split's outline take it
-    private func corners(of rect: CGRect, in container: CGRect) -> RectangleCornerRadii {
-        let radius = WindowChrome.visibleRadius(inset: edgeInset)
-        let left = innerCorners || rect.minX <= container.minX + 1, right = innerCorners || rect.maxX >= container.maxX - 1
-        let top = innerCorners || rect.minY <= container.minY + 1, bottom = innerCorners || rect.maxY >= container.maxY - 1
-        func r(_ a: Bool, _ b: Bool) -> CGFloat { a && b ? radius : 0 }
-        return RectangleCornerRadii(
-            topLeading: r(top, left), bottomLeading: r(bottom, left), bottomTrailing: r(bottom, right), topTrailing: r(top, right))
     }
 
     // MARK: - Click-to-focus
@@ -108,7 +107,7 @@ struct SplitContentView: View {
                 sequence(first: view, next: { $0.superview }).contains { $0 is CommandBarHost }
             } == true
             // frames outlive a pane that has left the split
-            if !onBar, let hit = paneFrames.first(where: { shown.contains($0.key) && $0.value.contains(point) })?.key,
+            if !onBar, let hit = paneFrames.frames.first(where: { shown.contains($0.key) && $0.value.contains(point) })?.key,
                 tabManager.selectedTabID != hit
             {
                 tabManager.selectedTabID = hit
@@ -121,6 +120,127 @@ struct SplitContentView: View {
     private func stopFocusMonitor() {
         if let focusMonitor { NSEvent.removeMonitor(focusMonitor) }
         focusMonitor = nil
+    }
+}
+
+/// a pane of a split in `container`, between abutting its neighbours and a gap apart from them
+struct PaneFit: Identifiable {
+    let tab: BrowserTab.ID
+    private let abut: CGRect
+    let rest: CGRect
+    /// the edges on a gap the split this one turns into has along all of them, which stay at rest
+    private let keeps: (minX: Bool, maxX: Bool, minY: Bool, maxY: Bool)
+    private let container: CGRect
+    let radius: CGFloat
+    private let inner: Bool
+    var id: BrowserTab.ID { tab }
+
+    static func all(
+        of root: SplitNode, in container: CGRect, gap: CGFloat, radius: CGFloat, inner: Bool, keeping: SplitNode? = nil
+    ) -> [PaneFit] {
+        let kept = keeping?.dividers(in: container, gap: gap) ?? []
+        let columns = kept.filter { $0.axis == .columns }.map(\.rect), rows = kept.filter { $0.axis == .rows }.map(\.rect)
+        return zip(root.paneFrames(in: container, gap: 0), root.paneFrames(in: container, gap: gap)).map { a, b in
+            let r = b.rect
+            func across(_ d: CGRect) -> Bool { d.minY <= r.minY + 1 && d.maxY >= r.maxY - 1 }
+            func along(_ d: CGRect) -> Bool { d.minX <= r.minX + 1 && d.maxX >= r.maxX - 1 }
+            return PaneFit(
+                tab: b.tab, abut: a.rect, rest: r,
+                keeps: (
+                    columns.contains { abs($0.maxX - r.minX) <= 1 && across($0) }, columns.contains { abs($0.minX - r.maxX) <= 1 && across($0) },
+                    rows.contains { abs($0.maxY - r.minY) <= 1 && along($0) }, rows.contains { abs($0.minY - r.maxY) <= 1 && along($0) }
+                ), container: container, radius: radius, inner: inner)
+        }
+    }
+
+    /// the pane `grow` of the way from abutting to at rest
+    func frame(_ grow: CGFloat) -> CGRect {
+        guard grow < 1 else { return rest }
+        func mix(_ x: CGFloat, _ y: CGFloat, unless kept: Bool) -> CGFloat { kept ? y : x + (y - x) * grow }
+        let minX = mix(abut.minX, rest.minX, unless: keeps.minX), maxX = mix(abut.maxX, rest.maxX, unless: keeps.maxX)
+        let minY = mix(abut.minY, rest.minY, unless: keeps.minY), maxY = mix(abut.maxY, rest.maxY, unless: keeps.maxY)
+        return CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// the card's rounding; with inner corners off, only corners on the split's outline take it.
+    /// a corner inside the outline rounds as far as its less open edge, so abutting panes meet square
+    func corners(_ grow: CGFloat) -> RectangleCornerRadii {
+        let rect = frame(grow)
+        let left = rect.minX <= container.minX + 1, right = rect.maxX >= container.maxX - 1
+        let top = rect.minY <= container.minY + 1, bottom = rect.maxY >= container.maxY - 1
+        func open(_ edge: Bool, _ x: CGFloat, _ rest: CGFloat) -> CGFloat { edge || abs(x - rest) < 0.01 ? 1 : grow }
+        let l = open(left, rect.minX, rest.minX), rt = open(right, rect.maxX, rest.maxX)
+        let t = open(top, rect.minY, rest.minY), b = open(bottom, rect.maxY, rest.maxY)
+        func r(_ a: Bool, _ b: Bool, _ g: CGFloat) -> CGFloat { a && b ? radius : inner ? radius * g : 0 }
+        return RectangleCornerRadii(
+            topLeading: r(top, left, min(t, l)), bottomLeading: r(bottom, left, min(b, l)),
+            bottomTrailing: r(bottom, right, min(b, rt)), topTrailing: r(top, right, min(t, rt)))
+    }
+
+    /// its outline at `grow`. a corner never quite squares, as only paths of the same points blend into each other
+    func outline(_ grow: CGFloat) -> CGPath {
+        var radii = corners(grow)
+        radii.topLeading = max(radii.topLeading, 0.001)
+        return UnevenRoundedRectangle(cornerRadii: radii, style: .continuous).path(in: frame(grow)).cgPath
+    }
+
+    /// the sides the abutting frame holds past the resting one
+    var grown: [Edge] {
+        let s = frame(0), r = rest
+        return [(Edge.leading, r.minX - s.minX), (.trailing, s.maxX - r.maxX), (.top, r.minY - s.minY), (.bottom, s.maxY - r.maxY)]
+            .filter { $0.1 > 0.01 }.map(\.0)
+    }
+}
+
+/// a switch to or from a split: gaps only one side has open or close and those both have stay, on the clock
+/// of the fade that shows the incoming pages, so the last gap shuts as that fade ends
+enum SplitMorph {
+    /// how many times slower a switch plays: the lab films slow motion
+    #if ARTEMIS_LAB
+        nonisolated(unsafe) static var pace = 1.0
+        /// seconds from each switch reaching the card to its morph's start
+        nonisolated(unsafe) static var waits: [Double] = []
+    #else
+        static let pace = 1.0
+    #endif
+    static var spring: Spring { Spring(duration: 0.26 * pace, bounce: 0) }
+    /// the longest a switch waits for its panes to present, and for the leaving pages' edges to sample
+    static let presentCap = Duration.milliseconds(250), sampleCap = Duration.milliseconds(250)
+}
+
+/// the outermost line of a page along each side, sampled once as a switch starts
+struct PaneEdges {
+    var sides: [Edge: NSImage] = [:]
+
+    /// the sides of `root`'s panes that face another pane, as far as WebKit hands them back within `cap`
+    static func sample(_ root: SplitNode, tabs: [BrowserTab], in size: CGSize, cap: Duration) async -> [BrowserTab.ID: PaneEdges] {
+        var found: [BrowserTab.ID: PaneEdges] = [:], left = 0
+        let container = CGRect(origin: .zero, size: size)
+        for pane in root.paneFrames(in: container, gap: splitPaneGap) {
+            guard let webView = tabs.first(where: { $0.id == pane.tab })?.madeWebView, webView.window != nil else { continue }
+            let b = webView.bounds, r = pane.rect, flipped = webView.isFlipped
+            let sides: [(Edge, Bool, CGRect)] = [
+                (.leading, r.minX > 1, CGRect(x: b.minX, y: b.minY, width: 1, height: b.height)),
+                (.trailing, r.maxX < size.width - 1, CGRect(x: b.maxX - 1, y: b.minY, width: 1, height: b.height)),
+                (.top, r.minY > 1, CGRect(x: b.minX, y: flipped ? b.minY : b.maxY - 1, width: b.width, height: 1)),
+                (.bottom, r.maxY < size.height - 1, CGRect(x: b.minX, y: flipped ? b.maxY - 1 : b.minY, width: b.width, height: 1)),
+            ]
+            for (side, inner, rect) in sides where inner {
+                let config = WKSnapshotConfiguration()
+                config.rect = rect
+                config.afterScreenUpdates = false
+                left += 1
+                webView.takeSnapshot(with: config) { image, _ in
+                    left -= 1
+                    found[pane.tab, default: PaneEdges()].sides[side] = image
+                }
+            }
+        }
+        let end = ContinuousClock.now + cap
+        while left > 0, ContinuousClock.now < end, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(4))
+        }
+        return found
     }
 }
 
@@ -230,9 +350,9 @@ private struct SplitPane: View {
     let tab: BrowserTab
     let group: SplitGroup
     let isFocused: Bool
-    /// the pane's top-left in `splitRearrangeSpace`
-    let origin: CGPoint
     let corners: RectangleCornerRadii
+    /// where the pane rests in the split
+    let origin: CGPoint
     let dimInactive: Bool
     let accent: Color
     let cardBase: Color
@@ -251,12 +371,13 @@ private struct SplitPane: View {
     var body: some View {
         ZStack {
             cardBase
-            WebViewContainer(tab: tab)
+            WebViewContainer(tab: tab, takesPage: !tabManager.isShowing(tab) || tabManager.displayedSplitGroup?.id == group.id)
                 // a container rebuild (new web view, same tab) re-mounts the host
                 .id("\(tab.id)#\(tab.webViewGeneration)")
                 .opacity(tab.loadError == nil ? 1 : 0)
             if tab.loadError != nil {
                 ErrorPage(tab: tab)
+                    .environment(\.chromeInk, tabManager.currentSpace.appearance.cardInk)
             }
             SavedCopyLabel(tab: tab)
         }
@@ -268,12 +389,12 @@ private struct SplitPane: View {
                 leadingCorner: corners.topLeading, trailingCorner: corners.topTrailing)
                 .padding(.top, ringWidth)
         }
-        .clipShape(shape)
         .overlay {
             shape
                 .strokeBorder(ringed ? accent.opacity(0.9) : tabManager.currentSpace.appearance.chromeInk.opacity(0.08), lineWidth: ringWidth)
                 .allowsHitTesting(false)
         }
+        .clipShape(shape)
         .overlay(alignment: .top) {
             PaneGrip { rearrange.begin(group, pane: tab.id, at: CGPoint(x: origin.x + $0.x, y: origin.y + $0.y)) }
                 .frame(height: PageDragBand.height)
@@ -298,6 +419,8 @@ private struct SplitPane: View {
         .task(id: isFocused) {
             flashing = isFocused
             guard isFocused else { return }
+            // a field being typed in, or a Peek over the split, keeps the keyboard
+            if tabManager.peekTab == nil, let host = tab.webHost, !(host.window?.firstResponder is NSText) { host.focusHostedWebView() }
             try? await Task.sleep(for: .milliseconds(900))
             if !Task.isCancelled { flashing = false }
         }
@@ -478,6 +601,7 @@ struct SplitDivider: NSViewRepresentable {
         var onDrag: ((CGFloat) -> Void)?
         var onCommit: (() -> Void)?
         private var last: CGFloat = 0
+        private var isDragging = false
 
         private var monitor: Any?
         private var claimed = false
@@ -503,6 +627,19 @@ struct SplitDivider: NSViewRepresentable {
             }
         }
 
+        /// a handle taken away mid-drag may get no mouse-up
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if newWindow == nil { endDrag() }
+        }
+
+        /// commits on the next turn: the handle can go while SwiftUI is updating
+        private func endDrag() {
+            guard isDragging else { return }
+            isDragging = false
+            if let onCommit { DispatchQueue.main.async(execute: onCommit) }
+        }
+
         private func axisValue(_ event: NSEvent) -> CGFloat {
             orientation == .columns ? event.locationInWindow.x : event.locationInWindow.y
         }
@@ -510,9 +647,11 @@ struct SplitDivider: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             DragCursor.hold(orientation == .columns ? .resizeLeftRight : .resizeUpDown)
             last = axisValue(event)
+            isDragging = true
         }
 
         override func mouseDragged(with event: NSEvent) {
+            guard isDragging else { return }
             let cur = axisValue(event)
             var delta = cur - last
             // window y is bottom-up: dragging down (shrinking the top pane) is a
@@ -522,9 +661,7 @@ struct SplitDivider: NSViewRepresentable {
             last = cur
         }
 
-        override func mouseUp(with event: NSEvent) {
-            onCommit?()
-        }
+        override func mouseUp(with event: NSEvent) { endDrag() }
 
         override func isAccessibilityElement() -> Bool { true }
         override func accessibilityRole() -> NSAccessibility.Role? { .splitter }

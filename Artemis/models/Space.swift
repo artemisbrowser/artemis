@@ -10,12 +10,18 @@ final class Space: Identifiable {
     let id: UUID
     var name: String
     var icon: String  // SF Symbol name or emoji glyph
-    var appearance: SpaceAppearance
+    var appearance: SpaceAppearance {
+        didSet { if appearance.chromeInk != chromeInk { chromeInk = appearance.chromeInk } }
+    }
+    /// `appearance.chromeInk`, set only when it flips, so a re-tint that keeps it re-renders none of its readers
+    private(set) var chromeInk: Color
     /// the committed theme while the editor's uncommitted one is worn, else nil
     @ObservationIgnored var committedAppearance: SpaceAppearance?
     /// what a save or sync writes: never an uncommitted theme
     var persistedAppearance: SpaceAppearance { committedAppearance ?? appearance }
     var tabs: [BrowserTab]
+    /// counts tabs closed here: the list moves its rows up on a change, and on no other removal
+    var closes = 0
     var selectedTabID: BrowserTab.ID? {
         didSet {
             guard let selectedTabID, selectedTabID != oldValue else { return }
@@ -36,7 +42,9 @@ final class Space: Identifiable {
 
     /// the sidebar tree: `tabs` says which tabs the space has, these say where
     /// they sit and which folders hold them. `normalizeTree()` keeps them in step
-    var folders: [TabFolder] = []
+    var folders: [TabFolder] = [] { didSet { folderIndex = nil } }
+    /// `folders` by id, the first of a repeated id winning; built on the first lookup after they change
+    @ObservationIgnored private var folderIndex: [TabFolder.ID: TabFolder]?
     var pinnedEntries: [SidebarEntry] = []
     var todayEntries: [SidebarEntry] = []
 
@@ -60,6 +68,7 @@ final class Space: Identifiable {
         self.name = name
         self.icon = icon
         self.appearance = appearance
+        self.chromeInk = appearance.chromeInk
         self.tabs = tabs
         self.profileID = profileID
         normalizeTree()
@@ -98,5 +107,12 @@ final class Space: Identifiable {
     /// that no longer exist in the space
     func tabs(in group: SplitGroup) -> [BrowserTab] {
         group.tabIDs.compactMap { id in tabs.first { $0.id == id } }
+    }
+
+    /// reads `folders` on every call, so a view that looks a folder up still observes them
+    func folder(_ id: TabFolder.ID) -> TabFolder? {
+        let folders = folders
+        if folderIndex == nil { folderIndex = Dictionary(folders.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
+        return folderIndex?[id]
     }
 }

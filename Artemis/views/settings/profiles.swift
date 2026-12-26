@@ -93,6 +93,7 @@ struct ProfilesSettings: View {
 private struct ProfileList: View {
     @Environment(TabManager.self) private var tabManager
     @Binding var selection: Profile.ID
+    @AppStorage(TabProfiles.key) private var tabProfiles = false
 
     var body: some View {
         ScrollView {
@@ -119,9 +120,17 @@ private struct ProfileList: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
+                SettingsCard {
+                    SettingsToggle(
+                        title: "Per-tab profiles",
+                        info: "Adds Change Profile to a tab's menu, so one tab can use another profile's cookies, history and extensions. When this is off, every tab uses its space's profile.",
+                        isOn: $tabProfiles)
+                    .settingsAnchor(.tabProfiles)
+                }
             }
         }
         .scrollIndicators(.never)
+        .onChange(of: tabProfiles) { if !tabProfiles { tabManager.endTabProfiles() } }
     }
 
     private func spaces(of profile: Profile) -> [Space] {
@@ -277,7 +286,7 @@ private struct ProfileDetail: View {
                 SettingsPlainRow(
                     title: "Search engine suggestions",
                     info: SearchSuggest.supports(profile.searchEngine)
-                        ? "Shows \(profile.searchEngine.label) completions in the command bar by sending them what you type. Never used in incognito windows."
+                        ? "Shows \(profile.searchEngine.label) completions in the command bar by sending them what you type. With instant answers on, short searches can go to Wikipedia too. Never used in incognito windows."
                         : "Artemis can't get completions from \(profile.searchEngine.label), so this is unavailable."
                 ) {
                     Toggle("Search engine suggestions", isOn: bind(\.suggestsSearches, "Search Suggestions"))
@@ -295,7 +304,7 @@ private struct ProfileDetail: View {
             SettingsCard(title: "Tabs") {
                 SettingsPopUp(
                     title: "Archive tabs after",
-                    info: "Today tabs in this profile's spaces that you leave untouched move to the Library. Pinned tabs and favourites are never archived.",
+                    info: "Unpinned tabs in this profile's spaces that you leave untouched move to the Library. Pinned tabs and favourites are never archived.",
                     selection: bind(\.archiveAfterHours, "Archive Timing"),
                     options: Profile.archiveChoices.map { (value: $0, label: Profile.archiveLabel($0)) }
                 )
@@ -348,7 +357,7 @@ private struct ProfileDetail: View {
                 IconPicker(
                     icon: Binding(
                         get: { profile.icon }, set: { tabManager.updateProfile(profile, icon: $0) }
-                    ).undoable("Profile Icon"), name: profile.name)
+                    ).undoable("Profile Icon"), name: profile.name, tint: profileTint(spaces))
             }
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
@@ -585,26 +594,41 @@ private struct DataRow: View {
 
 /// the one confirmation every delete goes through, saying what goes with it
 @MainActor
-private enum ProfileDeletion {
-    static func confirm(_ profile: Profile, in tabManager: TabManager) -> Bool {
+enum ProfileDeletion {
+    static func detail(_ profile: Profile, in tabManager: TabManager) -> String {
         let store = PasswordStore.shared
-        let passwords = store.logins(in: profile.id).count + store.passkeys(in: profile.id).count
+        let logins = store.logins(in: profile.id).count, passkeys = store.passkeys(in: profile.id).count
         let spaces = tabManager.spaces.filter { $0.profileID == profile.id }.count
         let home = tabManager.core.defaultProfile.name
         var detail = "Its history, favourites, cookies and site data are deleted."
-        if passwords > 0 {
-            detail += passwords == 1 ? " So is 1 saved password." : " So are \(passwords) saved passwords and passkeys."
+        if logins + passkeys > 0 {
+            let held = [(logins, "saved password"), (passkeys, "passkey")].filter { $0.0 > 0 }.map { ImportModel.count($0.0, $0.1) }
+            detail += " \(logins + passkeys == 1 ? "So is" : "So are") \(held.joined(separator: " and "))."
         }
         let autofill = AutofillStore.shared
         if !autofill.addresses(in: profile.id).isEmpty || !autofill.cards(in: profile.id).isEmpty {
-            detail += " So are its saved addresses and cards."
+            detail += " So are its saved details and cards."
+        }
+        let kept = EaselPages.kept(without: profile)
+        let easels = EaselPages.easels(in: EaselPages.folder(of: profile)).count { kept[$0.lastPathComponent] == nil }
+        if easels > 0 {
+            detail += easels == 1 ? " Its easel goes to the Trash." : " Its \(easels) easels go to the Trash."
         }
         if spaces > 0 {
             detail += spaces == 1 ? " Its space moves to \(home)." : " Its \(spaces) spaces move to \(home)."
         }
+        let tabs = tabManager.spaces.filter { $0.profileID != profile.id }.flatMap(\.tabs)
+            .filter { $0.profileID == profile.id }.count
+        if tabs > 0 {
+            detail += tabs == 1 ? " 1 tab using it goes back to its space's profile." : " \(tabs) tabs using it go back to their space's profile."
+        }
+        return detail
+    }
+
+    fileprivate static func confirm(_ profile: Profile, in tabManager: TabManager) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Delete \(profile.name)?"
-        alert.informativeText = detail
+        alert.informativeText = detail(profile, in: tabManager)
         alert.addButton(withTitle: "Delete").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         return alert.runModal() == .alertFirstButtonReturn
@@ -639,7 +663,7 @@ struct ClearBrowsingDataSettings: View {
                 toggle("Cached files and images", .cache).settingsAnchor(.clearCache)
                 toggle("Archived tabs", .archive).settingsAnchor(.clearArchive)
                 toggle("Indexed page text", .pageText).settingsAnchor(.clearPageText)
-                toggle("Saved addresses and cards", .autofill).settingsAnchor(.clearAutofill)
+                toggle("Saved details and cards", .autofill).settingsAnchor(.clearAutofill)
                 toggle("Agent chats", .agentChats).settingsAnchor(.clearAgentChats)
                 toggle("Site permissions", .permissions).settingsAnchor(.clearPermissions)
                 if targets.contains(.siteData) {
@@ -713,19 +737,7 @@ struct ClearBrowsingDataSettings: View {
 
     /// plain-language list of what's about to go, for the confirmation title
     private var summary: String {
-        let names: [(ClearTargets, String)] = [
-            (.history, "history"), (.siteData, "cookies"), (.cache, "caches"), (.archive, "archived tabs"),
-            (.pageText, "page text"), (.autofill, "addresses and cards"), (.agentChats, "agent chats"),
-            (.downloads, "the downloads list"), (.zoom, "zoom levels"),
-            (.permissions, "site permissions"),
-        ]
-        let picked = names.filter { targets.contains($0.0) }.map(\.1)
-        let list: String
-        switch picked.count {
-        case 0: list = "nothing"
-        case 1: list = picked[0]
-        default: list = picked.dropLast().joined(separator: ", ") + " and " + picked[picked.count - 1]
-        }
+        let list = targets.isEmpty ? "nothing" : targets.names.formatted(.list(type: .and))
         return targets.subtracting(.shared).isEmpty ? list : "\(profile.name)'s \(list)"
     }
 
@@ -734,7 +746,8 @@ struct ClearBrowsingDataSettings: View {
         Task {
             let failed = await PrivacyCleaner.clear(targets, range: range, in: profile, manager: tabManager)
             siteCount = await PrivacyCleaner.siteRecordCount(in: profile)
-            outcome = PrivacyCleaner.outcome(of: failed, at: .now)
+            outcome = PrivacyCleaner.outcome(
+                of: failed, at: .now, keepsCopy: PrivacyCleaner.keepsCopy(of: targets, range: range, in: profile))
             working = false
         }
     }
