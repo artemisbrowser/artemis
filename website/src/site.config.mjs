@@ -15,7 +15,7 @@ export const ARC_BLOCK = true;
 export const HOSTS = {
   "en.wikipedia.org": "Wikipedia text under CC BY-SA 4.0",
   "github.com": "",
-  "science.nasa.gov": "",
+  "science.nasa.gov": "Space photos from NASA",
 };
 
 // Fin's note in the closing section, in his words; it may name Arc in either build.
