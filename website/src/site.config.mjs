@@ -15,6 +15,7 @@ export const ARC_BLOCK = true;
 export const HOSTS = {
   "en.wikipedia.org": "Wikipedia text under CC BY-SA 4.0",
   "github.com": "",
+  "developer.mozilla.org": "CSS: Cascading Style Sheets",
   "science.nasa.gov": "Space photos from NASA",
 };
 
